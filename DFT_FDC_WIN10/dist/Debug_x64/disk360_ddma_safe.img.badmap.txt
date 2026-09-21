@@ -1,0 +1,185 @@
+# dftfdcctl dump-image badmap/recovery log
+# image=disk360_ddma_safe.img geometry=360k retries=4 transfer=ddma-safe safe_ddma=1
+WARN_CHRN_MISMATCH lba=0 C/H/S=0/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=1 C/H/S=0/0/2 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=2 C/H/S=0/0/3 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=3 C/H/S=0/0/4 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=4 C/H/S=0/0/5 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=5 C/H/S=0/0/6 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=6 C/H/S=0/0/7 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=7 C/H/S=0/0/8 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=8 C/H/S=0/0/9 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=18 why=track-boundary
+DDMA_SAFE_RESET lba=18 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=18 status=0x00000000 result_len=2 result=20 00
+WARN_CHRN_MISMATCH lba=18 C/H/S=1/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=19 C/H/S=1/0/2 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=20 C/H/S=1/0/3 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=21 C/H/S=1/0/4 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=22 C/H/S=1/0/5 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=23 C/H/S=1/0/6 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=24 C/H/S=1/0/7 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=25 C/H/S=1/0/8 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=26 C/H/S=1/0/9 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=36 why=track-boundary
+DDMA_SAFE_RESET lba=36 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=36 status=0x00000000 result_len=2 result=20 00
+WARN_CHRN_MISMATCH lba=36 C/H/S=2/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=37 C/H/S=2/0/2 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=38 C/H/S=2/0/3 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=39 C/H/S=2/0/4 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=40 C/H/S=2/0/5 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=41 C/H/S=2/0/6 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=42 C/H/S=2/0/7 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=43 C/H/S=2/0/8 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=44 C/H/S=2/0/9 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=54 why=track-boundary
+DDMA_SAFE_RESET lba=54 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=54 status=0x00000000 result_len=2 result=20 00
+WARN_CHRN_MISMATCH lba=54 C/H/S=3/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=55 C/H/S=3/0/2 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=56 C/H/S=3/0/3 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=57 C/H/S=3/0/4 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=58 C/H/S=3/0/5 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=59 C/H/S=3/0/6 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=60 C/H/S=3/0/7 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=61 C/H/S=3/0/8 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=62 C/H/S=3/0/9 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=71 why=failed-attempt
+DDMA_SAFE_RESET lba=71 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=71 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=71 why=failed-attempt
+DDMA_SAFE_RESET lba=71 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=71 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=71 why=failed-attempt
+DDMA_SAFE_RESET lba=71 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=71 status=0x00000000 result_len=2 result=20 00
+BAD lba=71 C/H/S=3/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 03 01 09 02
+DDMA_SAFE_RECOVERY lba=72 why=track-boundary
+DDMA_SAFE_RESET lba=72 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=72 status=0x00000000 result_len=2 result=20 00
+WARN_CHRN_MISMATCH lba=72 C/H/S=4/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=73 C/H/S=4/0/2 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=74 C/H/S=4/0/3 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=75 C/H/S=4/0/4 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=76 C/H/S=4/0/5 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=77 C/H/S=4/0/6 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=78 C/H/S=4/0/7 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=79 C/H/S=4/0/8 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=80 C/H/S=4/0/9 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=89 why=failed-attempt
+DDMA_SAFE_RESET lba=89 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=89 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=89 why=failed-attempt
+DDMA_SAFE_RESET lba=89 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=89 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=89 why=failed-attempt
+DDMA_SAFE_RESET lba=89 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=89 status=0x00000000 result_len=2 result=20 00
+RECOVER lba=89 C/H/S=4/1/9 attempt=4 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+DDMA_SAFE_RECOVERY lba=90 why=track-boundary
+DDMA_SAFE_RESET lba=90 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=90 status=0x00000000 result_len=2 result=20 00
+WARN_CHRN_MISMATCH lba=90 C/H/S=5/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=91 C/H/S=5/0/2 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=92 C/H/S=5/0/3 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=93 C/H/S=5/0/4 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=94 C/H/S=5/0/5 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=95 C/H/S=5/0/6 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=96 C/H/S=5/0/7 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=97 C/H/S=5/0/8 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=98 C/H/S=5/0/9 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=101 why=failed-attempt
+DDMA_SAFE_RESET lba=101 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=101 status=0x00000000 result_len=2 result=20 00
+RECOVER lba=101 C/H/S=5/1/3 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+DDMA_SAFE_RECOVERY lba=108 why=track-boundary
+DDMA_SAFE_RESET lba=108 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=108 status=0x00000000 result_len=2 result=20 00
+WARN_CHRN_MISMATCH lba=108 C/H/S=6/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=109 C/H/S=6/0/2 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=110 C/H/S=6/0/3 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=111 C/H/S=6/0/4 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=112 C/H/S=6/0/5 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=113 C/H/S=6/0/6 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=114 C/H/S=6/0/7 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=115 C/H/S=6/0/8 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+WARN_CHRN_MISMATCH lba=116 C/H/S=6/0/9 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=118 why=failed-attempt
+DDMA_SAFE_RESET lba=118 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=118 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=118 why=failed-attempt
+DDMA_SAFE_RESET lba=118 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=118 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=118 why=failed-attempt
+DDMA_SAFE_RESET lba=118 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=118 status=0x00000000 result_len=2 result=20 00
+BAD lba=118 C/H/S=6/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 06 01 02 02
+DDMA_SAFE_RECOVERY lba=123 why=failed-attempt
+DDMA_SAFE_RESET lba=123 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=123 status=0x00000000 result_len=2 result=20 00
+RECOVER lba=123 C/H/S=6/1/7 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+DDMA_SAFE_RECOVERY lba=126 why=track-boundary
+DDMA_SAFE_RESET lba=126 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=126 status=0x00000000 result_len=2 result=20 00
+WARN_CHRN_MISMATCH lba=126 C/H/S=7/0/1 attempt=1 status=0x00000000 flags=0x00000380 result_len=7
+DDMA_SAFE_RECOVERY lba=136 why=failed-attempt
+DDMA_SAFE_RESET lba=136 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=136 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=136 why=failed-attempt
+DDMA_SAFE_RESET lba=136 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=136 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=136 why=failed-attempt
+DDMA_SAFE_RESET lba=136 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=136 status=0x00000000 result_len=2 result=20 00
+BAD lba=136 C/H/S=7/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 07 01 02 02
+DDMA_SAFE_RECOVERY lba=143 why=failed-attempt
+DDMA_SAFE_RESET lba=143 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=143 status=0x00000000 result_len=2 result=20 00
+RECOVER lba=143 C/H/S=7/1/9 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+DDMA_SAFE_RECOVERY lba=144 why=track-boundary
+DDMA_SAFE_RESET lba=144 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=144 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=151 why=failed-attempt
+DDMA_SAFE_RESET lba=151 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=151 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=151 why=failed-attempt
+DDMA_SAFE_RESET lba=151 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=151 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=151 why=failed-attempt
+DDMA_SAFE_RESET lba=151 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=151 status=0x00000000 result_len=2 result=20 00
+BAD lba=151 C/H/S=8/0/8 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 08 00 08 02
+DDMA_SAFE_RECOVERY lba=154 why=failed-attempt
+DDMA_SAFE_RESET lba=154 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=154 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=154 why=failed-attempt
+DDMA_SAFE_RESET lba=154 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=154 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=154 why=failed-attempt
+DDMA_SAFE_RESET lba=154 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=154 status=0x00000000 result_len=2 result=20 00
+BAD lba=154 C/H/S=8/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 08 01 02 02
+DDMA_SAFE_RECOVERY lba=155 why=failed-attempt
+DDMA_SAFE_RESET lba=155 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=155 status=0x00000000 result_len=2 result=20 00
+RECOVER lba=155 C/H/S=8/1/3 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+DDMA_SAFE_RECOVERY lba=161 why=failed-attempt
+DDMA_SAFE_RESET lba=161 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=161 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=161 why=failed-attempt
+DDMA_SAFE_RESET lba=161 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=161 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=161 why=failed-attempt
+DDMA_SAFE_RESET lba=161 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=161 status=0x00000000 result_len=2 result=20 00
+BAD lba=161 C/H/S=8/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 08 01 09 02
+DDMA_SAFE_RECOVERY lba=162 why=track-boundary
+DDMA_SAFE_RESET lba=162 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=162 status=0x00000000 result_len=2 result=20 00
+DDMA_SAFE_RECOVERY lba=169 why=failed-attempt
+DDMA_SAFE_RESET lba=169 status=0x00000000 result_len=0 result=
+DDMA_SAFE_RECAL lba=169 status=0x00000000 result_len=2 result=20 00
+RECOVER lba=169 C/H/S=9/0/8 attempt=2 status=0x00000000 flags=0x00000380 data_bytes=512 result_len=7
+DDMA_SAFE_RECOVERY lba=179 why=failed-attempt
+DDMA_SAFE_RESET lba=179 status=0x00000000 result_len=0 result=

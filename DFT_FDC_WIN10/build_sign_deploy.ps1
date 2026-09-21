@@ -4,7 +4,8 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstall,
     [switch]$SkipSign,
-    [switch]$RunVersionTest
+    [switch]$RunVersionTest,
+    [switch]$NoForceReinstall
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +45,7 @@ if (-not (Test-IsAdmin)) {
     if ($SkipInstall)    { $argList += '-SkipInstall' }
     if ($SkipSign)       { $argList += '-SkipSign' }
     if ($RunVersionTest) { $argList += '-RunVersionTest' }
+    if ($NoForceReinstall) { $argList += '-NoForceReinstall' }
     Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join ' ') -WorkingDirectory $ProjectRoot -Verb RunAs
     exit 0
 }
@@ -238,6 +240,82 @@ function Find-WdkTool {
     return $hits[0].FullName
 }
 
+
+function Get-DftFdcPublishedInfs {
+    $lines = @(& pnputil.exe /enum-drivers 2>$null)
+    $records = @()
+    $rec = @{}
+
+    foreach ($line in $lines) {
+        if ($line -match '^\s*$') {
+            if ($rec.ContainsKey('PublishedName')) { $records += [pscustomobject]$rec }
+            $rec = @{}
+            continue
+        }
+        if ($line -match '^\s*Published Name\s*:\s*(\S+)') { $rec['PublishedName'] = $matches[1]; continue }
+        if ($line -match '^\s*Original Name\s*:\s*(.+?)\s*$') { $rec['OriginalName'] = $matches[1]; continue }
+        if ($line -match '^\s*Provider Name\s*:\s*(.+?)\s*$') { $rec['ProviderName'] = $matches[1]; continue }
+        if ($line -match '^\s*Driver Version\s*:\s*(.+?)\s*$') { $rec['DriverVersion'] = $matches[1]; continue }
+    }
+    if ($rec.ContainsKey('PublishedName')) { $records += [pscustomobject]$rec }
+
+    return @($records | Where-Object {
+        ($_.OriginalName -and ($_.OriginalName -ieq 'dftfdc.inf')) -or
+        ($_.ProviderName -and ($_.ProviderName -match 'DartFrogTek'))
+    })
+}
+
+function Remove-ExistingDftFdcDriverPackages {
+    Write-Section "Remove old dftfdc packages"
+
+    Write-Host "Stopping dftfdc service if it is loaded..."
+    & sc.exe stop dftfdc 2>$null | Out-Host
+
+    $pkgs = @(Get-DftFdcPublishedInfs)
+    if ($pkgs.Length -eq 0) {
+        Write-Host "No existing dftfdc INF packages found."
+        return
+    }
+
+    foreach ($pkg in $pkgs) {
+        $pub = $pkg.PublishedName
+        if (-not $pub) { continue }
+        Write-Host "Deleting existing driver package $pub (original=$($pkg.OriginalName), provider=$($pkg.ProviderName))" -ForegroundColor Yellow
+        & pnputil.exe /delete-driver $pub /uninstall /force
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            Write-Warning "pnputil delete-driver $pub returned $code. Continuing; a reboot may be required."
+        }
+    }
+}
+
+function Restart-It8888Devices {
+    Write-Section "Restart IT8888 devices"
+
+    $ids = @()
+    try {
+        $devs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\VEN_1283&DEV_8888*' })
+        foreach ($d in $devs) { if ($d.InstanceId) { $ids += $d.InstanceId } }
+    } catch {
+        Write-Warning "Get-PnpDevice failed: $($_.Exception.Message)"
+    }
+
+    $ids = @($ids | Select-Object -Unique)
+    if ($ids.Length -eq 0) {
+        Write-Host "No live PCI\\VEN_1283&DEV_8888 devices found for restart. Reboot if the old binary stays loaded."
+        return
+    }
+
+    foreach ($id in $ids) {
+        Write-Host "Restarting $id"
+        & pnputil.exe /restart-device $id
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            Write-Warning "pnputil restart-device returned $code for $id. Reboot may be required."
+        }
+    }
+}
+
 function Ensure-TestCertificate {
     param([string]$OutputDirectory)
 
@@ -306,8 +384,15 @@ if (-not $SkipSign) {
 }
 
 if (-not $SkipInstall) {
+    if (-not $NoForceReinstall) {
+        Remove-ExistingDftFdcDriverPackages
+    } else {
+        Write-Host "Skipping force removal of old dftfdc packages."
+    }
+
     Write-Section "Install"
     Invoke-Checked -Exe "pnputil.exe" -Args @('/add-driver', '.\dftfdc.inf', '/install') -WorkingDirectory $DistDir
+    Restart-It8888Devices
 
     Write-Section "Status"
     & sc.exe query dftfdc

@@ -1,5 +1,68 @@
 #include "driver.h"
 
+/*
+ * Experimental IT8888 DDMA channel-2 programming for a classic ISA FDC.
+ *
+ * The IT8888 DDMA channel registers are exposed as a 16-byte I/O window per
+ * channel.  Cfg_44h bits <15:4> assign the Channel 2 DDMA register base
+ * address A[15:4], bit <3> enables non-legacy A[31:24] extended addressing,
+ * and bit <0> enables the channel.  The 16-byte register block behaves like a
+ * normalized 8237 channel programming interface:
+ *   +0/+1  transfer base address low/mid
+ *   +2/+3  page/high-page
+ *   +4/+5  base count
+ *   +8     command/status
+ *   +B     mode
+ *   +D     master clear
+ *   +F     single-channel mask, converted internally to the real channel
+ *
+ * Keep the base inside the already-opened 0x8000-0x8fff upstream PCI I/O
+ * window so the diagnostic path avoids low legacy host I/O conflicts.
+ */
+#define IT8888_CFG_DDMA_CH2_CH3       0x44u
+#define IT8888_DDMA_CH2_IOBASE        0x88A0u
+#define IT8888_DDMA_CH2_CFG_ENABLE    0x0001u
+#define IT8888_DDMA_CH2_CFG_EXTADDR   0x0008u
+#define IT8888_DDMA_CH2_CFG_BASEMASK  0xFFF0u
+
+#define DDMA_REG_ADDR_LO              0x0u
+#define DDMA_REG_ADDR_HI              0x1u
+#define DDMA_REG_PAGE_LO              0x2u
+#define DDMA_REG_PAGE_HI              0x3u
+#define DDMA_REG_COUNT_LO             0x4u
+#define DDMA_REG_COUNT_HI             0x5u
+#define DDMA_REG_COMMAND              0x8u
+#define DDMA_REG_REQUEST              0x9u
+#define DDMA_REG_MODE                 0xBu
+#define DDMA_REG_MASTER_CLEAR         0xDu
+#define DDMA_REG_MASK                 0xFu
+
+#define DMA8237_MODE_SINGLE           0x40u
+#define DMA8237_MODE_ADDR_INC         0x00u
+#define DMA8237_MODE_NO_AUTOINIT      0x00u
+#define DMA8237_MODE_WRITE_TO_MEM     0x04u /* ISA device -> memory */
+#define DMA8237_MODE_READ_FROM_MEM    0x08u /* memory -> ISA device */
+#define DMA8237_CHANNEL_2             0x02u
+
+static
+VOID
+DdmaWrite8(
+    _In_ USHORT Offset,
+    _In_ UCHAR Value
+    )
+{
+    FdcWriteAbsolutePort((USHORT)(IT8888_DDMA_CH2_IOBASE + Offset), Value);
+}
+
+static
+UCHAR
+DdmaRead8(
+    _In_ USHORT Offset
+    )
+{
+    return FdcReadAbsolutePort((USHORT)(IT8888_DDMA_CH2_IOBASE + Offset));
+}
+
 NTSTATUS
 It8888ProgramDmaChannel2(
     _In_ PDEVICE_CONTEXT Ctx,
@@ -8,30 +71,71 @@ It8888ProgramDmaChannel2(
     _In_ ULONG Length
     )
 {
+    NTSTATUS status;
+    USHORT cfg;
+    ULONG addr;
+    ULONG count;
+    UCHAR mode;
+
+    if (Length == 0 || Length > 0x10000ul) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if ((BufferPhysical.QuadPart + Length - 1) > 0xFFFFFFFFull) {
+        /* IT8888 DDMA slave register block only exposes A[31:0]. */
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    addr = (ULONG)BufferPhysical.QuadPart;
+    count = Length - 1;
+
     /*
-     * Isolated IT8888 DDMA hook for FDC channel 2.
-     *
-     * This pass-1 project includes a working FDC polling/PIO sector path first,
-     * so raw FDC behavior can be proven before enabling DDMA. The final DDMA
-     * version belongs here and should program the same class of IT8888/DDMA
-     * registers we used in the previous KMDF work, but targeted at classic
-     * floppy channel 2:
-     *
-     *   direction: FDC -> memory for READ DATA, memory -> FDC for WRITE DATA
-     *   channel:   2
-     *   width:     8-bit
-     *   length:    usually 512 bytes for a single sector
-     *   address:   BufferPhysical
-     *
-     * The caller already provides a contiguous 64K-boundary-safe bounce buffer.
+     * Assign and enable the IT8888 channel-2 DDMA register window.  Enable the
+     * extended A[31:24] byte whenever the bounce buffer is not below 16MB.
      */
+    cfg = (USHORT)((IT8888_DDMA_CH2_IOBASE & IT8888_DDMA_CH2_CFG_BASEMASK) |
+                   IT8888_DDMA_CH2_CFG_ENABLE);
+    if (addr >= 0x01000000ul) {
+        cfg = (USHORT)(cfg | IT8888_DDMA_CH2_CFG_EXTADDR);
+    }
 
-    UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(DeviceToMemory);
-    UNREFERENCED_PARAMETER(BufferPhysical);
-    UNREFERENCED_PARAMETER(Length);
+    status = It8888WritePciConfig(Ctx, IT8888_CFG_DDMA_CH2_CH3, &cfg, sizeof(cfg));
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
 
-    return STATUS_NOT_SUPPORTED;
+    /* Conservative reset/mask before programming the 8237-compatible fields. */
+    DdmaWrite8(DDMA_REG_MASK, 0x04);          /* mask this channel */
+    DdmaWrite8(DDMA_REG_MASTER_CLEAR, 0x00);  /* clear 8237 state/flip-flop */
+    DdmaWrite8(DDMA_REG_COMMAND, 0x00);       /* normal 8237 command */
+
+    DdmaWrite8(DDMA_REG_ADDR_LO,  (UCHAR)(addr & 0xFFu));
+    DdmaWrite8(DDMA_REG_ADDR_HI,  (UCHAR)((addr >> 8) & 0xFFu));
+    DdmaWrite8(DDMA_REG_PAGE_LO,  (UCHAR)((addr >> 16) & 0xFFu));
+    DdmaWrite8(DDMA_REG_PAGE_HI,  (UCHAR)((addr >> 24) & 0xFFu));
+
+    DdmaWrite8(DDMA_REG_COUNT_LO, (UCHAR)(count & 0xFFu));
+    DdmaWrite8(DDMA_REG_COUNT_HI, (UCHAR)((count >> 8) & 0xFFu));
+
+    mode = (UCHAR)(DMA8237_MODE_SINGLE |
+                   DMA8237_MODE_ADDR_INC |
+                   DMA8237_MODE_NO_AUTOINIT |
+                   DMA8237_CHANNEL_2 |
+                   (DeviceToMemory ? DMA8237_MODE_WRITE_TO_MEM : DMA8237_MODE_READ_FROM_MEM));
+    DdmaWrite8(DDMA_REG_MODE, mode);
+
+    /* Unmask after all address/count/mode fields are in place. */
+    DdmaWrite8(DDMA_REG_MASK, 0x00);
+
+    DftFdcTrace("DDMA ch2 program base=%04x pa=%08lx len=%lu mode=%02x cfg=%04x stat=%02x\n",
+                IT8888_DDMA_CH2_IOBASE,
+                addr,
+                Length,
+                mode,
+                cfg,
+                DdmaRead8(DDMA_REG_COMMAND));
+
+    return STATUS_SUCCESS;
 }
 
 VOID
@@ -39,5 +143,11 @@ It8888ClearDmaChannel2(
     _In_ PDEVICE_CONTEXT Ctx
     )
 {
-    UNREFERENCED_PARAMETER(Ctx);
+    USHORT cfg;
+
+    DdmaWrite8(DDMA_REG_MASK, 0x04);
+    DdmaWrite8(DDMA_REG_MASTER_CLEAR, 0x00);
+
+    cfg = 0;
+    (VOID)It8888WritePciConfig(Ctx, IT8888_CFG_DDMA_CH2_CH3, &cfg, sizeof(cfg));
 }

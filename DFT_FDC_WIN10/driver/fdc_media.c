@@ -5,11 +5,11 @@ static const DFTFDC_MEDIA_GEOMETRY_INFO g_Geometries[] = {
         DFTFDC_GEOMETRY_360K,
         40, 2, 9, 512,
         40 * 2 * 9,
-        250,
+        300,
         0x2A,
         0x50,
-        0x02,       /* CCR/DSR rate select: 250 kbps */
-        0,
+        0x01,       /* CCR/DSR rate select: 300 kbps for 360K DD media in a 1.2M/360-RPM drive */
+        1,          /* double-step logical 48-TPI tracks on a 96-TPI drive */
         "5.25_360K"
     },
     {

@@ -66,6 +66,7 @@ FdcReset(
     DftFdcTrace("FDC reset, rate=%lu kbps\n", Ctx->Geometry.DataRateKbps);
 
     FdcWriteDor(Ctx, 0x00);
+    Ctx->CurrentCylinderValid = FALSE;
     FdcSmallDelayMs(20);
     KeClearEvent(&Ctx->IrqEvent);
     FdcWriteCcr(Ctx, Ctx->Geometry.RateSelect);
@@ -98,6 +99,17 @@ FdcMotorOn(
 
     motorBit = (UCHAR)(FDC_DOR_MOTOR0 << (Ctx->Drive & 0x03));
     dor = (UCHAR)(FDC_DOR_RESET | FDC_DOR_DMA_IRQ | motorBit | (Ctx->Drive & FDC_DOR_DRIVE_MASK));
+
+    /*
+     * Pass 1.11 speed fix: do not pay the 500 ms spin-up delay on every
+     * sector.  Keep the motor running across a dump and only delay when the
+     * motor bit transitions from off to on.
+     */
+    if ((Ctx->LastDor & motorBit) != 0) {
+        FdcWriteDor(Ctx, dor);
+        return STATUS_SUCCESS;
+    }
+
     FdcWriteDor(Ctx, dor);
     FdcSmallDelayMs(500);
     return STATUS_SUCCESS;
@@ -121,6 +133,10 @@ FdcRecalibrate(
     UCHAR st0 = 0;
     UCHAR pcn = 0;
 
+    if (Result != NULL) {
+        RtlZeroMemory(Result, sizeof(*Result));
+    }
+
     KeClearEvent(&Ctx->IrqEvent);
     status = FdcMotorOn(Ctx);
     if (!NT_SUCCESS(status)) goto Done;
@@ -131,7 +147,14 @@ FdcRecalibrate(
     if (!NT_SUCCESS(status)) goto Done;
 
     status = FdcWaitForIrq(Ctx, 3000);
-    if (!NT_SUCCESS(status)) goto Done;
+    if (!NT_SUCCESS(status)) {
+        /*
+         * IRQ routing may not be working yet through the bridge. For seek-like
+         * commands the FDC still latches completion status, so fall through and
+         * poll SENSE INTERRUPT before declaring failure.
+         */
+        DftFdcTrace("Recalibrate IRQ wait failed %!STATUS!, trying SENSE anyway\n", status);
+    }
 
     status = FdcSenseInterrupt(Ctx, &st0, &pcn);
     if (!NT_SUCCESS(status)) goto Done;
@@ -145,6 +168,9 @@ FdcRecalibrate(
 
     if ((st0 & FDC_ST0_INTERRUPT_CODE_MASK) != 0 || pcn != 0) {
         status = STATUS_UNSUCCESSFUL;
+    } else {
+        Ctx->CurrentCylinder = 0;
+        Ctx->CurrentCylinderValid = TRUE;
     }
 
 Done:
@@ -163,8 +189,20 @@ FdcSeek(
     UCHAR st0 = 0;
     UCHAR pcn = 0;
 
-    if (Cylinder >= Ctx->Geometry.Cylinders || Head >= Ctx->Geometry.Heads) {
-        return STATUS_INVALID_PARAMETER;
+    if (Result != NULL) {
+        RtlZeroMemory(Result, sizeof(*Result));
+    }
+
+    {
+        ULONG maxPhysicalCylinder;
+        maxPhysicalCylinder = Ctx->Geometry.Cylinders;
+        if (Ctx->Geometry.GeometryId == DFTFDC_GEOMETRY_360K && Ctx->Geometry.Reserved != 0) {
+            maxPhysicalCylinder = Ctx->Geometry.Cylinders * 2;
+        }
+
+        if (Cylinder >= maxPhysicalCylinder || Head >= Ctx->Geometry.Heads) {
+            return STATUS_INVALID_PARAMETER;
+        }
     }
 
     KeClearEvent(&Ctx->IrqEvent);
@@ -179,7 +217,9 @@ FdcSeek(
     if (!NT_SUCCESS(status)) goto Done;
 
     status = FdcWaitForIrq(Ctx, 3000);
-    if (!NT_SUCCESS(status)) goto Done;
+    if (!NT_SUCCESS(status)) {
+        DftFdcTrace("Seek IRQ wait failed %!STATUS!, trying SENSE anyway\n", status);
+    }
 
     status = FdcSenseInterrupt(Ctx, &st0, &pcn);
     if (!NT_SUCCESS(status)) goto Done;
@@ -193,6 +233,9 @@ FdcSeek(
 
     if ((st0 & FDC_ST0_INTERRUPT_CODE_MASK) != 0 || pcn != (UCHAR)Cylinder) {
         status = STATUS_UNSUCCESSFUL;
+    } else {
+        Ctx->CurrentCylinder = Cylinder;
+        Ctx->CurrentCylinderValid = TRUE;
     }
 
 Done:
@@ -224,7 +267,9 @@ FdcReadId(
     if (!NT_SUCCESS(status)) goto Done;
 
     status = FdcWaitForIrq(Ctx, 3000);
-    if (!NT_SUCCESS(status)) goto Done;
+    if (!NT_SUCCESS(status)) {
+        DftFdcTrace("ReadId IRQ wait failed %!STATUS!, trying result drain anyway\n", status);
+    }
 
     status = FdcDrainResult(Ctx, Result, 1000);
     if (!NT_SUCCESS(status)) goto Done;

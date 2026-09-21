@@ -1,5 +1,7 @@
 #include "driver.h"
 
+volatile LONG g_DftFdcNextInstance = -1;
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,

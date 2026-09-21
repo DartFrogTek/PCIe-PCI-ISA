@@ -35,7 +35,8 @@
 #define FDC_CMD_RECALIBRATE     0x07u
 #define FDC_CMD_SEEK            0x0Fu
 #define FDC_CMD_READ_ID         0x4Au   /* MFM + READ ID */
-#define FDC_CMD_READ_DATA       0xC6u   /* MT + MFM + READ DATA */
+#define FDC_CMD_READ_DATA       0x46u   /* MFM + READ DATA, single-track/single-sector-friendly */
+#define FDC_CMD_READ_DATA_MT    0xC6u   /* MT + MFM + READ DATA */
 #define FDC_CMD_WRITE_DATA      0xC5u   /* MT + MFM + WRITE DATA */
 
 #define FDC_SECTOR_SIZE_CODE_512 2u

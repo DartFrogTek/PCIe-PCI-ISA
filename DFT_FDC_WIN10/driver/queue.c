@@ -150,6 +150,24 @@ DftFdcEvtIoDeviceControl(
         return;
     }
 
+    case IOCTL_DFTFDC_SENSE_INTERRUPT:
+    {
+        DFTFDC_FDC_COMMAND_RESULT result;
+        UCHAR st0 = 0;
+        UCHAR pcn = 0;
+        RtlZeroMemory(&result, sizeof(result));
+        WdfWaitLockAcquire(ctx->FdcLock, NULL);
+        status = FdcSenseInterrupt(ctx, &st0, &pcn);
+        WdfWaitLockRelease(ctx->FdcLock);
+        if (NT_SUCCESS(status)) {
+            result.Length = 2;
+            result.Bytes[0] = st0;
+            result.Bytes[1] = pcn;
+        }
+        DftFdcCompleteFdcResult(Request, status, &result, &bytesReturned);
+        return;
+    }
+
     case IOCTL_DFTFDC_RECALIBRATE:
     {
         DFTFDC_FDC_COMMAND_RESULT result;
@@ -242,6 +260,208 @@ DftFdcEvtIoDeviceControl(
         ctx->TransferMode = (UCHAR)in->TransferMode;
         status = STATUS_SUCCESS;
         WdfRequestComplete(Request, status);
+        return;
+    }
+
+
+    case IOCTL_DFTFDC_GET_INSTANCE_INFO:
+    {
+        DFTFDC_INSTANCE_INFO info;
+        RtlZeroMemory(&info, sizeof(info));
+        info.InstanceId = ctx->InstanceId;
+        RtlCopyMemory(info.NtDeviceName, ctx->NtDeviceName, sizeof(info.NtDeviceName));
+        RtlCopyMemory(info.DosDeviceName, ctx->DosDeviceName, sizeof(info.DosDeviceName));
+        status = DftFdcCopyToRequest(Request, &info, sizeof(info), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_SET_FDC_BASE:
+    {
+        PDFTFDC_SET_FDC_BASE_REQUEST in;
+        DFTFDC_FDC_PROBE_INFO info;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        if (in->BasePort > 0xFFF8u) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        WdfWaitLockAcquire(ctx->FdcLock, NULL);
+        ctx->FdcBase = in->BasePort;
+        RtlZeroMemory(&info, sizeof(info));
+        info.Status = STATUS_SUCCESS;
+        info.BasePort = ctx->FdcBase;
+        info.MainStatus = FdcReadMsr(ctx);
+        info.DigitalInput = FdcReadDir(ctx);
+        info.IrqCount = (ULONG)ctx->IrqCount;
+        info.TransferMode = ctx->TransferMode;
+        WdfWaitLockRelease(ctx->FdcLock);
+        status = DftFdcCopyToRequest(Request, &info, sizeof(info), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_RAW_PORT_READ:
+    {
+        PDFTFDC_RAW_PORT_REQUEST in;
+        DFTFDC_RAW_PORT_RESULT out;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        RtlZeroMemory(&out, sizeof(out));
+        out.Status = STATUS_SUCCESS;
+        out.Port = in->Port;
+        WdfWaitLockAcquire(ctx->FdcLock, NULL);
+        out.Value = FdcReadAbsolutePort(in->Port);
+        WdfWaitLockRelease(ctx->FdcLock);
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_RAW_PORT_WRITE:
+    {
+        PDFTFDC_RAW_PORT_REQUEST in;
+        DFTFDC_RAW_PORT_RESULT out;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        RtlZeroMemory(&out, sizeof(out));
+        out.Status = STATUS_SUCCESS;
+        out.Port = in->Port;
+        WdfWaitLockAcquire(ctx->FdcLock, NULL);
+        FdcWriteAbsolutePort(in->Port, in->Value);
+        /*
+         * Do not read back after a raw write. 0x3F5/0x83F5 is the FDC FIFO;
+         * reading it as a "readback" can consume result bytes or disturb the
+         * command/result phase. Return the written value as an echo only.
+         */
+        out.Value = in->Value;
+        WdfWaitLockRelease(ctx->FdcLock);
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_RAW_PORT_RANGE:
+    {
+        PDFTFDC_PORT_RANGE_REQUEST in;
+        DFTFDC_PORT_RANGE_RESULT out;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        if (in->Length == 0 || in->Length > DFTFDC_MAX_PORT_RANGE_BYTES ||
+            (ULONG)in->BasePort + (ULONG)in->Length > 0x10000ul) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        RtlZeroMemory(&out, sizeof(out));
+        out.Status = STATUS_SUCCESS;
+        out.BasePort = in->BasePort;
+        out.Length = in->Length;
+        WdfWaitLockAcquire(ctx->FdcLock, NULL);
+        FdcReadAbsoluteRange(in->BasePort, in->Length, out.Values);
+        WdfWaitLockRelease(ctx->FdcLock);
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_ENABLE_FDC_DECODE:
+    {
+        PDFTFDC_ENABLE_FDC_DECODE_REQUEST in;
+        DFTFDC_ENABLE_FDC_DECODE_RESULT out;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        WdfWaitLockAcquire(ctx->FdcLock, NULL);
+        status = It8888EnableFdcDecode(ctx, in->DecodeTarget, &out);
+        WdfWaitLockRelease(ctx->FdcLock);
+        if (!NT_SUCCESS(status)) {
+            /* Return the decode result structure anyway; it contains Status. */
+        }
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_PCI_CONFIG_DUMP:
+    {
+        PDFTFDC_PCI_CONFIG_DUMP_REQUEST in;
+        DFTFDC_PCI_CONFIG_DUMP_RESULT out;
+        ULONG length;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        if (in->Offset >= DFTFDC_MAX_PCI_CONFIG_BYTES) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        length = in->Length;
+        if (length == 0) {
+            length = DFTFDC_MAX_PCI_CONFIG_BYTES - in->Offset;
+        }
+        if (length > DFTFDC_MAX_PCI_CONFIG_BYTES || in->Offset + length > DFTFDC_MAX_PCI_CONFIG_BYTES) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        RtlZeroMemory(&out, sizeof(out));
+        out.Offset = in->Offset;
+        out.Length = length;
+        status = It8888ReadPciConfig(ctx, in->Offset, out.Data, length);
+        out.Status = (ULONG)status;
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+
+    case IOCTL_DFTFDC_PCI_CONFIG_READ:
+    {
+        PDFTFDC_PCI_CONFIG_RW_REQUEST in;
+        DFTFDC_PCI_CONFIG_RW_RESULT out;
+        ULONG value;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        RtlZeroMemory(&out, sizeof(out));
+        out.Offset = in->Offset;
+        out.Width = in->Width;
+        status = It8888ReadPciConfigValue(ctx, in->Offset, in->Width, &value);
+        out.Status = (ULONG)status;
+        out.ValueBefore = value;
+        out.ValueAfter = value;
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_PCI_CONFIG_WRITE:
+    {
+        PDFTFDC_PCI_CONFIG_RW_REQUEST in;
+        DFTFDC_PCI_CONFIG_RW_RESULT out;
+        ULONG before;
+        ULONG after;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        RtlZeroMemory(&out, sizeof(out));
+        out.Offset = in->Offset;
+        out.Width = in->Width;
+        status = It8888WritePciConfigValue(ctx, in->Offset, in->Width, in->Value, &before, &after);
+        out.Status = (ULONG)status;
+        out.ValueBefore = before;
+        out.ValueAfter = after;
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
+        return;
+    }
+
+    case IOCTL_DFTFDC_BRIDGE_IOWIN:
+    {
+        PDFTFDC_BRIDGE_IOWIN_REQUEST in;
+        DFTFDC_BRIDGE_IOWIN_RESULT out;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        status = It8888ProgramBridgeIoWindow(in->Bus, in->Device, in->Function, in->IoStart, in->IoEnd, &out);
+        if (!NT_SUCCESS(status)) {
+            /* Return the result structure anyway; it contains Status. */
+        }
+        status = DftFdcCopyToRequest(Request, &out, sizeof(out), &bytesReturned);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
         return;
     }
 

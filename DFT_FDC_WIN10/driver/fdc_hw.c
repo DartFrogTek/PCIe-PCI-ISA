@@ -19,6 +19,37 @@ FdcWritePort(
     WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)(Ctx->FdcBase + Offset), Value);
 }
 
+
+UCHAR
+FdcReadAbsolutePort(
+    _In_ USHORT Port
+    )
+{
+    return READ_PORT_UCHAR((PUCHAR)(ULONG_PTR)Port);
+}
+
+VOID
+FdcWriteAbsolutePort(
+    _In_ USHORT Port,
+    _In_ UCHAR Value
+    )
+{
+    WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)Port, Value);
+}
+
+VOID
+FdcReadAbsoluteRange(
+    _In_ USHORT BasePort,
+    _In_ USHORT Length,
+    _Out_writes_(Length) PUCHAR Values
+    )
+{
+    USHORT i;
+    for (i = 0; i < Length; i++) {
+        Values[i] = FdcReadAbsolutePort((USHORT)(BasePort + i));
+    }
+}
+
 UCHAR
 FdcReadMsr(
     _In_ PDEVICE_CONTEXT Ctx
@@ -153,6 +184,25 @@ FdcDrainResult(
     }
 
     return STATUS_IO_TIMEOUT;
+}
+
+
+VOID
+FdcFlushResultPhase(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG TimeoutMs
+    )
+{
+    DFTFDC_FDC_COMMAND_RESULT ignored;
+
+    /*
+     * Best-effort cleanup for pass-1 diagnostics.  If a previous command left
+     * result bytes pending, drain them before issuing the next command.  This is
+     * especially useful for experimental DDMA where a failed command may leave
+     * the FDC in result phase even though the caller is about to reprogram DMA.
+     */
+    RtlZeroMemory(&ignored, sizeof(ignored));
+    (VOID)FdcDrainResult(Ctx, &ignored, TimeoutMs);
 }
 
 NTSTATUS

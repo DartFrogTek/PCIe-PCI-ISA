@@ -1,5 +1,51 @@
 #include "driver.h"
 
+
+static
+NTSTATUS
+DftFdcMakeIndexedName(
+    _Out_writes_(CchBuffer) PWCHAR Buffer,
+    _In_ ULONG CchBuffer,
+    _In_ PCWSTR Prefix,
+    _In_ ULONG InstanceId
+    )
+{
+    ULONG i = 0;
+    ULONG n = InstanceId;
+    ULONG digits = 0;
+    WCHAR tmp[16];
+
+    if (Buffer == NULL || Prefix == NULL || CchBuffer == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    while (Prefix[i] != L'\0') {
+        if (i + 1 >= CchBuffer) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        Buffer[i] = Prefix[i];
+        i++;
+    }
+
+    do {
+        if (digits >= RTL_NUMBER_OF(tmp)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        tmp[digits++] = (WCHAR)(L'0' + (n % 10));
+        n /= 10;
+    } while (n != 0);
+
+    if (i + digits >= CchBuffer) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    while (digits != 0) {
+        Buffer[i++] = tmp[--digits];
+    }
+    Buffer[i] = L'\0';
+    return STATUS_SUCCESS;
+}
+
 static
 NTSTATUS
 DftFdcAllocateDmaBuffer(
@@ -64,14 +110,51 @@ DftFdcCreateDevice(
     UNICODE_STRING ntName;
     UNICODE_STRING symLink;
     WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
+    ULONG instanceId;
+    WCHAR ntNameBuffer[DFTFDC_MAX_DEVICE_NAME_CHARS];
+    WCHAR dosNameBuffer[DFTFDC_MAX_DEVICE_NAME_CHARS];
+
+    instanceId = (ULONG)InterlockedIncrement(&g_DftFdcNextInstance);
+
+    status = DftFdcMakeIndexedName(ntNameBuffer,
+                                    RTL_NUMBER_OF(ntNameBuffer),
+                                    DFTFDC_NT_DEVICE_PREFIX,
+                                    instanceId);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = DftFdcMakeIndexedName(dosNameBuffer,
+                                    RTL_NUMBER_OF(dosNameBuffer),
+                                    DFTFDC_DOS_DEVICE_PREFIX,
+                                    instanceId);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
 
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_UNKNOWN);
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
 
-    RtlInitUnicodeString(&ntName, DFTFDC_NT_DEVICE_NAME);
+    /*
+       Pass 1 exposes a named diagnostic control device.  Without an explicit
+       SDDL, the default security on some Windows installs allows the driver to
+       load but returns ERROR_ACCESS_DENIED when dftfdcctl opens \\.\DftFdcN
+       from a normal shell.  Keep this permissive for hardware bring-up; Pass 2
+       can tighten it if desired.
+    */
+    {
+        DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)");
+        status = WdfDeviceInitAssignSDDLString(DeviceInit, &sddl);
+        if (!NT_SUCCESS(status)) {
+            DftFdcTrace("WdfDeviceInitAssignSDDLString failed %!STATUS!\n", status);
+            return status;
+        }
+    }
+
+    RtlInitUnicodeString(&ntName, ntNameBuffer);
     status = WdfDeviceInitAssignName(DeviceInit, &ntName);
     if (!NT_SUCCESS(status)) {
-        DftFdcTrace("WdfDeviceInitAssignName failed %!STATUS!\n", status);
+        DftFdcTrace("WdfDeviceInitAssignName %ws failed %!STATUS!\n", ntNameBuffer, status);
         return status;
     }
 
@@ -92,6 +175,9 @@ DftFdcCreateDevice(
     ctx = DftFdcGetContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ctx->InstanceId = instanceId;
+    RtlCopyMemory(ctx->NtDeviceName, ntNameBuffer, sizeof(ctx->NtDeviceName));
+    RtlCopyMemory(ctx->DosDeviceName, dosNameBuffer, sizeof(ctx->DosDeviceName));
     ctx->FdcBase = DFTFDC_DEFAULT_FDC_BASE;
     ctx->Drive = DFTFDC_DEFAULT_DRIVE;
     ctx->TransferMode = DFTFDC_TRANSFER_PIO;
@@ -119,14 +205,14 @@ DftFdcCreateDevice(
         status = STATUS_SUCCESS;
     }
 
-    RtlInitUnicodeString(&symLink, DFTFDC_DOS_DEVICE_NAME);
+    RtlInitUnicodeString(&symLink, dosNameBuffer);
     status = WdfDeviceCreateSymbolicLink(device, &symLink);
     if (!NT_SUCCESS(status)) {
         DftFdcTrace("WdfDeviceCreateSymbolicLink failed %!STATUS!\n", status);
         return status;
     }
 
-    DftFdcTrace("Device created: \\.\\DftFdc0\n");
+    DftFdcTrace("Device created: %ws -> %ws\n", ntNameBuffer, dosNameBuffer);
     return STATUS_SUCCESS;
 }
 

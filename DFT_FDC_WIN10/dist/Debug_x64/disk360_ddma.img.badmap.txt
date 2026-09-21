@@ -1,0 +1,90 @@
+# dftfdcctl dump-image badmap/recovery log
+# image=disk360_ddma.img geometry=360k retries=20
+BAD lba=71 C/H/S=3/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 03 01 09 02
+BAD lba=118 C/H/S=6/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 06 01 02 02
+RECOVER lba=125 C/H/S=6/1/9 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=136 C/H/S=7/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 07 01 02 02
+RECOVER lba=143 C/H/S=7/1/9 attempt=11 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=151 C/H/S=8/0/8 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 08 00 08 02
+BAD lba=154 C/H/S=8/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 08 01 02 02
+BAD lba=161 C/H/S=8/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 08 01 09 02
+BAD lba=179 C/H/S=9/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 09 01 09 02
+RECOVER lba=187 C/H/S=10/0/8 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=190 C/H/S=10/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 0a 01 02 02
+RECOVER lba=195 C/H/S=10/1/7 attempt=5 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=196 C/H/S=10/1/8 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=197 C/H/S=10/1/9 attempt=3 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=203 C/H/S=11/0/6 attempt=12 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=205 C/H/S=11/0/8 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=208 C/H/S=11/1/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 0b 01 02 02
+BAD lba=213 C/H/S=11/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 0b 01 07 02
+RECOVER lba=214 C/H/S=11/1/8 attempt=12 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=231 C/H/S=12/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 0c 01 07 02
+RECOVER lba=239 C/H/S=13/0/6 attempt=13 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=244 C/H/S=13/1/2 attempt=19 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=249 C/H/S=13/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 0d 01 07 02
+BAD lba=251 C/H/S=13/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 0d 01 09 02
+RECOVER lba=257 C/H/S=14/0/6 attempt=6 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=262 C/H/S=14/1/2 attempt=5 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=341 C/H/S=18/1/9 attempt=3 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=375 C/H/S=20/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 14 01 07 02
+BAD lba=377 C/H/S=20/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 14 01 09 02
+BAD lba=393 C/H/S=21/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 15 01 07 02
+BAD lba=395 C/H/S=21/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 15 01 09 02
+RECOVER lba=434 C/H/S=24/0/3 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=467 C/H/S=25/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 19 01 09 02
+RECOVER lba=481 C/H/S=26/1/5 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=485 C/H/S=26/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1a 01 09 02
+RECOVER lba=490 C/H/S=27/0/5 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=503 C/H/S=27/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1b 01 09 02
+BAD lba=519 C/H/S=28/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1c 01 07 02
+BAD lba=521 C/H/S=28/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1c 01 09 02
+BAD lba=537 C/H/S=29/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1d 01 07 02
+BAD lba=539 C/H/S=29/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 00 1d 01 09 02
+BAD lba=544 C/H/S=30/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 1e 00 05 02
+BAD lba=555 C/H/S=30/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1e 01 07 02
+BAD lba=557 C/H/S=30/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1e 01 09 02
+BAD lba=562 C/H/S=31/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 1f 00 05 02
+RECOVER lba=573 C/H/S=31/1/7 attempt=4 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=575 C/H/S=31/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 1f 01 09 02
+BAD lba=580 C/H/S=32/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 20 00 05 02
+RECOVER lba=589 C/H/S=32/1/5 attempt=5 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+RECOVER lba=592 C/H/S=32/1/8 attempt=3 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=593 C/H/S=32/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 20 01 09 02
+BAD lba=598 C/H/S=33/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 21 00 05 02
+RECOVER lba=607 C/H/S=33/1/5 attempt=16 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=609 C/H/S=33/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 21 01 07 02
+BAD lba=611 C/H/S=33/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 21 01 09 02
+BAD lba=616 C/H/S=34/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 22 00 05 02
+RECOVER lba=625 C/H/S=34/1/5 attempt=2 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=627 C/H/S=34/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 22 01 07 02
+RECOVER lba=628 C/H/S=34/1/8 attempt=8 status=0x00000000 flags=0x00000180 data_bytes=512 result_len=7
+BAD lba=629 C/H/S=34/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 22 01 09 02
+BAD lba=634 C/H/S=35/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 23 00 05 02
+BAD lba=647 C/H/S=35/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 00 23 01 09 02
+BAD lba=652 C/H/S=36/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 24 00 05 02
+BAD lba=661 C/H/S=36/1/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 24 01 05 02
+BAD lba=663 C/H/S=36/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 24 01 07 02
+BAD lba=664 C/H/S=36/1/8 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 24 01 08 02
+BAD lba=665 C/H/S=36/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 24 01 09 02
+BAD lba=670 C/H/S=37/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 25 00 05 02
+BAD lba=675 C/H/S=37/1/1 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 25 01 01 02
+BAD lba=679 C/H/S=37/1/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 25 01 05 02
+BAD lba=680 C/H/S=37/1/6 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 25 01 06 02
+BAD lba=681 C/H/S=37/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 25 01 07 02
+BAD lba=682 C/H/S=37/1/8 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 25 01 08 02
+BAD lba=683 C/H/S=37/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 01 01 25 01 09 02
+BAD lba=688 C/H/S=38/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 26 00 05 02
+BAD lba=693 C/H/S=38/1/1 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 26 01 01 02
+BAD lba=697 C/H/S=38/1/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 26 01 05 02
+BAD lba=698 C/H/S=38/1/6 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 26 01 06 02
+BAD lba=699 C/H/S=38/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 26 01 07 02
+BAD lba=700 C/H/S=38/1/8 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 01 01 26 01 08 02
+BAD lba=701 C/H/S=38/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 26 01 09 02
+BAD lba=706 C/H/S=39/0/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=40 20 20 27 00 05 02
+BAD lba=711 C/H/S=39/1/1 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 27 01 01 02
+BAD lba=715 C/H/S=39/1/5 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 27 01 05 02
+BAD lba=716 C/H/S=39/1/6 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 27 01 06 02
+BAD lba=717 C/H/S=39/1/7 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 27 01 07 02
+BAD lba=718 C/H/S=39/1/8 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 27 01 08 02
+BAD lba=719 C/H/S=39/1/9 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000185 result_len=7 result=44 20 20 27 01 09 02

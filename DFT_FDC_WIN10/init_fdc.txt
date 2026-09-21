@@ -1,0 +1,14 @@
+cd C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_FDC_WIN10
+.\build_sign_deploy.bat
+
+cd .\dist\Debug_x64
+.\dftfdcctl.exe version
+
+.\dftfdcctl.exe --index 0 fdc-init-primary
+.\dftfdcctl.exe --index 0 reset
+.\dftfdcctl.exe --index 0 sense
+.\dftfdcctl.exe --index 0 recal
+.\dftfdcctl.exe --index 0 seek 1
+
+# With Disk and Drive Closed
+.\dftfdcctl.exe --index 0 read-id

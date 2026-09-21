@@ -1,0 +1,28 @@
+# dftfdcctl dump-image badmap/recovery log
+# image=disk360_retry.img geometry=360k retries=12
+RECOVER lba=1 C/H/S=0/0/2 attempt=3 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=19 C/H/S=1/0/2 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=22 C/H/S=1/0/5 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=25 C/H/S=1/0/8 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=56 C/H/S=3/0/3 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=83 C/H/S=4/1/3 attempt=2 status=0x00000000 flags=0x000000a0 data_bytes=512 result_len=7
+RECOVER lba=147 C/H/S=8/0/4 attempt=2 status=0x00000000 flags=0x000000a0 data_bytes=512 result_len=7
+RECOVER lba=196 C/H/S=10/1/8 attempt=3 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=286 C/H/S=15/1/8 attempt=3 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=385 C/H/S=21/0/8 attempt=2 status=0x00000000 flags=0x000000a0 data_bytes=512 result_len=7
+RECOVER lba=405 C/H/S=22/1/1 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=458 C/H/S=25/0/9 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=467 C/H/S=25/1/9 attempt=7 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=503 C/H/S=27/1/9 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=521 C/H/S=28/1/9 attempt=8 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=539 C/H/S=29/1/9 attempt=9 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=557 C/H/S=30/1/9 attempt=4 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=629 C/H/S=34/1/9 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=644 C/H/S=35/1/6 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+BAD lba=647 C/H/S=35/1/9 status=0xc00000b5 data_bytes=7 last_msr=0x80 flags=0x0000008b result_len=0 result=
+RECOVER lba=665 C/H/S=36/1/9 attempt=10 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=682 C/H/S=37/1/8 attempt=4 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
+RECOVER lba=683 C/H/S=37/1/9 attempt=9 status=0x00000000 flags=0x000000c4 data_bytes=512 result_len=7
+BAD lba=700 C/H/S=38/1/8 status=0xc00000b5 data_bytes=7 last_msr=0x80 flags=0x0000008b result_len=0 result=
+RECOVER lba=701 C/H/S=38/1/9 attempt=10 status=0x00000000 flags=0x000000c4 data_bytes=512 result_len=7
+RECOVER lba=719 C/H/S=39/1/9 attempt=2 status=0x00000000 flags=0x00000090 data_bytes=512 result_len=7
