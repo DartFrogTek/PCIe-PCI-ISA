@@ -1,3 +1,96 @@
+# Pass 1.16 / build 17 - review fixes (PIO correctness, DDMA verification, IRQL)
+
+This build applies the findings from the code review of 1.15.  **It is intentionally
+stricter**: sectors that the old build silently accepted as "512 bytes captured" can
+now fail and go through retry.  That is the point; those were the shifted/corrupt
+payloads `dump-image-verify` was catching.
+
+## Driver changes
+
+**`fdc_rw.c` - PIO data phase is now NDM-aware.**
+MSR bit 5 (NDM) is 1 only during the non-DMA execution phase and drops to 0 the
+moment the result phase starts.  The old loop could not tell data bytes from result
+bytes (both show `RQM|DIO|CB`), so whenever the FDC aborted mid-sector (overrun, CRC,
+missing AM) the 7 result bytes were consumed as data and only a `C H R N` / `H R N` /
+`R N` tail was left for the drain.  The loop now stops the instant NDM clears and
+reports it as `NDM_EARLY_END` (flag `0x400`).
+
+**Tail promotion and the "512 bytes => success" override are removed.**  Both
+accepted corrupted sectors.
+
+**Correct no-TC success predicate.**  Without terminal count the 765 *always* ends
+READ DATA with `ST0=40 ST1=80 ST2=00` (abnormal termination, End-of-Cylinder).  That
+is the documented ending, not a quirk, and is now the primary PIO success case
+(`EOC_NORMAL_NO_TC`, flag `0x20`).  Any other ST1/ST2 bit is a real error.
+
+**Data phase runs at DISPATCH_LEVEL after the first byte.**  Non-DMA reads give the
+host one byte-time (16 us @500k, 27 us @300k) per byte or the FDC flags overrun; a
+preemptible PASSIVE thread cannot guarantee that.  ~8-14 ms at DISPATCH per sector.
+The wait for the first byte (up to a full rotation) stays at PASSIVE.
+
+**DDMA "CHRN mismatch" re-interpreted.**  Under DMA the FDC terminates normally on TC
+and, per the uPD765/82077 datasheet, reports the *next* sector ID: `C+1 / H / 1` when
+`R == EOT` (always, since EOT=R here).  The "advanced" CHRN you saw on clean DDMA reads
+was correct controller behavior.  `FdcResultChrnIsPlausible()` now accepts either the
+exact echo or the datasheet-advanced form; anything else is a hard failure.
+
+**`fdc_dma.c` / `it8888_ddma.c` - DDMA completion is verified from the engine.**
+After the result phase the driver reads the IT8888 DDMA ch2 status byte (+8) and
+current count (+4/+5).  A completed 8237-style transfer wraps the count to `0xFFFF`
+and sets the TC bit.  If neither is true the sector is rejected with
+`DDMA_COUNT_RESIDUAL` (`0x800`) / `DDMA_NO_TC` (`0x1000`).  Cfg_44h is read back after
+every write; a mismatch is reported as `DDMA_CFG_MISMATCH` (`0x2000`).  An EOC-only
+ending under DDMA now means "TC never reached the FDC" and fails.
+
+**`interrupt.c` - IRQL fix.**  `KeSetEvent` was called from the ISR at DIRQL (it
+requires `<= DISPATCH_LEVEL`).  The event is now set from the DPC.  The ISR still
+claims the interrupt unconditionally without acknowledging the FDC; see the comment in
+the file before relying on a real IRQ path.
+
+**`fdc_cmd.c` - head settle and SPECIFY.**  15 ms settle after SEEK END and after
+RECALIBRATE (`FDC_HEAD_SETTLE_MS`).  HLT raised from 2 (4 ms @500k) to 0x10
+(32 ms @500k, ~53 ms @300k); the old comment claimed 16 ms.
+
+**`device.c` - bounce buffer below 16 MB first.**  So the classic 24-bit ISA DMA
+address path is used and the IT8888 extended-A[31:24] mode (whose `+3` register
+semantics are unconfirmed) is normally never exercised.  Falls back to <4 GB.
+
+## Tool changes
+
+- `dump-image`, `dump-image-ddma`, `dump-image-ddma-safe`, `dump-image-verify` now
+  accept a sector only when the driver reports `Status == 0`.  The old `warn512`
+  counter is now `rejected512`: attempts that returned 512 bytes but failed the
+  driver's checks.
+- `read-sector` prints a decoded flag list after the raw result bytes.
+
+## Still open (not changed in this build)
+
+- Confirm `+0xF` mask-register semantics and Cfg_44h bit 3 against the IT8888
+  datasheet (comments in `it8888_ddma.c`).
+- Move the bounce buffer to `WdfDmaEnablerCreate` + `WdfCommonBufferCreate` for
+  IOMMU safety (Pass 2).
+- ISR source acknowledgement before using the IRQ path for real.
+- `FdcWaitRqm` still assumes 10 us per poll; each MSR read is a PCIe->PCI->ISA round
+  trip, so stated millisecond timeouts are optimistic.
+
+Suggested re-test:
+
+```powershell
+.\dftfdcctl.exe --index 0 version            # expect 0.1.16 build 17
+.\dftfdcctl.exe --index 0 fdc-init-primary
+.\dftfdcctl.exe --index 0 geometry 360k
+.\dftfdcctl.exe --index 0 reset
+.\dftfdcctl.exe --index 0 recal
+.\dftfdcctl.exe --index 0 read-id
+.\dftfdcctl.exe --index 0 read-sector 0 pio_lba000.bin        # expect flags EOC_NORMAL_NO_TC
+.\dftfdcctl.exe --index 0 transfer ddma
+.\dftfdcctl.exe --index 0 read-sector 0 ddma_lba000.bin       # expect no DDMA_* flags
+.\dftfdcctl.exe --index 0 dump-image 360k disk360_116.img 20
+```
+
+Binaries in `dist\Debug_x64` and the `x64\Debug` intermediates were removed from this
+copy because they predate these source changes; rebuild with `build_all_direct.bat`.
+
 # Pass 1.14 / build 15 experimental DDMA channel-2 path
 
 This build keeps the known-good PIO/retry dumper and adds an experimental IT8888 DDMA channel-2 implementation for floppy READ DATA.  The new test path is intentionally separate:

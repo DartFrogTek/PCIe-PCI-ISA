@@ -5,6 +5,38 @@
 #include <string.h>
 #include "public.h"
 
+/* Pass 1.16: human-readable decode of DFTFDC_READDBG_* bits. */
+static void print_read_flags(ULONG flags)
+{
+    static const struct { ULONG bit; const char* name; } names[] = {
+        { DFTFDC_READDBG_SHORT_DATA,          "SHORT_DATA" },
+        { DFTFDC_READDBG_RESULT_SHORT,        "RESULT_SHORT" },
+        { DFTFDC_READDBG_BAD_FDC_STATUS,      "BAD_FDC_STATUS" },
+        { DFTFDC_READDBG_PIO_TIMEOUT,         "PIO_TIMEOUT" },
+        { DFTFDC_READDBG_TAIL_ACCEPTED,       "TAIL_ACCEPTED(legacy)" },
+        { DFTFDC_READDBG_EOC_ACCEPTED,        "EOC_NORMAL_NO_TC" },
+        { DFTFDC_READDBG_FULL_DATA_ACCEPTED,  "FULL_DATA_ACCEPTED(legacy)" },
+        { DFTFDC_READDBG_DOUBLE_STEP_SEEK,    "DOUBLE_STEP" },
+        { DFTFDC_READDBG_DDMA_PATH,           "DDMA" },
+        { DFTFDC_READDBG_CHRN_MISMATCH,       "CHRN_MISMATCH" },
+        { DFTFDC_READDBG_NDM_EARLY_END,       "NDM_EARLY_END" },
+        { DFTFDC_READDBG_DDMA_COUNT_RESIDUAL, "DDMA_COUNT_RESIDUAL" },
+        { DFTFDC_READDBG_DDMA_NO_TC,          "DDMA_NO_TC" },
+        { DFTFDC_READDBG_DDMA_CFG_MISMATCH,   "DDMA_CFG_MISMATCH" },
+    };
+    size_t i;
+    int first = 1;
+    if (flags == 0) { printf("flags: (none)\n"); return; }
+    printf("flags:");
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (flags & names[i].bit) {
+            printf("%s%s", first ? " " : "|", names[i].name);
+            first = 0;
+        }
+    }
+    printf("\n");
+}
+
 static WCHAR g_DevicePath[128] = DFTFDC_USER_DEVICE_PATH_W;
 
 static void usage(void)
@@ -820,6 +852,7 @@ static int cmd_read_sector(HANDLE h, int argc, char** argv)
         for (i = 0; i < out.ResultLength && i < DFTFDC_MAX_FDC_RESULT_BYTES; i++) printf(" %02x", out.Result[i]);
         printf("\n");
     }
+    print_read_flags(out.DebugFlags);
 
     if (out.Status != 0) {
         if (out.DataBytesRead != 0) {
@@ -981,10 +1014,15 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
                 return 1;
             }
 
-            if (out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
+            /*
+             * Pass 1.16: the driver now decides success (NDM-aware PIO loop,
+             * correct no-TC status predicate, DDMA TC/count verification).
+             * A 512-byte payload with a failing status is a corrupt sector,
+             * not a "warning"; retry it.  warn512 now counts those rejects.
+             */
+            if (out.Status == 0 && out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
                 got = 1;
-                if (out.Status == 0) ok++;
-                else warn512++;
+                ok++;
                 if ((out.DebugFlags & DFTFDC_READDBG_CHRN_MISMATCH) != 0) {
                     chrnMismatch++;
                     if (badmap != INVALID_HANDLE_VALUE && chrnMismatch <= 64) {
@@ -1010,6 +1048,7 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
                 break;
             }
 
+            if (out.DataBytesRead == DFTFDC_SECTOR_BYTES) warn512++;
             lastBad = out;
 
             if (safeDdma && attempt < maxRetries) {
@@ -1061,7 +1100,7 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
         }
 
         if ((lba % 18) == 17 || lba + 1 == totalSectors) {
-            printf("%lu/%lu sectors ok=%lu warn512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu\r",
+            printf("%lu/%lu sectors ok=%lu rejected512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu\r",
                    lba + 1, totalSectors, ok, warn512, recovered, failed, chrnMismatch);
             fflush(stdout);
         }
@@ -1070,7 +1109,7 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
     CloseHandle(img);
     if (badmap != INVALID_HANDLE_VALUE) CloseHandle(badmap);
 
-    printf("\nDONE wrote %s sectors=%lu bytes=%lu ok=%lu warn512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu badmap=%s\n",
+    printf("\nDONE wrote %s sectors=%lu bytes=%lu ok=%lu rejected512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu badmap=%s\n",
            argv[2], totalSectors, totalSectors * DFTFDC_SECTOR_BYTES, ok, warn512, recovered, failed, chrnMismatch, badmapPath);
     return failed == 0 ? 0 : 2;
 }
@@ -1221,7 +1260,7 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
                 return 1;
             }
 
-            if (out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
+            if (out.Status == 0 && out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
                 if (!haveBest) {
                     best = out;
                     haveBest = 1;

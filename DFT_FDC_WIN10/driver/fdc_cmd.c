@@ -20,15 +20,25 @@ FdcSpecify(
     NTSTATUS status;
     UCHAR b2;
 
-    /* Conservative defaults: SRT=6ms-ish, HUT=16ms-ish, HLT=16ms-ish. */
-    b2 = (UCHAR)(0x02u << 1);
+    /*
+     * Byte 1: SRT (high nibble, 16 - value, 1 ms units @500 kbps) | HUT (low
+     * nibble, 16 ms units @500 kbps).  0xDF = SRT 3 ms / HUT 240 ms at 500 kbps,
+     * scaling to 5 ms / 400 ms at 300 kbps.  FD-55GFR track-to-track is 3 ms.
+     *
+     * Byte 2: HLT (bits 7:1, 2 ms units @500 kbps) | ND (bit 0).
+     * Pass 1.16 fix: the old value 0x02 was only 4 ms @500k / 6.7 ms @300k
+     * (the comment claimed 16 ms).  A 5.25" drive wants ~30 ms head-load time,
+     * so use HLT = 0x10 (32 ms @500k, ~53 ms @300k).  HLT is only paid when the
+     * head is (re)loaded, not per sector.
+     */
+    b2 = (UCHAR)(FDC_SPECIFY_HLT << 1);
     if (NonDmaMode) {
         b2 |= 0x01u;
     }
 
     status = FdcWriteFifo(Ctx, FDC_CMD_SPECIFY);
     if (!NT_SUCCESS(status)) return status;
-    status = FdcWriteFifo(Ctx, 0xDF);
+    status = FdcWriteFifo(Ctx, FDC_SPECIFY_SRT_HUT);
     if (!NT_SUCCESS(status)) return status;
     status = FdcWriteFifo(Ctx, b2);
     if (!NT_SUCCESS(status)) return status;
@@ -171,6 +181,8 @@ FdcRecalibrate(
     } else {
         Ctx->CurrentCylinder = 0;
         Ctx->CurrentCylinderValid = TRUE;
+        /* Pass 1.16: head settle before the first read on the new track. */
+        FdcSmallDelayMs(FDC_HEAD_SETTLE_MS);
     }
 
 Done:
@@ -236,6 +248,14 @@ FdcSeek(
     } else {
         Ctx->CurrentCylinder = Cylinder;
         Ctx->CurrentCylinderValid = TRUE;
+        /*
+         * Pass 1.16: SEEK END arrives when stepping stops, not when the head
+         * has stopped bouncing.  BIOS and every mainstream driver wait ~15 ms
+         * here.  The FDC's HLT covers head *load*, not settle.  Skipping this
+         * is the classic cause of "first sector after a track change fails,
+         * retry succeeds".
+         */
+        FdcSmallDelayMs(FDC_HEAD_SETTLE_MS);
     }
 
 Done:

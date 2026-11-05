@@ -57,14 +57,36 @@ DftFdcAllocateDmaBuffer(
     PHYSICAL_ADDRESS boundary;
 
     low.QuadPart = 0;
-    high.QuadPart = 0xFFFFFFFFull;
-    boundary.QuadPart = 0x10000ull;
+    boundary.QuadPart = 0x10000ull;   /* never cross a 64 KB ISA DMA page */
 
+    /*
+     * Pass 1.16: try below 16 MB first so the classic 24-bit ISA DMA address
+     * (+0/+1/+2) is sufficient and the IT8888 "extended A[31:24]" mode
+     * (Cfg_44h bit 3, whose +3 register semantics are not yet confirmed) is
+     * never exercised.  Fall back to below 4 GB with EXTADDR if the low
+     * region is exhausted.
+     *
+     * Pass 2 note: replace this with WdfDmaEnablerCreate + WdfCommonBufferCreate
+     * so the buffer is reachable through an IOMMU (VT-d / Kernel DMA
+     * Protection).  A raw MmGetPhysicalAddress is only valid while the IOMMU
+     * is off or identity-mapped; with it on, IT8888 master writes are faulted
+     * and the only symptom is "DMA never completes".
+     */
+    high.QuadPart = 0x00FFFFFFull;
     Ctx->DmaBuffer = MmAllocateContiguousMemorySpecifyCache(DFTFDC_DMA_BUFFER_BYTES,
                                                             low,
                                                             high,
                                                             boundary,
                                                             MmCached);
+    if (Ctx->DmaBuffer == NULL) {
+        DftFdcTrace("DMA bounce buffer below 16MB unavailable, retrying below 4GB\n");
+        high.QuadPart = 0xFFFFFFFFull;
+        Ctx->DmaBuffer = MmAllocateContiguousMemorySpecifyCache(DFTFDC_DMA_BUFFER_BYTES,
+                                                                low,
+                                                                high,
+                                                                boundary,
+                                                                MmCached);
+    }
     if (Ctx->DmaBuffer == NULL) {
         DftFdcTrace("DMA bounce buffer allocation failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;

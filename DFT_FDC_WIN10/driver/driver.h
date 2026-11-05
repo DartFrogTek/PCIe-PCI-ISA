@@ -80,7 +80,8 @@ NTSTATUS It8888ProgramBridgeIoWindow(_In_ ULONG Bus, _In_ ULONG Device, _In_ ULO
 NTSTATUS It8888ProbeBridge(_In_ PDEVICE_CONTEXT Ctx, _Out_ PDFTFDC_BRIDGE_INFO Info);
 NTSTATUS It8888ConfigureFdcPath(_In_ PDEVICE_CONTEXT Ctx);
 NTSTATUS It8888EnableFdcDecode(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG DecodeTarget, _Out_ PDFTFDC_ENABLE_FDC_DECODE_RESULT Result);
-NTSTATUS It8888ProgramDmaChannel2(_In_ PDEVICE_CONTEXT Ctx, _In_ BOOLEAN DeviceToMemory, _In_ PHYSICAL_ADDRESS BufferPhysical, _In_ ULONG Length);
+NTSTATUS It8888ProgramDmaChannel2(_In_ PDEVICE_CONTEXT Ctx, _In_ BOOLEAN DeviceToMemory, _In_ PHYSICAL_ADDRESS BufferPhysical, _In_ ULONG Length, _Out_opt_ PBOOLEAN CfgMismatch);
+VOID It8888ReadDmaChannel2Completion(_Out_ PUCHAR Status, _Out_ PUSHORT CurrentCount, _Out_ PBOOLEAN TerminalCountReached);
 VOID It8888ClearDmaChannel2(_In_ PDEVICE_CONTEXT Ctx);
 
 UCHAR FdcReadPort(_In_ PDEVICE_CONTEXT Ctx, _In_ USHORT Offset);
@@ -112,5 +113,23 @@ NTSTATUS FdcRecalibrate(_In_ PDEVICE_CONTEXT Ctx, _Out_opt_ PDFTFDC_FDC_COMMAND_
 NTSTATUS FdcSeek(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Cylinder, _In_ ULONG Head, _Out_opt_ PDFTFDC_FDC_COMMAND_RESULT Result);
 NTSTATUS FdcReadId(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Head, _Out_ PDFTFDC_FDC_COMMAND_RESULT Result);
 NTSTATUS FdcReadSector(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Lba, _In_ ULONG UseChs, _In_ ULONG Cylinder, _In_ ULONG Head, _In_ ULONG Sector, _Out_ PDFTFDC_READ_SECTOR_RESULT Result);
-NTSTATUS FdcReadSectorPio(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Cylinder, _In_ ULONG Head, _In_ ULONG Sector, _Out_writes_bytes_(DFTFDC_SECTOR_BYTES) PUCHAR Data, _Out_ PDFTFDC_FDC_COMMAND_RESULT FdcResult, _Out_opt_ PULONG DataBytesRead, _Out_opt_ PUCHAR LastMsr, _Out_opt_ PBOOLEAN ResultTailPromoted, _Out_opt_ PBOOLEAN EndOfCylinderAccepted);
-NTSTATUS FdcReadSectorDdma(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Cylinder, _In_ ULONG Head, _In_ ULONG Sector, _Out_writes_bytes_(DFTFDC_SECTOR_BYTES) PUCHAR Data, _Out_ PDFTFDC_FDC_COMMAND_RESULT FdcResult);
+NTSTATUS FdcReadSectorPio(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Cylinder, _In_ ULONG Head, _In_ ULONG Sector, _Out_writes_bytes_(DFTFDC_SECTOR_BYTES) PUCHAR Data, _Out_ PDFTFDC_FDC_COMMAND_RESULT FdcResult, _Out_opt_ PULONG DataBytesRead, _Out_opt_ PUCHAR LastMsr, _Out_opt_ PBOOLEAN NdmEarlyEnd, _Out_opt_ PBOOLEAN EndOfCylinderAccepted);
+NTSTATUS FdcReadSectorDdma(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Cylinder, _In_ ULONG Head, _In_ ULONG Sector, _Out_writes_bytes_(DFTFDC_SECTOR_BYTES) PUCHAR Data, _Out_ PDFTFDC_FDC_COMMAND_RESULT FdcResult, _Out_ PULONG DebugFlags);
+
+/* Pass 1.16: shared result-phase helpers (fdc_rw.c) */
+#define FDC_RESULT_CLASS_SHORT      0u  /* fewer than 7 result bytes */
+#define FDC_RESULT_CLASS_NORMAL     1u  /* ST0 IC=00, ST1=00, ST2=00 (TC termination) */
+#define FDC_RESULT_CLASS_EOC_ONLY   2u  /* ST0 IC=01, ST1=80, ST2=00 (no-TC termination) */
+#define FDC_RESULT_CLASS_ERROR      3u  /* anything else */
+ULONG FdcClassifyReadResult(_In_ const DFTFDC_FDC_COMMAND_RESULT* FdcResult);
+VOID FdcComputeAdvancedChrn(_In_ ULONG Cylinder, _In_ ULONG Head, _In_ ULONG Sector, _In_ ULONG Eot, _Out_ PUCHAR AdvC, _Out_ PUCHAR AdvH, _Out_ PUCHAR AdvR);
+BOOLEAN FdcResultChrnIsPlausible(_In_ ULONG Cylinder, _In_ ULONG Head, _In_ ULONG Sector, _In_ const DFTFDC_FDC_COMMAND_RESULT* FdcResult);
+
+/*
+ * PIO data-phase timeouts (microseconds).  First byte may take a full
+ * rotation (167 ms @360 RPM) plus head load; subsequent bytes arrive one
+ * byte-time apart (16-27 us), so 50 ms is already very generous.  The
+ * per-byte wait runs at DISPATCH_LEVEL, so keep it short.
+ */
+#define FDC_PIO_FIRST_BYTE_TIMEOUT_US  1000000u
+#define FDC_PIO_BYTE_TIMEOUT_US        50000u
