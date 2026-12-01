@@ -6,6 +6,22 @@
 #include "public.h"
 
 /* Pass 1.16: human-readable decode of DFTFDC_READDBG_* bits. */
+/* Pass 1.17: one geometry parser for every command that takes <360k|360k-250|1200k>. */
+static int parse_geometry_arg(const char* arg, ULONG* geometryId, ULONG* totalSectors)
+{
+    if (_stricmp(arg, "360k") == 0 || _stricmp(arg, "360") == 0 || _stricmp(arg, "360k-300") == 0) {
+        *geometryId = DFTFDC_GEOMETRY_360K; *totalSectors = 720; return 1;
+    }
+    if (_stricmp(arg, "360k-250") == 0 || _stricmp(arg, "360-250") == 0 || _stricmp(arg, "360k250") == 0) {
+        *geometryId = DFTFDC_GEOMETRY_360K_250; *totalSectors = 720; return 1;
+    }
+    if (_stricmp(arg, "1200k") == 0 || _stricmp(arg, "1.2m") == 0 || _stricmp(arg, "1200") == 0) {
+        *geometryId = DFTFDC_GEOMETRY_1200K; *totalSectors = 2400; return 1;
+    }
+    fprintf(stderr, "unknown geometry: %s (use 360k, 360k-250 or 1200k)\n", arg);
+    return 0;
+}
+
 static void print_read_flags(ULONG flags)
 {
     static const struct { ULONG bit; const char* name; } names[] = {
@@ -69,7 +85,7 @@ static void usage(void)
     printf("  raw-out <port> <value>        write only; no readback, safe for FDC FIFO\n");
     printf("  raw-in-range <base> [length]\n");
     printf("  geometry\n");
-    printf("  geometry 360k|1200k\n");
+    printf("  geometry 360k|360k-250|1200k\n");
     printf("  transfer pio|ddma\n");
     printf("  reset\n");
     printf("  sense\n");
@@ -77,9 +93,9 @@ static void usage(void)
     printf("  seek <cyl> [head]\n");
     printf("  read-id\n");
     printf("  read-sector <lba> <out.bin>\n");
-    printf("  dump-image <360k|1200k> <out.img> [retries]  fast retrying one-process PIO sector dump\n");
-    printf("  dump-image-ddma <360k|1200k> <out.img> [retries]  experimental IT8888 DDMA channel-2 dump\n");
-    printf("  dump-image-verify <360k|1200k> <out.img> [attempts]  read-twice/compare dump; catches silent bad 512-byte reads\n");
+    printf("  dump-image <360k|360k-250|1200k> <out.img> [retries]  fast retrying one-process PIO sector dump\n");
+    printf("  dump-image-ddma <360k|360k-250|1200k> <out.img> [retries]  experimental IT8888 DDMA channel-2 dump\n");
+    printf("  dump-image-verify <360k|360k-250|1200k> <out.img> [attempts]  read-twice/compare dump; catches silent bad 512-byte reads\n");
     printf("  irq-count\n");
 }
 
@@ -216,6 +232,11 @@ static int cmd_list(void)
 
         if (ioctl_simple(h, IOCTL_DFTFDC_GET_INSTANCE_INFO, NULL, 0, &inst, sizeof(inst), &ret)) {
             printf(" instance=%lu nt=%S dos=%S", inst.InstanceId, inst.NtDeviceName, inst.DosDeviceName);
+            if (inst.PciBusNumber != 0xFFFFFFFFul) {
+                printf(" pci=%lu:%lu.%lu", inst.PciBusNumber, inst.PciDevice, inst.PciFunction);
+            } else {
+                printf(" pci=?");
+            }
         }
         if (ioctl_simple(h, IOCTL_DFTFDC_PROBE_FDC, NULL, 0, &probe, sizeof(probe), &ret)) {
             printf(" base=0x%04x MSR=%02x DIR=%02x irq=%lu", probe.BasePort, probe.MainStatus, probe.DigitalInput, probe.IrqCount);
@@ -238,7 +259,8 @@ static int cmd_instance(HANDLE h)
     DWORD ret;
     ZeroMemory(&info, sizeof(info));
     if (!ioctl_simple(h, IOCTL_DFTFDC_GET_INSTANCE_INFO, NULL, 0, &info, sizeof(info), &ret)) return 1;
-    printf("instance=%lu nt=%S dos=%S\n", info.InstanceId, info.NtDeviceName, info.DosDeviceName);
+    printf("instance=%lu nt=%S dos=%S pci=%lu:%lu.%lu\n", info.InstanceId, info.NtDeviceName, info.DosDeviceName,
+           info.PciBusNumber, info.PciDevice, info.PciFunction);
     return 0;
 }
 
@@ -669,13 +691,9 @@ static int cmd_set_geometry(HANDLE h, const char* arg)
     DWORD ret;
     ZeroMemory(&g, sizeof(g));
 
-    if (_stricmp(arg, "360k") == 0 || _stricmp(arg, "360") == 0) {
-        g.GeometryId = DFTFDC_GEOMETRY_360K;
-    } else if (_stricmp(arg, "1200k") == 0 || _stricmp(arg, "1.2m") == 0 || _stricmp(arg, "1200") == 0) {
-        g.GeometryId = DFTFDC_GEOMETRY_1200K;
-    } else {
-        fprintf(stderr, "unknown geometry: %s\n", arg);
-        return 1;
+    {
+        ULONG unusedTotal;
+        if (!parse_geometry_arg(arg, &g.GeometryId, &unusedTotal)) return 1;
     }
 
     if (!ioctl_simple(h, IOCTL_DFTFDC_SET_GEOMETRY, &g, sizeof(g), &g, sizeof(g), &ret)) return 1;
@@ -908,20 +926,11 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
     UCHAR filler[DFTFDC_SECTOR_BYTES];
 
     if (argc < 3) {
-        fprintf(stderr, "%s requires <360k|1200k> <out.img> [retries]\n", argv[0]);
+        fprintf(stderr, "%s requires <360k|360k-250|1200k> <out.img> [retries]\n", argv[0]);
         return 1;
     }
 
-    if (_stricmp(argv[1], "360k") == 0 || _stricmp(argv[1], "360") == 0) {
-        geometryId = DFTFDC_GEOMETRY_360K;
-        totalSectors = 720;
-    } else if (_stricmp(argv[1], "1200k") == 0 || _stricmp(argv[1], "1.2m") == 0 || _stricmp(argv[1], "1200") == 0) {
-        geometryId = DFTFDC_GEOMETRY_1200K;
-        totalSectors = 2400;
-    } else {
-        fprintf(stderr, "unknown geometry: %s\n", argv[1]);
-        return 1;
-    }
+    if (!parse_geometry_arg(argv[1], &geometryId, &totalSectors)) return 1;
 
     maxRetries = 12;
     if (argc >= 4) {
@@ -1137,7 +1146,6 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
     ULONG maxAttempts;
     ULONG lba;
     ULONG attempt;
-    ULONG i;
     ULONG ok;
     ULONG verified;
     ULONG single;
@@ -1165,20 +1173,11 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
     int sawMismatch;
 
     if (argc < 3) {
-        fprintf(stderr, "dump-image-verify requires <360k|1200k> <out.img> [attempts]\n");
+        fprintf(stderr, "dump-image-verify requires <360k|360k-250|1200k> <out.img> [attempts]\n");
         return 1;
     }
 
-    if (_stricmp(argv[1], "360k") == 0 || _stricmp(argv[1], "360") == 0) {
-        geometryId = DFTFDC_GEOMETRY_360K;
-        totalSectors = 720;
-    } else if (_stricmp(argv[1], "1200k") == 0 || _stricmp(argv[1], "1.2m") == 0 || _stricmp(argv[1], "1200") == 0) {
-        geometryId = DFTFDC_GEOMETRY_1200K;
-        totalSectors = 2400;
-    } else {
-        fprintf(stderr, "unknown geometry: %s\n", argv[1]);
-        return 1;
-    }
+    if (!parse_geometry_arg(argv[1], &geometryId, &totalSectors)) return 1;
 
     maxAttempts = 20;
     if (argc >= 4) {

@@ -130,19 +130,39 @@ NTSTATUS It8888EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 BOOLEAN It8888EvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
 {
   PDEVICE_CONTEXT ctx = DeviceGetContext(WdfInterruptGetDevice(Interrupt));
-  UNREFERENCED_PARAMETER(MessageID);
+  /*
+   * DIRQL: only counters and the DPC request live here.  KeSetEvent and the
+   * trace ring (WDF spinlock) require <= DISPATCH_LEVEL, so they moved to the
+   * DPC.  The ISR still claims the interrupt unconditionally; on a shared
+   * INTx line that must be revisited before relying on IRQ delivery.
+   */
   InterlockedIncrement(&ctx->IrqPending);
   ctx->IrqCount++;
   ctx->LastIrqVector = MessageID;
   ctx->LastIrqStatus = 0;
-  It8888Trace(ctx, IT8888_TRACE_IRQ, ctx->IrqCount, MessageID, 0);
-  KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
+  WdfInterruptQueueDpcForIsr(Interrupt);
   return TRUE;
 }
 
 VOID It8888EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
 {
-  UNREFERENCED_PARAMETER(Interrupt);
+  PDEVICE_CONTEXT ctx = DeviceGetContext(WdfInterruptGetDevice(Interrupt));
   UNREFERENCED_PARAMETER(AssociatedObject);
+
+  It8888Trace(ctx, IT8888_TRACE_IRQ, ctx->IrqCount, ctx->LastIrqVector, 0);
+
+  /*
+   * An ISA IRQ while a DDMA channel is armed is, for every device we care
+   * about (GF1 DMA-TC, SB DSP block done), the completion signal.  Tear the
+   * channel down with posted writes BEFORE user mode gets the event and
+   * starts touching the bridge, otherwise the next config/window read can
+   * freeze the machine (see ddma.c).
+   */
+  if (ctx->Ddma.Armed) {
+    It8888DdmaFinishRaw(ctx);
+    ctx->Ddma.AutoFinishCount++;
+  }
+
+  KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
 }
 

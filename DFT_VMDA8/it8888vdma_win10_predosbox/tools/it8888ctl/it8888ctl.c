@@ -7690,10 +7690,211 @@ static int cmd_gus_play_loaded_region_safe(HANDLE h, int ac, char **av)
 
     return 0;
 }
+
+/* ===================================================================== */
+/* 2026-12-01: DDMA finish + proven-path tone test                        */
+/* ===================================================================== */
+
+static int ddma_finish_once(HANDLE h, IT8888_DDMA_FINISH_RESULT *res)
+{
+    DWORD r;
+    IT8888_DDMA_FINISH_RESULT local;
+    if (!res) res = &local;
+    memset(res, 0, sizeof(*res));
+    /* The IOCTL may return STATUS_DEVICE_NOT_READY with a filled result. */
+    ioctl(h, IOCTL_IT8888_DDMA_FINISH, NULL, 0, res, sizeof(*res), &r);
+    printf("ddma-finish was_armed=%u ch=%u base=0x%04x cfg04=0x%08x auto_finish=%u -> %s\n",
+           res->WasArmed, res->Channel, res->Base, res->CfgCmdStatus, res->AutoFinishCount,
+           (res->CfgCmdStatus == 0xFFFFFFFFu) ? "DEVICE STILL NOT RESPONDING" : "device responding");
+    return (res->CfgCmdStatus == 0xFFFFFFFFu) ? 1 : 0;
+}
+
+static int cmd_ddma_finish(HANDLE h)
+{
+    return ddma_finish_once(h, NULL);
+}
+
+/*
+ * Wait for the GF1 to report DMA terminal count (reg 41h bit 6) using only
+ * ISA I/O - never the IT8888 DDMA window.  Returns 0 on TC, 1 on timeout.
+ */
+static int gus_wait_dma_tc(HANDLE h, uint16_t base, uint32_t timeout_ms, uint8_t *ctrl_out)
+{
+    uint32_t waited = 0;
+    uint8_t ctrl = 0;
+    while (waited <= timeout_ms) {
+        if (gus_selected_reg_read8_value(h, base, 0x41, &ctrl)) return 1;
+        if (ctrl & 0x40) { if (ctrl_out) *ctrl_out = ctrl; return 0; }
+        Sleep(10);
+        waited += 10;
+    }
+    if (ctrl_out) *ctrl_out = ctrl;
+    return 1;
+}
+
+/*
+ * gus-ddma-tone-test <gus_base> <dram_addr> <bytes> [wave] [freq] [play_ms] [channel]
+ *
+ * The whole proven path in one command:
+ *   1. synthesize <bytes> of 8-bit unsigned audio into the host DMA buffer
+ *   2. zero the target GUS DRAM region
+ *   3. ddma-arm <channel> RAM->ISA, ddma-start
+ *   4. GF1 DMA kick (reg 42h = dram>>4, reg 41h = 0x01)
+ *   5. wait for GF1 TC via reg 41h bit 6 (ISA I/O only)
+ *   6. ddma-finish (mask + master clear, then one config read)
+ *   7. verify the first 64 bytes of DRAM against the buffer
+ *   8. play the region with the existing loaded-region player
+ *
+ * wave: square | sine | noise | ramp   (default square)
+ */
+static int cmd_gus_ddma_tone_test(HANDLE h, int ac, char **av)
+{
+    if (ac < 5) {
+        puts("gus-ddma-tone-test <gus_base> <dram_addr> <bytes> [wave] [freq] [play_ms] [channel]");
+        puts("example: gus-ddma-tone-test 0x8240 0x000100 8192 square 0x03c0 1500");
+        puts("wave: square | sine | noise | ramp");
+        return 2;
+    }
+
+    uint16_t base = (uint16_t)u32(av[2]);
+    uint32_t dram = u32(av[3]);
+    uint32_t bytes = u32(av[4]);
+    const char *wave = (ac > 5) ? av[5] : "square";
+    uint16_t freq = (ac > 6) ? (uint16_t)u32(av[6]) : 0x03c0;
+    uint32_t play_ms = (ac > 7) ? u32(av[7]) : 1500;
+    uint8_t channel = (ac > 8) ? (uint8_t)u32(av[8]) : 1;
+
+    if (bytes == 0 || bytes > IT8888_DMA_WRITE_MAX) {
+        fprintf(stderr, "bytes must be 1..%u\n", (unsigned)IT8888_DMA_WRITE_MAX);
+        return 2;
+    }
+    if ((dram & 0xF) != 0) {
+        fprintf(stderr, "dram_addr must be 16-byte aligned (GF1 DMA address register is in 16-byte units)\n");
+        return 2;
+    }
+
+    printf("gus-ddma-tone-test base=0x%04x dram=0x%06x bytes=%u wave=%s freq=0x%04x play_ms=%u ch=%u\n",
+           base, dram, bytes, wave, freq, play_ms, channel);
+
+    /* 1. synthesize into host DMA buffer */
+    IT8888_DMA_WRITE *wr = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wr));
+    if (!wr) { fprintf(stderr, "out of memory\n"); return 1; }
+    wr->Offset = 0;
+    wr->Count = bytes;
+    {
+        uint32_t i;
+        uint32_t seed = 0x12345678u;
+        const uint32_t period = 64;                /* ~ 690 Hz at 44.1k; audible at any GF1 rate */
+        for (i = 0; i < bytes; ++i) {
+            uint8_t v;
+            if (_stricmp(wave, "sine") == 0) {
+                double ph = 6.283185307179586 * (double)(i % period) / (double)period;
+                v = (uint8_t)(128.0 + 100.0 * sin(ph));
+            } else if (_stricmp(wave, "noise") == 0) {
+                seed = seed * 1103515245u + 12345u;
+                v = (uint8_t)(128 + (int8_t)((seed >> 16) & 0xFF) / 2);
+            } else if (_stricmp(wave, "ramp") == 0) {
+                v = (uint8_t)(i & 0xFF);
+            } else {
+                v = ((i % period) < (period / 2)) ? 0xE0 : 0x20;   /* square */
+            }
+            wr->Data[i] = v;
+        }
+        /* fade the last 64 bytes to mid-scale so a one-shot ends without a click */
+        for (i = (bytes > 64 ? bytes - 64 : 0); i < bytes; ++i) {
+            int k = (int)(bytes - i);
+            wr->Data[i] = (uint8_t)(128 + (((int)wr->Data[i] - 128) * k) / 64);
+        }
+    }
+    {
+        DWORD r;
+        if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r)) {
+            fprintf(stderr, "IOCTL_IT8888_DMA_WRITE failed (run dma-alloc-low 65536 first)\n");
+            free(wr);
+            return 1;
+        }
+    }
+
+    /* 2. zero target DRAM (first 64 bytes is enough for the verify; GF1 DMA overwrites the rest) */
+    {
+        uint32_t i;
+        for (i = 0; i < 64 && i < bytes; ++i) {
+            if (gus_dram_set_addr(h, base, dram + i)) { free(wr); return 1; }
+            if (port_out8(h, (uint16_t)(base + 0x107), 0x80)) { free(wr); return 1; }
+        }
+    }
+
+    /* 3. arm + start: RAM->ISA, master clear + unmask, skip cfg re-init */
+    {
+        IT8888_DDMA_REQUEST q;
+        IT8888_DDMA_STATUS st;
+        DWORD r;
+        memset(&q, 0, sizeof(q));
+        q.Channel = channel;
+        q.Direction = IT8888_DIR_RAM_TO_ISA;
+        q.BufferOffset = 0;
+        q.Count = bytes;
+        q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_UNMASK | IT8888_DDMA_FLAG_NO_CFG_INIT;
+        if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &st, sizeof(st), &r)) {
+            fprintf(stderr, "ddma-arm failed\n");
+            free(wr);
+            return 1;
+        }
+        if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &st, sizeof(st), &r)) {
+            fprintf(stderr, "ddma-start failed\n");
+            free(wr);
+            return 1;
+        }
+        printf("  armed ch=%u base=0x%04x logical=0x%llx count=%u\n",
+               st.Channel, st.Base, (unsigned long long)st.LogicalAddress, st.Count);
+    }
+
+    /* 4. kick */
+    if (gus_dma_kick_once(h, base, (uint16_t)(dram >> 4), 0x01, 50)) {
+        ddma_finish_once(h, NULL);
+        free(wr);
+        return 1;
+    }
+
+    /* 5. wait for TC (ISA I/O only) */
+    {
+        uint8_t ctrl = 0;
+        int tmo = gus_wait_dma_tc(h, base, 3000, &ctrl);
+        printf("  GF1 ctrl after wait = 0x%02x (%s)\n", ctrl, tmo ? "TIMEOUT - no TC" : "TC");
+        /* 6. finish regardless - this is the step that keeps the box alive */
+        if (ddma_finish_once(h, NULL)) {
+            fprintf(stderr, "IT8888 not responding after finish; stop here and reboot before more DDMA\n");
+            free(wr);
+            return 1;
+        }
+        if (tmo) { free(wr); return 1; }
+    }
+
+    /* 7. verify */
+    {
+        uint32_t i, bad = 0, n = (bytes < 64) ? bytes : 64;
+        for (i = 0; i < n; ++i) {
+            uint8_t v = 0;
+            if (gus_dram_read8(h, base, dram + i, &v)) { free(wr); return 1; }
+            if (v != wr->Data[i]) {
+                if (bad < 8) printf("  mismatch @%u: dram=%02x buf=%02x\n", i, v, wr->Data[i]);
+                bad++;
+            }
+        }
+        printf("  verify first %u bytes: %u mismatches -> %s\n", n, bad, bad ? "FAIL" : "OK");
+        if (bad) { free(wr); return 1; }
+    }
+    free(wr);
+
+    /* 8. play it */
+    printf("  playing %u bytes from DRAM 0x%06x for %u ms\n", bytes, dram, play_ms);
+    return land_gus_play_ddma_loaded_region(h, base, dram, bytes, freq, play_ms);
+}
+
 static void usage(void) {
   puts("it8888ctl commands:\n info dumpcfg init cfgread cfgwrite in out "
        "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
-       "ddma-arm ddma-start ddma-poll ddma-status ddma-clear\n irq-status "
+       "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test\n irq-status "
        "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
 }
 int main(int ac, char **av) {
@@ -7745,6 +7946,8 @@ int main(int ac, char **av) {
     rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_START);
   else if (IS("ddma-poll"))
     rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_POLL);
+  else if (IS("ddma-finish")) rc = cmd_ddma_finish(h);
+  else if (IS("gus-ddma-tone-test")) rc = cmd_gus_ddma_tone_test(h, ac, av);
   else if (IS("ddma-status"))
     rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_STATUS); else if (IS("ddma-r8")) rc = cmd_ddma_r8(h, ac, av); else if (IS("ddma-w8")) rc = cmd_ddma_w8(h, ac, av); else if (IS("ddma-probe")) rc = cmd_ddma_probe(h, ac, av);
   else if (IS("ddma-clear"))

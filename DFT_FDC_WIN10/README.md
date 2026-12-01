@@ -1,3 +1,48 @@
+# Pass 1.17 / build 18 - bring-up ergonomics (no read-path changes)
+
+Prepared while waiting on the ISA8888 14.318 MHz oscillator (B30 OSC was never
+populated; the DTK PII-101's data separator and its 300 kbps clock come from it,
+which is why two cards + two cables gave `ST1=01` missing-address-mark at every
+rate while recal/seek worked).  Nothing here touches `fdc_rw.c` / `fdc_dma.c`;
+the 1.16 read-path test is still pending the clock.
+
+Changes:
+
+- `FdcReset` no longer writes DSR (base+4).  On 765/8272/37C65 boards that port
+  is read-only MSR and the write has hung the ISA cycle on this card.  The
+  driver's `reset` command is now safe to use instead of the manual DOR/CCR
+  sequence.
+- New geometry `360k-250` (`DFTFDC_GEOMETRY_360K_250`): 40/2/9, CCR=0x02,
+  double-step.  `geometry`, `dump-image`, `dump-image-ddma`,
+  `dump-image-ddma-safe` and `dump-image-verify` all accept it.  `360k` is still
+  300 kbps.  Double-step is now keyed on the geometry's `Reserved` flag rather
+  than `GeometryId == 360K` so both 360K entries behave the same.
+- `dftfdcctl list` / `instance` print the PCI location (`pci=bus:dev.fn`) from
+  `DevicePropertyBusNumber` / `DevicePropertyAddress` so two IT8888 bridges can
+  be told apart without a `pci-dump`.  `DFTFDC_INSTANCE_INFO` grew four ULONGs
+  at the end.
+- `build_sign_deploy.ps1` lists phantom (`CM_PROB_PHANTOM`) IT8888 entries it
+  ignores, so a stale slot entry is not mistaken for a second card.
+- New `scripts\` folder, staged into `dist\Debug_x64` by the build:
+  - `fdc_bringup.ps1 [-Index] [-Rate 250|300|500]` - decode window, geometry,
+    manual reset, SPECIFY, motor on, MSR check.  The other scripts call it.
+  - `rate116.ps1` - READ ID sweep at 250/300/500 on both heads.
+  - `test116.ps1 [-Rate] [-Ref img]` - three `read-sector`s and a byte compare
+    against a reference image (path bug fixed: resolved relative to the script).
+  - `dump116.ps1 [-Rate] [-Out] [-Retries]` - full retrying PIO dump.
+  Downloaded `.ps1` files need `Unblock-File` once, or
+  `powershell -ExecutionPolicy Bypass -File`.
+- `dftfdcctl` unreferenced-variable warning in `dump-image-verify` removed.
+
+After the oscillator is on:
+
+```powershell
+cd .\dist\Debug_x64
+.\rate116.ps1                 # find the rate that returns 00 00 00 C H R 02
+.\test116.ps1 -Rate 300       # (or 250) three sectors + compare
+.\dump116.ps1 -Rate 300       # full image
+```
+
 # Pass 1.16 / build 17 - review fixes (PIO correctness, DDMA verification, IRQL)
 
 This build applies the findings from the code review of 1.15.  **It is intentionally

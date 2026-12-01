@@ -37,6 +37,11 @@ typedef struct _DEVICE_CONTEXT {
     BUS_INTERFACE_STANDARD BusInterface;
     BOOLEAN BusInterfaceValid;
 
+    /* pass 1.17: PCI location from PnP properties (0xFFFFFFFF = unknown) */
+    ULONG PciBusNumber;
+    ULONG PciDevice;
+    ULONG PciFunction;
+
     USHORT FdcBase;
     UCHAR Drive;
     UCHAR TransferMode;

@@ -111,6 +111,9 @@ typedef UINT64 uint64_t;
   IT8888_IOCTL(0x843, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_IT8888_DDMA_CLEAR \
   IT8888_IOCTL(0x844, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* Pass 2026-12-01: tear a completed channel down with posted writes only. */
+#define IOCTL_IT8888_DDMA_FINISH \
+  IT8888_IOCTL(0x845, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define IOCTL_IT8888_IRQ_STATUS \
   IT8888_IOCTL(0x860, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -325,6 +328,15 @@ typedef struct IT8888_8237_PREPARE
   uint8_t Mode;
   uint8_t Reserved[3];
 } IT8888_8237_PREPARE, *PIT8888_8237_PREPARE;
+
+typedef struct IT8888_DDMA_FINISH_RESULT
+{
+  uint8_t  WasArmed;          /* 1 if a channel was armed when finish ran */
+  uint8_t  Channel;
+  uint16_t Base;              /* DDMA slave base that was masked/cleared */
+  uint32_t CfgCmdStatus;      /* PCI cmd/status dword read AFTER the clear; 0xFFFFFFFF = device still not responding */
+  uint32_t AutoFinishCount;   /* times the IRQ DPC finished a channel on its own */
+} IT8888_DDMA_FINISH_RESULT, *PIT8888_DDMA_FINISH_RESULT;
 
 typedef struct IT8888_DDMA_REQUEST
 {

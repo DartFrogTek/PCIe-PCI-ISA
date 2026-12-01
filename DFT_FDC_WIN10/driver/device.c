@@ -203,6 +203,9 @@ DftFdcCreateDevice(
     ctx->FdcBase = DFTFDC_DEFAULT_FDC_BASE;
     ctx->Drive = DFTFDC_DEFAULT_DRIVE;
     ctx->TransferMode = DFTFDC_TRANSFER_PIO;
+    ctx->PciBusNumber = 0xFFFFFFFFul;
+    ctx->PciDevice = 0xFFFFFFFFul;
+    ctx->PciFunction = 0xFFFFFFFFul;
     KeInitializeEvent(&ctx->IrqEvent, NotificationEvent, FALSE);
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->FdcLock);
@@ -252,6 +255,29 @@ DftFdcEvtDevicePrepareHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     DftFdcTrace("PrepareHardware\n");
+
+    /*
+     * Pass 1.17: record where on PCI this bridge lives so `dftfdcctl list`
+     * can tell two IT8888 devices apart.  DevicePropertyAddress for a PCI
+     * device is (Device << 16) | Function.
+     */
+    {
+        ULONG busNumber = 0;
+        ULONG address = 0;
+        ULONG len = 0;
+        NTSTATUS qs;
+
+        qs = WdfDeviceQueryProperty(Device, DevicePropertyBusNumber, sizeof(busNumber), &busNumber, &len);
+        if (NT_SUCCESS(qs) && len == sizeof(busNumber)) {
+            ctx->PciBusNumber = busNumber;
+        }
+        qs = WdfDeviceQueryProperty(Device, DevicePropertyAddress, sizeof(address), &address, &len);
+        if (NT_SUCCESS(qs) && len == sizeof(address)) {
+            ctx->PciDevice = (address >> 16) & 0xFFFFul;
+            ctx->PciFunction = address & 0xFFFFul;
+        }
+        DftFdcTrace("PCI location bus=%lu dev=%lu fn=%lu\n", ctx->PciBusNumber, ctx->PciDevice, ctx->PciFunction);
+    }
 
     if (!ctx->DmaBufferValid) {
         status = DftFdcAllocateDmaBuffer(ctx);

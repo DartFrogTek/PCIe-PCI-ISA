@@ -14,8 +14,8 @@
 #define DFTFDC_ABI_VERSION      0x00010000u
 #define DFTFDC_VERSION_MAJOR    0u
 #define DFTFDC_VERSION_MINOR    1u
-#define DFTFDC_VERSION_PATCH    16u
-#define DFTFDC_VERSION_BUILD    17u
+#define DFTFDC_VERSION_PATCH    17u
+#define DFTFDC_VERSION_BUILD    18u
 
 #define DFTFDC_DEVICE_TYPE      0x8337u
 #define DFTFDC_IOCTL(_index_)   CTL_CODE(DFTFDC_DEVICE_TYPE, (_index_), METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -72,6 +72,7 @@
 
 #define DFTFDC_GEOMETRY_360K        1u
 #define DFTFDC_GEOMETRY_1200K       2u
+#define DFTFDC_GEOMETRY_360K_250    3u  /* pass 1.17: 360K/DD media, 250 kbps (300 RPM spindle / LG-jumper drives) */
 
 #define DFTFDC_TRANSFER_PIO         0u
 #define DFTFDC_TRANSFER_IT8888_DDMA 1u
@@ -96,6 +97,11 @@ typedef struct _DFTFDC_INSTANCE_INFO {
     ULONG InstanceId;
     WCHAR NtDeviceName[64];
     WCHAR DosDeviceName[64];
+    /* pass 1.17: PCI location so two IT8888 bridges can be told apart from user mode */
+    ULONG PciBusNumber;      /* 0xFFFFFFFF if unknown */
+    ULONG PciDevice;         /* 0xFFFFFFFF if unknown */
+    ULONG PciFunction;       /* 0xFFFFFFFF if unknown */
+    ULONG Reserved;
 } DFTFDC_INSTANCE_INFO, *PDFTFDC_INSTANCE_INFO;
 
 typedef struct _DFTFDC_VERSION_INFO {

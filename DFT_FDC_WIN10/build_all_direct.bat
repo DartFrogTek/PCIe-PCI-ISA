@@ -194,6 +194,8 @@ copy /Y "%ROOT%\driver\dftfdc.inf" "%DIST%\" >nul
 copy /Y "%TOOL_OUT%\dftfdcctl.exe" "%DIST%\" >nul
 if exist "%TOOL_OUT%\dftfdcctl.pdb" copy /Y "%TOOL_OUT%\dftfdcctl.pdb" "%DIST%\" >nul
 if exist "%DRV_OUT%\dftfdc.cat" copy /Y "%DRV_OUT%\dftfdc.cat" "%DIST%\" >nul
+rem pass 1.17: stage the bring-up/test scripts next to the exe
+if exist "%ROOT%\scripts\*.ps1" copy /Y "%ROOT%\scripts\*.ps1" "%DIST%\" >nul
 
 echo.
 echo Build complete:

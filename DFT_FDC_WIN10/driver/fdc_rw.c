@@ -386,7 +386,7 @@ FdcReadSector(
      * logical C2 is physical cylinder 4, etc.  The READ DATA command must still
      * use the logical cylinder from the sector ID field.
      */
-    if (Ctx->Geometry.GeometryId == DFTFDC_GEOMETRY_360K && Ctx->Geometry.Reserved != 0) {
+    if (Ctx->Geometry.Reserved != 0) {
         physicalCylinder = Cylinder * 2;
         doubleStepSeek = TRUE;
     }

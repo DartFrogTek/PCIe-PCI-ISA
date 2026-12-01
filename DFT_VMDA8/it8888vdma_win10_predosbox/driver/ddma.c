@@ -237,6 +237,55 @@ out_unlock:
     return st;
 }
 
+/*
+ * 2026-12-01 finding (PicoGUS ch1 RAM->ISA, 4096 bytes, verified a5 pattern in
+ * GUS DRAM): after the transfer reaches TC the IT8888 stops claiming its DDMA
+ * slave window AND its config space.  A read of +0..+5 then returns FF and the
+ * next access hard-freezes the box.  Posted writes still get through, and a
+ * MASTER CLEAR brings the device back.  Rules implemented here:
+ *   - It8888DdmaFinishRaw(): mask (+F) then master clear (+D), nothing else.
+ *     Callable from the interrupt DPC (no waitlock).
+ *   - It8888DdmaFinish(): the IOCTL version; takes the lock, runs the raw
+ *     sequence, then does ONE config read to prove the device answers again.
+ *   - DDMA_R8 / DDMA_PROBE / DDMA_POLL refuse with STATUS_DEVICE_BUSY while a
+ *     channel is armed and not yet finished.  Use device-side completion
+ *     (GF1 reg 41h bit 6, SB DSP IRQ) instead of reading the slave window.
+ */
+VOID It8888DdmaFinishRaw(PDEVICE_CONTEXT ctx)
+{
+    if (ctx->Ddma.Base != 0) {
+        (VOID)WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASK, 0x04);      /* mask this channel */
+        (VOID)WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASTERCLR, 0x00); /* clear state/flip-flop */
+    }
+    ctx->Ddma.Armed = 0;
+    ctx->Ddma.CompletionCount++;
+    It8888Trace(ctx, IT8888_TRACE_DDMA, 0xF1000000u | ctx->Ddma.Channel, ctx->Ddma.Base, 0);
+}
+
+NTSTATUS It8888DdmaFinish(PDEVICE_CONTEXT ctx, PIT8888_DDMA_FINISH_RESULT res)
+{
+    ULONG cs = 0xFFFFFFFFul;
+
+    if (!res)
+        return STATUS_INVALID_PARAMETER;
+
+    WdfWaitLockAcquire(ctx->HwLock, NULL);
+    RtlZeroMemory(res, sizeof(*res));
+    res->WasArmed = ctx->Ddma.Armed;
+    res->Channel = ctx->Ddma.Channel;
+    res->Base = ctx->Ddma.Base;
+
+    It8888DdmaFinishRaw(ctx);
+
+    /* One config read after the clear: FF here means the device is still gone. */
+    (VOID)It8888PciRead(ctx, 0x04, 4, &cs);
+    res->CfgCmdStatus = cs;
+    res->AutoFinishCount = ctx->Ddma.AutoFinishCount;
+    WdfWaitLockRelease(ctx->HwLock);
+
+    return (cs == 0xFFFFFFFFul) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+}
+
 NTSTATUS It8888DdmaPoll(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
 {
     NTSTATUS st = STATUS_SUCCESS;
@@ -249,9 +298,16 @@ NTSTATUS It8888DdmaPoll(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
 
     if (ctx->Ddma.Armed && ctx->Ddma.Base != 0) {
         /*
-           Only +08 is valid as a status read. Do not read +0B; mode reads
-           are undefined on the 8237/DDMA map. ModeReg is our cached write.
+           Reading the slave window of a live channel is what froze the machine
+           on 2026-12-01.  Return the cached status; use ddma-finish first.
         */
+        DdmaFillCachedStatus(ctx, status);
+        WdfWaitLockRelease(ctx->HwLock);
+        return STATUS_DEVICE_BUSY;
+    }
+
+    /* Not armed: a single +08 status read is harmless and useful after finish. */
+    if (ctx->Ddma.Base != 0) {
         st = ReadDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_COMMAND, &s);
         if (NT_SUCCESS(st)) {
             ctx->Ddma.StatusReg = s;
@@ -290,6 +346,10 @@ NTSTATUS It8888DdmaRead8Raw(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REG8 op)
 {
     if (op->Offset > 0x0F)
         return STATUS_INVALID_PARAMETER;
+
+    /* No reads of a live channel's window: ddma-finish first. */
+    if (ctx->Ddma.Armed && op->Channel == ctx->Ddma.Channel)
+        return STATUS_DEVICE_BUSY;
 
     USHORT base;
     NTSTATUS st = DdmaBase(ctx, op->Channel, &base);
@@ -339,7 +399,12 @@ NTSTATUS It8888DdmaWrite8Raw(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REG8 op)
 NTSTATUS It8888DdmaProbe(PDEVICE_CONTEXT ctx, PIT8888_DDMA_PROBE probe)
 {
     USHORT base;
-    NTSTATUS st = DdmaBase(ctx, probe->Channel, &base);
+    NTSTATUS st;
+
+    if (ctx->Ddma.Armed && probe->Channel == ctx->Ddma.Channel)
+        return STATUS_DEVICE_BUSY;
+
+    st = DdmaBase(ctx, probe->Channel, &base);
     if (!NT_SUCCESS(st))
         return st;
 

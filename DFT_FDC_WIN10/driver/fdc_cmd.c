@@ -80,7 +80,12 @@ FdcReset(
     FdcSmallDelayMs(20);
     KeClearEvent(&Ctx->IrqEvent);
     FdcWriteCcr(Ctx, Ctx->Geometry.RateSelect);
-    FdcWritePort(Ctx, FDC_REG_DSR, Ctx->Geometry.RateSelect);
+    /*
+     * Pass 1.17: no DSR (base+4) write.  On 82077-class parts DSR is a
+     * second rate register; on 765/8272/37C65 boards such as the DTK PII-101
+     * base+4 is read-only MSR and a write there has hung the ISA cycle on this
+     * card.  CCR alone sets the rate on every controller we care about.
+     */
     FdcWriteDor(Ctx, FDC_DOR_RESET | FDC_DOR_DMA_IRQ | (Ctx->Drive & FDC_DOR_DRIVE_MASK));
 
     /* Reset normally raises an interrupt. Some bridge setups may not route it yet. */
@@ -208,7 +213,7 @@ FdcSeek(
     {
         ULONG maxPhysicalCylinder;
         maxPhysicalCylinder = Ctx->Geometry.Cylinders;
-        if (Ctx->Geometry.GeometryId == DFTFDC_GEOMETRY_360K && Ctx->Geometry.Reserved != 0) {
+        if (Ctx->Geometry.Reserved != 0) {
             maxPhysicalCylinder = Ctx->Geometry.Cylinders * 2;
         }
 

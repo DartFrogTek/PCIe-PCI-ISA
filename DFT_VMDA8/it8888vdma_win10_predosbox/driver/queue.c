@@ -244,6 +244,14 @@ case IOCTL_IT8888_DDMA_PROBE: {
       It8888DdmaClear(ctx);
       break;
     }
+    case IOCTL_IT8888_DDMA_FINISH:
+    {
+      GET_OUT(IT8888_DDMA_FINISH_RESULT, out);
+      status = It8888DdmaFinish(ctx, out);
+      /* STATUS_DEVICE_NOT_READY still carries a useful result */
+      COMPLETE(sizeof(*out));
+      break;
+    }
     case IOCTL_IT8888_IRQ_STATUS:
     {
       GET_OUT(IT8888_IRQ_STATUS, out);

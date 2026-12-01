@@ -300,6 +300,13 @@ function Restart-It8888Devices {
         Write-Warning "Get-PnpDevice failed: $($_.Exception.Message)"
     }
 
+    # pass 1.17: tell the user about phantom (not-present) IT8888 entries so a
+    # stale slot entry is not mistaken for a second card.
+    try {
+        $ghosts = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\VEN_1283&DEV_8888*' -and $_.Problem -eq 'CM_PROB_PHANTOM' })
+        foreach ($g in $ghosts) { Write-Host "Phantom (not present) IT8888 entry ignored: $($g.InstanceId)" -ForegroundColor DarkGray }
+    } catch { }
+
     $ids = @($ids | Select-Object -Unique)
     if ($ids.Length -eq 0) {
         Write-Host "No live PCI\\VEN_1283&DEV_8888 devices found for restart. Reboot if the old binary stays loaded."

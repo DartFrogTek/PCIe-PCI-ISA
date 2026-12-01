@@ -271,6 +271,9 @@ DftFdcEvtIoDeviceControl(
         info.InstanceId = ctx->InstanceId;
         RtlCopyMemory(info.NtDeviceName, ctx->NtDeviceName, sizeof(info.NtDeviceName));
         RtlCopyMemory(info.DosDeviceName, ctx->DosDeviceName, sizeof(info.DosDeviceName));
+        info.PciBusNumber = ctx->PciBusNumber;
+        info.PciDevice = ctx->PciDevice;
+        info.PciFunction = ctx->PciFunction;
         status = DftFdcCopyToRequest(Request, &info, sizeof(info), &bytesReturned);
         WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? bytesReturned : 0);
         return;
