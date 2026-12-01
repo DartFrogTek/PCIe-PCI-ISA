@@ -66,3 +66,15 @@ Rule: **after TC, the first thing that touches the IT8888 must be a posted write
 
 If `ddma-finish` ever prints `DEVICE STILL NOT RESPONDING`, stop and reboot before any
 further DDMA; do not read anything from the bridge.
+
+## Addendum: the channel-0 freeze (second run)
+
+A pasted line turned the channel argument into `init` -> 0.  Channel 0 was armed
+and unmasked; nothing drives DREQ0 on the ISA8888, the floating pin read as a
+request, the IT8888 started a DDMA cycle nobody acknowledged and parked the ISA bus.
+Every PCI access to the bridge after that was retried until the machine froze.
+
+- `gus-ddma-tone-test` now parses the channel strictly and refuses 0/2/6 (no DREQ
+  source on this card); the "pasted path" case is rejected too.
+- `ddma-finish` always returns its result struct; judge `cfg04==0xffffffff` in the tool.
+- General rule: **never unmask a DDMA channel whose DREQ is not wired to a device.**

@@ -7762,7 +7762,32 @@ static int cmd_gus_ddma_tone_test(HANDLE h, int ac, char **av)
     const char *wave = (ac > 5) ? av[5] : "square";
     uint16_t freq = (ac > 6) ? (uint16_t)u32(av[6]) : 0x03c0;
     uint32_t play_ms = (ac > 7) ? u32(av[7]) : 1500;
-    uint8_t channel = (ac > 8) ? (uint8_t)u32(av[8]) : 1;
+    uint8_t channel = 1;
+
+    if (ac > 8) {
+        char *end = NULL;
+        unsigned long v = strtoul(av[8], &end, 0);
+        if (end == av[8] || *end != '\0' || v > 7 || v == 4) {
+            fprintf(stderr, "channel must be a number 0-3 or 5-7, got '%s'\n", av[8]);
+            return 2;
+        }
+        channel = (uint8_t)v;
+    }
+    /*
+       2026-12-01: arming channel 0 by accident (a pasted "init" parsed as 0)
+       hard-froze the machine: nothing drives DREQ0 on this card, the floating
+       pin looked like a request, and the IT8888 parked the ISA bus waiting for
+       a DACK nobody answered.  Only unmask channels with a real requester.
+    */
+    if (channel != 1 && channel != 3 && channel != 5 && channel != 7) {
+        fprintf(stderr, "refusing channel %u: no known DREQ source on this card (PicoGUS uses 1/3/5/7). "
+                        "Edit the check in cmd_gus_ddma_tone_test if you have wired it.\n", channel);
+        return 2;
+    }
+    if (strchr(av[4], '.') || strstr(av[4], "\\")) {
+        fprintf(stderr, "argument '%s' looks like a pasted path; aborting\n", av[4]);
+        return 2;
+    }
 
     if (bytes == 0 || bytes > IT8888_DMA_WRITE_MAX) {
         fprintf(stderr, "bytes must be 1..%u\n", (unsigned)IT8888_DMA_WRITE_MAX);

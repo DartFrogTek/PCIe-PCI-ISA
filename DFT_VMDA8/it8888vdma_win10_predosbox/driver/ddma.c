@@ -283,7 +283,8 @@ NTSTATUS It8888DdmaFinish(PDEVICE_CONTEXT ctx, PIT8888_DDMA_FINISH_RESULT res)
     res->AutoFinishCount = ctx->Ddma.AutoFinishCount;
     WdfWaitLockRelease(ctx->HwLock);
 
-    return (cs == 0xFFFFFFFFul) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    /* Always succeed so the result (and cfg04) reaches user mode. */
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS It8888DdmaPoll(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
