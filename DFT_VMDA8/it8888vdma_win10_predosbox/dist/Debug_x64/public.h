@@ -336,6 +336,8 @@ typedef struct IT8888_DDMA_FINISH_RESULT
   uint16_t Base;              /* DDMA slave base that was masked/cleared */
   uint32_t CfgCmdStatus;      /* PCI cmd/status dword read AFTER the clear; 0xFFFFFFFF = device still not responding */
   uint32_t AutoFinishCount;   /* times the IRQ DPC finished a channel on its own */
+  uint32_t ReadRetries;       /* config reads that returned FF before one succeeded (0 = first try) */
+  uint32_t Cfg54Before;       /* retry/discard overflow status as found (bits 6 / 14) */
 } IT8888_DDMA_FINISH_RESULT, *PIT8888_DDMA_FINISH_RESULT;
 
 typedef struct IT8888_DDMA_REQUEST

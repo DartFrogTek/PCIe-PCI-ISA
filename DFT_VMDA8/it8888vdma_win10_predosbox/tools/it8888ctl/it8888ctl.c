@@ -7703,8 +7703,9 @@ static int ddma_finish_once(HANDLE h, IT8888_DDMA_FINISH_RESULT *res)
     memset(res, 0, sizeof(*res));
     /* The IOCTL may return STATUS_DEVICE_NOT_READY with a filled result. */
     ioctl(h, IOCTL_IT8888_DDMA_FINISH, NULL, 0, res, sizeof(*res), &r);
-    printf("ddma-finish was_armed=%u ch=%u base=0x%04x cfg04=0x%08x auto_finish=%u -> %s\n",
-           res->WasArmed, res->Channel, res->Base, res->CfgCmdStatus, res->AutoFinishCount,
+    printf("ddma-finish was_armed=%u ch=%u base=0x%04x cfg04=0x%08x retries=%u cfg54=0x%08x auto_finish=%u -> %s\n",
+           res->WasArmed, res->Channel, res->Base, res->CfgCmdStatus, res->ReadRetries, res->Cfg54Before,
+           res->AutoFinishCount,
            (res->CfgCmdStatus == 0xFFFFFFFFu) ? "DEVICE STILL NOT RESPONDING" : "device responding");
     return (res->CfgCmdStatus == 0xFFFFFFFFu) ? 1 : 0;
 }
@@ -7916,10 +7917,177 @@ static int cmd_gus_ddma_tone_test(HANDLE h, int ac, char **av)
     return land_gus_play_ddma_loaded_region(h, base, dram, bytes, freq, play_ms);
 }
 
+
+/*
+ * gus-ddma-wav-stream <gus_base> <wav> [dram_addr] [max_bytes] [chunk_bytes] [decimate] [ctrl]
+ *
+ * Load a WAV into GUS DRAM over the proven DDMA path, chunk by chunk, then play
+ * the whole region once with the known-good GF1 voice path.
+ *   - any PCM WAV (8/16-bit, mono/stereo); converted to 8-bit unsigned mono
+ *   - decimate N keeps every Nth sample (2 turns 44.1k into 22.05k) so a song
+ *     fits the 1 MB GUS DRAM
+ *   - each chunk: DMA_WRITE -> arm ch1 RAM->ISA -> GF1 kick -> wait TC (ISA I/O)
+ *     -> ddma-finish.  Nothing reads the DDMA window.
+ * Defaults: dram 0x000100, max 0xE0000 bytes (896 KB), chunk 32768, decimate 2, ctrl 0x01.
+ */
+static int cmd_gus_ddma_wav_stream(HANDLE h, int ac, char **av)
+{
+    if (ac < 4) {
+        puts("gus-ddma-wav-stream <gus_base> <wav> [dram_addr] [max_bytes] [chunk_bytes] [decimate] [ctrl]");
+        puts("example: gus-ddma-wav-stream 0x8240 .\\e1m1.wav 0x000100 0xE0000 32768 2");
+        puts("requires prior: dma-alloc-low 65536");
+        return 2;
+    }
+
+    uint16_t base = (uint16_t)u32(av[2]);
+    const char *path = av[3];
+    uint32_t dram0 = (ac > 4) ? u32(av[4]) : 0x000100;
+    uint32_t max_bytes = (ac > 5) ? u32(av[5]) : 0xE0000;
+    uint32_t chunk = (ac > 6) ? u32(av[6]) : 32768;
+    uint32_t decim = (ac > 7) ? u32(av[7]) : 2;
+    uint8_t ctrl = (ac > 8) ? (uint8_t)u32(av[8]) : 0x01;
+
+    if ((dram0 & 0xF) != 0) { fprintf(stderr, "dram_addr must be 16-byte aligned\n"); return 2; }
+    if (chunk == 0 || chunk > 65536) chunk = 32768;
+    if (chunk & 0xF) chunk &= ~0xFu;
+    if (decim == 0) decim = 1;
+    if (dram0 + max_bytes > 0x100000) max_bytes = 0x100000 - dram0;
+
+    /* ---- load + convert WAV to u8 mono with decimation ---- */
+    GUS_WAV_INFO wi;
+    memset(&wi, 0, sizeof(wi));
+    if (wav_read_info(path, &wi)) return 1;
+    if (!(wi.bits_per_sample == 8 || wi.bits_per_sample == 16) || wi.channels == 0 || wi.channels > 2) {
+        fprintf(stderr, "unsupported WAV: %u-bit %u ch\n", wi.bits_per_sample, wi.channels);
+        return 1;
+    }
+
+    uint32_t bpf = (uint32_t)wi.channels * (wi.bits_per_sample / 8u);
+    uint32_t frames = wi.data_size / bpf;
+    uint32_t out_n = frames / decim;
+    if (out_n > max_bytes) out_n = max_bytes;
+    out_n &= ~0xFu;
+    if (out_n == 0) { fprintf(stderr, "nothing to play\n"); return 1; }
+
+    uint8_t *pcm = (uint8_t *)malloc(out_n);
+    uint8_t *raw = (uint8_t *)malloc((size_t)out_n * decim * bpf);
+    if (!pcm || !raw) { fprintf(stderr, "out of memory\n"); free(pcm); free(raw); return 1; }
+
+    {
+        FILE *f = fopen(path, "rb");
+        if (!f) { fprintf(stderr, "cannot open %s\n", path); free(pcm); free(raw); return 1; }
+        fseek(f, (long)wi.data_offset, SEEK_SET);
+        size_t want = (size_t)out_n * decim * bpf;
+        size_t got = fread(raw, 1, want, f);
+        fclose(f);
+        if (got < want) { out_n = (uint32_t)(got / (decim * bpf)) & ~0xFu; }
+        uint32_t i;
+        for (i = 0; i < out_n; ++i) {
+            const uint8_t *fr = raw + (size_t)i * decim * bpf;
+            int acc = 0, c;
+            for (c = 0; c < wi.channels; ++c) {
+                if (wi.bits_per_sample == 8) acc += (int)fr[c] - 128;
+                else acc += (int16_t)(fr[c * 2] | (fr[c * 2 + 1] << 8)) / 256;
+            }
+            acc /= wi.channels;
+            /* GF1 8-bit samples are signed; the player uses ctrl 0x00 (no xor80). */
+            pcm[i] = (uint8_t)(int8_t)acc;
+        }
+    }
+    free(raw);
+
+    uint32_t eff_rate = wi.sample_rate / decim;
+    uint16_t freq = (uint16_t)(0x0400u / decim);         /* 0x0400 = 1.0x at 44.1 kHz, 14 voices */
+    if (freq < 0x0100) freq = 0x0100;
+    uint32_t play_ms = (uint32_t)((unsigned long long)out_n * 1000ull / (eff_rate ? eff_rate : 1)) + 300;
+
+    printf("gus-ddma-wav-stream %s: %u Hz %u-bit %uch -> %u bytes u8 mono @ %u Hz (decim %u), dram 0x%06x..0x%06x, chunk %u, freq 0x%04x\n",
+           path, wi.sample_rate, wi.bits_per_sample, wi.channels, out_n, eff_rate, decim, dram0, dram0 + out_n - 1, chunk, freq);
+
+    /* ---- stream chunks over DDMA ---- */
+    IT8888_DMA_WRITE *wr = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wr));
+    if (!wr) { free(pcm); return 1; }
+
+    uint32_t off = 0, nchunks = 0;
+    DWORD t0 = GetTickCount();
+    while (off < out_n) {
+        uint32_t n = out_n - off;
+        if (n > chunk) n = chunk;
+
+        wr->Offset = 0;
+        wr->Count = n;
+        memcpy(wr->Data, pcm + off, n);
+        {
+            DWORD r;
+            if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r)) {
+                fprintf(stderr, "DMA_WRITE failed at offset %u\n", off); break;
+            }
+        }
+        {
+            IT8888_DDMA_REQUEST q; IT8888_DDMA_STATUS st; DWORD r;
+            memset(&q, 0, sizeof(q));
+            q.Channel = 1; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = 0; q.Count = n;
+            q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_UNMASK | IT8888_DDMA_FLAG_NO_CFG_INIT;
+            if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &st, sizeof(st), &r)) { fprintf(stderr, "arm failed\n"); break; }
+            if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &st, sizeof(st), &r)) { fprintf(stderr, "start failed\n"); break; }
+        }
+        /*
+           Keep the CPU off the bridge while the transfer starts: 50 ms settle
+           inside the kick (same as the tone test, which is known-good), then
+           sleep for most of the expected transfer (~120 KB/s observed) before
+           polling the GF1 at a gentle rate.  Polling at t=0 with no settle put
+           the IT8888 into the retry-overflow / FF state on 2026-12-01.
+        */
+        if (gus_dma_kick_once(h, base, (uint16_t)((dram0 + off) >> 4), ctrl, 50)) { ddma_finish_once(h, NULL); break; }
+        {
+            uint8_t c = 0;
+            uint32_t expect_ms = (uint32_t)((unsigned long long)n * 1000ull / 120000ull);
+            if (expect_ms > 60) Sleep(expect_ms - 50);
+            int tmo = gus_wait_dma_tc(h, base, 5000, &c);
+            printf("\n  chunk %u: %u bytes, GF1 ctrl=0x%02x %s\n", nchunks, n, c, tmo ? "TIMEOUT" : "TC");
+            /*
+               No grace here.  The channel is still unmasked with its count
+               wrapped; a DREQ glitch in that window starts a fresh 64 KB
+               transfer and the next CPU access freezes the box (chunk 1,
+               2026-12-01 with a 30 ms sleep here).  Mask first, immediately;
+               the driver's read-retry loop handles the PCI-side settling.
+            */
+            if (ddma_finish_once(h, NULL)) { fprintf(stderr, "IT8888 not responding; reboot before more DDMA\n"); break; }
+            if (tmo) break;
+        }
+        nchunks++;
+        off += n;
+        printf("\r  %u/%u bytes (%u chunks, %lu ms)   ", off, out_n, nchunks, (unsigned long)(GetTickCount() - t0));
+        fflush(stdout);
+    }
+    printf("\n");
+    free(wr);
+
+    if (off < out_n) { free(pcm); return 1; }
+
+    /* ---- spot-verify 16 bytes at the start of each of the first 4 chunks ---- */
+    {
+        uint32_t k, bad = 0;
+        for (k = 0; k < 4 && k * chunk < out_n; ++k) {
+            uint32_t i;
+            for (i = 0; i < 16; ++i) {
+                uint8_t v = 0;
+                if (gus_dram_read8(h, base, dram0 + k * chunk + i, &v)) break;
+                if (v != pcm[k * chunk + i]) bad++;
+            }
+        }
+        printf("  spot verify: %u mismatches\n", bad);
+    }
+    free(pcm);
+
+    /* ---- play ---- */
+    printf("  playing %u bytes (~%u ms)\n", out_n, play_ms);
+    return land_gus_play_ddma_loaded_region(h, base, dram0, out_n, freq, play_ms);
+}
 static void usage(void) {
   puts("it8888ctl commands:\n info dumpcfg init cfgread cfgwrite in out "
        "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
-       "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test\n irq-status "
+       "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test gus-ddma-wav-stream\n irq-status "
        "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
 }
 int main(int ac, char **av) {
@@ -7973,6 +8141,7 @@ int main(int ac, char **av) {
     rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_POLL);
   else if (IS("ddma-finish")) rc = cmd_ddma_finish(h);
   else if (IS("gus-ddma-tone-test")) rc = cmd_gus_ddma_tone_test(h, ac, av);
+  else if (IS("gus-ddma-wav-stream")) rc = cmd_gus_ddma_wav_stream(h, ac, av);
   else if (IS("ddma-status"))
     rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_STATUS); else if (IS("ddma-r8")) rc = cmd_ddma_r8(h, ac, av); else if (IS("ddma-w8")) rc = cmd_ddma_w8(h, ac, av); else if (IS("ddma-probe")) rc = cmd_ddma_probe(h, ac, av);
   else if (IS("ddma-clear"))

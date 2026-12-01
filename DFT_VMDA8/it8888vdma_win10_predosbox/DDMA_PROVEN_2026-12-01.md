@@ -78,3 +78,46 @@ Every PCI access to the bridge after that was retried until the machine froze.
   source on this card); the "pasted path" case is rejected too.
 - `ddma-finish` always returns its result struct; judge `cfg04==0xffffffff` in the tool.
 - General rule: **never unmask a DDMA channel whose DREQ is not wired to a device.**
+
+## gus-ddma-wav-stream
+
+```
+gus-ddma-wav-stream <gus_base> <wav> [dram_addr] [max_bytes] [chunk_bytes] [decimate] [ctrl]
+gus-ddma-wav-stream 0x8240 .\e1m1.wav          # defaults: dram 0x100, 896 KB, 32 KB chunks, decimate 2
+```
+Any PCM WAV -> signed 8-bit mono, decimated, streamed into GUS DRAM one DDMA chunk at
+a time (arm -> kick -> wait TC -> finish per chunk), spot-verified, then played once.
+Observed DDMA rate on 2026-12-01 was roughly 120 KB/s, so a full 896 KB load is ~8 s.
+
+## Streaming result and the post-TC window
+
+`gus-ddma-wav-stream 0x8240 .\e1m1.wav`: 12 consecutive 32 KB chunks, 297 ms each
+(~110 KB/s), every chunk TC + clean finish, 393 KB of Doom in GUS DRAM.  Chunk 12
+reached TC but the config read immediately after the finish writes returned FF.
+Same transient as the very first diag run; the device answers again a moment later.
+GF1 flags TC on the ISA pulse while the IT8888 is still completing the PCI side.
+
+- tool: 30 ms grace between TC and `ddma-finish`
+- driver: `ddma-finish` retries the config read up to 20 x 10 ms and reports
+  `retries=`; clears the 0x54 retry/discard overflow status bits (6 / 14) after a
+  successful read so a retry storm does not leave sticky state.
+
+## Why this matters
+
+A 1990s ISA bus, an ITE bridge designed for Pentium-era boards, hanging off a PCIe
+root port on a modern machine, with Windows 10 doing real bus-master DMA (IT8888 DDMA
+slave channel) into a 2020s RP2040 card emulating a 1992 Gravis Ultrasound - and
+audio comes out.  None of those four things were designed to meet the other three.
+
+### Correction (chunk-1 freeze with a 30 ms grace)
+
+Adding a 30 ms sleep between TC and the finish made it worse (froze on chunk 1).
+Working theory: the IT8888 DDMA slave does not auto-mask on TC the way an 8237
+does; while the channel sits unmasked with a wrapped count, any DREQ glitch starts a
+new 64 KB transfer, and a CPU access during that is the freeze.  So: **mask the
+channel the instant TC is observed**, then master clear, then let the driver's
+config-read retry loop absorb the PCI-side settling.  The grace sleep is removed.
+
+Experiment worth running if it recurs: disable DDMA-concurrent so the IT8888 holds
+the PCI bus for the whole transfer instead of retrying CPU cycles:
+`cfgwrite 0x54 4 0x0C003F3F` after `init` (the stream passes NO_CFG_INIT, so it sticks).

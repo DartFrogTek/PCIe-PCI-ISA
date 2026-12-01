@@ -277,9 +277,39 @@ NTSTATUS It8888DdmaFinish(PDEVICE_CONTEXT ctx, PIT8888_DDMA_FINISH_RESULT res)
 
     It8888DdmaFinishRaw(ctx);
 
-    /* One config read after the clear: FF here means the device is still gone. */
-    (VOID)It8888PciRead(ctx, 0x04, 4, &cs);
+    /*
+     * 2026-12-01, chunk 12 of a 28-chunk stream: TC seen, finish written, the
+     * immediate config read returned FF, and the device was fine afterwards.
+     * The GF1 reports TC when it sees the pulse on ISA; the IT8888 is still
+     * completing the PCI side and retrying cycles aimed at it for a short
+     * window.  So: wait, and retry the read instead of declaring it dead.
+     */
+    {
+        ULONG tries;
+        LARGE_INTEGER d;
+        d.QuadPart = -10 * 10000ll;   /* 10 ms */
+        for (tries = 0; tries < 20; tries++) {
+            cs = 0xFFFFFFFFul;
+            (VOID)It8888PciRead(ctx, 0x04, 4, &cs);
+            if (cs != 0xFFFFFFFFul)
+                break;
+            KeDelayExecutionThread(KernelMode, FALSE, &d);
+        }
+        res->ReadRetries = tries;
+    }
     res->CfgCmdStatus = cs;
+
+    /* Retry/discard overflow are write-1-to-clear status bits in 0x54; clear them
+       so a retry storm during the transfer does not leave sticky state. */
+    if (cs != 0xFFFFFFFFul) {
+        ULONG v54 = 0;
+        if (NT_SUCCESS(It8888PciRead(ctx, IT8888_CFG_54, 4, &v54))) {
+            res->Cfg54Before = v54;
+            if (v54 & 0x00004040ul) {
+                (VOID)It8888PciWrite(ctx, IT8888_CFG_54, 4, v54 | 0x00004040ul);
+            }
+        }
+    }
     res->AutoFinishCount = ctx->Ddma.AutoFinishCount;
     WdfWaitLockRelease(ctx->HwLock);
 
