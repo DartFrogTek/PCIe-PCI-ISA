@@ -175,7 +175,13 @@ in the Doom run); a guest write to base+107h forgets that byte, a GF1 reset
 (reg 4Ch bit 0 clear) forgets all of it. A changed byte costs 3 port writes
 (104h, 105h: the GF1 only acts on a 16-bit register when 105h is written; then
 107h), or 2 with `gus pio word = true` (the default; the IT8888 splits the
-16-bit write to 104h into 104h then 105h, proven on 2026-12-11). Per-upload trace lines are not
+16-bit write to 104h into 104h then 105h, proven on 2026-12-11), or 1 with
+`gus pio dword = true` (the default since 2026-12-11; script `-NoPioDword` turns it off): one
+32-bit write to 104h that the IT8888 splits into 104h (address low), 105h (address high,
+executes 43h), 106h (filler 0; the GF1 has no write port there, the PicoGUS firmware ignores
+it) and 107h (data). `it8888ctl io-timing` measured every PCI I/O transaction at about 6 us
+plus about 0.9 us per ISA byte cycle, so a changed byte costs 9.5 us this way instead of 15
+(16-bit address write + data write), and read the byte back correctly. Per-upload trace lines are not
 committed to disk one by one (that cost about 6 ms each). When the bridge is
 destroyed (DOSBox-X exit or reset) it stops all 32 voices and leaves the GF1 in
 reset, as it8888ctl gus-voice-stop and gus-enable-dac do.
@@ -191,7 +197,7 @@ next arm. Traces: `isa8888-test\trace-lock1.txt`, `trace-lock2.txt`.
 `dma`, `ports`, `alias` (default `8000`), `status poll ms` (default 2; 1
 starved DOSBox-X with `cycles=max`), `trace file` (every bridge message,
 committed to disk line by line so it survives a hard freeze, except the
-per-upload lines). GUS: `gus upload` (`pio`/`ddma`), `gus pio word` (on),
+per-upload lines). GUS: `gus upload` (`pio`/`ddma`), `gus pio word` (on), `gus pio dword` (on),
 `gus pass latches` (off), `gus dma max uploads` (0 = no limit),
 `gus reg write gap us` (50, confirmed drone-free in a Doom music run; 100 is the fallback via -RegGap 100: after the game writes a voice register 00h-0Dh,
 its next GF1 register write waits until this much real time has passed; the
@@ -232,8 +238,9 @@ lands there; that is why OPL cannot use the plain 8000h alias.
 1. **GUS PIO, no DMA** (`gus-pio.conf`): proven 2026-12-11.
 2. **GUS uploads by PIO** (`gus-doom.conf`, Doom): proven 2026-12-11.
 3. **16-bit address writes** (`gus pio word`): proven 2026-12-11, 96% speed.
-4. Next, if busy scenes still lag: a block DRAM write call in the driver.
-5. GUS DDMA uploads and SB mode: unsupported, both lock the PC.
+4. **One 32-bit write per byte** (`gus pio dword`): io-timing check passed 2026-12-11; game runs pending.
+5. Batched port writes did not help (the bus round trip is the cost, not the driver call).
+6. GUS DDMA uploads and SB mode: unsupported, both lock the PC.
 
 ## Open hardware questions
 

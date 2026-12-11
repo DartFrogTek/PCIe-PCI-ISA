@@ -454,6 +454,7 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
   uint32_t addr = ((uint32_t)br->gus_r42 << 4) & 0xFFFFFu, i, written = 0;
   uint64_t t0 = br->be.now_us(br->be.ctx), w0 = br->stats.port_writes;
   int cur_bank = -1, sel43 = 0, word = br->cfg.gus_pio_word && br->be.port_write16;
+  int dword = br->cfg.gus_pio_dword && br->be.port_write32;
   uint8_t want41 = (uint8_t)(kick & ~0x01);
   uint8_t lo_v = 0xFF, hi_v = 0x00;
 
@@ -492,7 +493,20 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
        16-bit register write on the high byte (base+105h) or on a word write
        to base+104h; a byte write to 104h alone just latches.  So: one word
        write when the backend has it and `gus pio word` is on, else 104h+105h. */
-    if (word) {
+    if (dword) {
+      /* 104h addr lo, 105h addr hi (executes 43h), 106h filler, 107h data */
+      uint32_t dv = (a & 0xFFFFu) | ((uint32_t)v << 24);
+      uint16_t hp;
+      if (br->batching && !br->dead && map_port(br, lo, &hp)) {
+        bq_add(br, hp, 4, dv);
+      } else if (!br->dead && map_port(br, lo, &hp)) {
+        uint64_t tw = br->be.now_us(br->be.ctx);
+        int rc = br->be.port_write32(br->be.ctx, hp, dv);
+        io_time(br, tw);
+        if (rc == 0)
+          br->stats.port_writes++;
+      }
+    } else if (word) {
       uint16_t hp;
       if (br->batching && !br->dead && map_port(br, lo, &hp)) {
         bq_add(br, hp, 2, (uint16_t)(a & 0xFFFFu));
@@ -507,7 +521,8 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
       raw_write(br, lo, (uint8_t)a);
       raw_write(br, hi, (uint8_t)(a >> 8));
     }
-    raw_write(br, (uint16_t)(base + GUS_DRAM), v);
+    if (!dword)
+      raw_write(br, (uint16_t)(base + GUS_DRAM), v);
     br->dram_shadow[a] = v;
     br->dram_valid[a >> 3] |= (uint8_t)(1u << (a & 7));
     written++;
@@ -1338,6 +1353,7 @@ void isa8888_config_defaults(isa8888_config *cfg, int card) {
     cfg->irq = 5;
     cfg->dma = 1;
     cfg->gus_pio_word = 1; /* proven 2026-12-11: 96% speed, clean sound */
+    cfg->gus_pio_dword = 1; /* io-timing 2026-12-11: 32-bit upload write verified */
   } else if (card == ISA8888_CARD_SB) {
     cfg->base = 0x220;
     cfg->irq = 5;
@@ -1472,6 +1488,12 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
               br->bq ? "batched port writes (it8888vdma PORT_BATCH)"
                      : br->cfg.gus_batch_off ? "one driver call per port write (gus batch = off)"
                      : "one driver call per port write (this it8888vdma has no PORT_BATCH)");
+        logf_(br, ISA8888_LOG_INFO, "GUS uploads: %s",
+              br->cfg.gus_pio_dword && br->be.port_write32
+                  ? "one 32-bit write per changed byte (gus pio dword)"
+                  : br->cfg.gus_pio_word && br->be.port_write16
+                        ? "16-bit address write + data write per changed byte"
+                        : "address and data byte writes per changed byte");
         if (!br->dram_shadow || !br->dram_valid) {
           isa8888_destroy(br);
           return NULL;

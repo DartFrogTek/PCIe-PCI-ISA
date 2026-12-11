@@ -295,6 +295,19 @@ static int b_port_write16(void *c, uint16_t port, uint16_t val) {
   return b_port_write(c, (uint16_t)(port + 1), (uint8_t)(val >> 8));
 }
 
+/* A 32-bit I/O write to the 8-bit card: four byte cycles, low first. */
+static unsigned g_dword_writes;
+static int b_port_write32(void *c, uint16_t port, uint32_t val) {
+  unsigned k;
+  g_dword_writes++;
+  if (g_oplog_on && g_oplog_n < (1u << 20))
+    g_oplog[g_oplog_n++] = 0x40000000u | port;
+  for (k = 0; k < 4; ++k)
+    if (b_port_write(c, (uint16_t)(port + k), (uint8_t)(val >> (8 * k))) != 0)
+      return -1;
+  return 0;
+}
+
 /* The driver batch: the same writes, in order, through the same paths. */
 static int b_port_batch(void *c, const isa8888_port_op *ops, unsigned n) {
   unsigned i;
@@ -304,7 +317,9 @@ static int b_port_batch(void *c, const isa8888_port_op *ops, unsigned n) {
   if (n > g_batch_max)
     g_batch_max = n;
   for (i = 0; i < n; ++i) {
-    if (ops[i].width == 2)
+    if (ops[i].width == 4)
+      b_port_write32(c, ops[i].port, ops[i].value);
+    else if (ops[i].width == 2)
       b_port_write16(c, ops[i].port, (uint16_t)ops[i].value);
     else if (ops[i].width == 1)
       b_port_write(c, ops[i].port, (uint8_t)ops[i].value);
@@ -388,6 +403,7 @@ static void h_log(void *c, int level, const char *msg) {
 static uint32_t make_max_uploads; /* set before make() for one test */
 static int make_pio;              /* 1: gus upload = pio (the default) */
 static int make_pio_word = -1;    /* 0/1: gus pio word; -1: the default */
+static int make_pio_dword = -1;   /* 0/1: gus pio dword; -1: the default */
 static int make_noskip, make_verify;
 static int make_batch;            /* backend has port_batch */
 static int make_batch_off;        /* gus batch = off */
@@ -407,6 +423,8 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   cfg.gus_upload_ddma = !make_pio;
   if (make_pio_word >= 0)
     cfg.gus_pio_word = make_pio_word;
+  if (make_pio_dword >= 0)
+    cfg.gus_pio_dword = make_pio_dword;
   cfg.gus_pio_noskip = make_noskip;
   cfg.gus_batch_off = make_batch_off;
   cfg.gus_reg_gap_us = make_gap;
@@ -416,6 +434,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   be.port_read = b_port_read;
   be.port_write = b_port_write;
   be.port_write16 = b_port_write16;
+  be.port_write32 = b_port_write32;
   if (make_batch)
     be.port_batch = b_port_batch;
   be.dma_buf_size = b_dma_buf_size;
@@ -861,21 +880,26 @@ static void test_gus_pio_fast(void) {
   printf("GUS PIO skip/invalidate\n");
   isa8888_config_defaults(&dc, ISA8888_CARD_GUS);
   CHECK(dc.gus_pio_word == 1, "gus pio word is on by default");
+  CHECK(dc.gus_pio_dword == 1, "gus pio dword is on by default");
   isa8888_config_defaults(&dc, ISA8888_CARD_SB);
-  CHECK(dc.gus_pio_word == 0, "and off for other cards");
-  for (word = 0; word < 2; ++word) {
+  CHECK(dc.gus_pio_word == 0 && dc.gus_pio_dword == 0, "and off for other cards");
+  for (word = 0; word < 3; ++word) { /* 2 = gus pio dword */
     make_pio = 1;
-    make_pio_word = (int)word;
+    make_pio_word = word ? 1 : 0;
+    make_pio_dword = word == 2;
     br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
     make_pio = 0;
-    make_pio_word = -1;
+    make_pio_word = make_pio_dword = -1;
+    g_dword_writes = 0;
     for (i = 0; i < 512; ++i)
       s->ram[phys + i] = (uint8_t)(i * 13 + 1);
     guest_w16(br, 0x42, (uint16_t)(dram >> 4));
     w = pio_upload(br, s, phys, 512, 0xA9, &written);
-    CHECK(written == 512 && w <= 512u * (word ? 2u : 3u) + 16u,
+    CHECK(written == 512 && w <= 512u * (word == 2 ? 1u : word ? 2u : 3u) + 16u &&
+              (word != 2 || g_dword_writes == 512u),
           "word=%u: fresh 512 bytes: %u written, %u port writes", word, written, w);
-    printf("  word=%u: fresh 512-byte upload %u port writes (%u word writes)", word, w, s->word_writes);
+    printf("  word=%u: fresh 512-byte upload %u port writes (%u word, %u dword writes)", word, w,
+           s->word_writes, g_dword_writes);
     w = pio_upload(br, s, phys, 512, 0xA9, &written);
     printf(", same data again %u\n", w);
     CHECK(written == 0 && w <= 4, "word=%u: unchanged upload: %u written, %u port writes", word, written, w);
@@ -1068,18 +1092,20 @@ static void test_gus_batch(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   static uint32_t ref[1u << 20];
   static uint8_t refdram[0x100000];
+  static uint8_t worddram[0x100000];
   unsigned ref_n = 0, word, mode;
   isa8888_bridge *br;
   isa8888_stats st;
   printf("GUS PIO port batches\n");
-  for (word = 0; word < 2; ++word) {
+  for (word = 0; word < 3; ++word) { /* 2 = gus pio dword */
     for (mode = 0; mode < 4; ++mode) { /* 0 per-port, 1 batch, 2 no port_batch, 3 batch off */
       make_pio = 1;
-      make_pio_word = (int)word;
+      make_pio_word = word ? 1 : 0;
+      make_pio_dword = word == 2;
       make_batch = mode == 1 || mode == 3;
       make_batch_off = mode == 3;
       br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
-      make_pio = 0; make_pio_word = -1; make_batch = make_batch_off = 0;
+      make_pio = 0; make_pio_word = make_pio_dword = -1; make_batch = make_batch_off = 0;
       g_oplog_n = 0; g_oplog_on = 1; g_batches = g_batch_max = 0;
       batch_script(br, s);
       g_oplog_on = 0;
@@ -1089,6 +1115,11 @@ static void test_gus_batch(void) {
         ref_n = g_oplog_n;
         memcpy(refdram, s->gdram, sizeof(refdram));
         CHECK(st.batches == 0, "per-port: no batches");
+        if (word == 1)
+          memcpy(worddram, s->gdram, sizeof(worddram));
+        else if (word == 2)
+          CHECK(!memcmp(worddram, s->gdram, sizeof(worddram)),
+                "dword: same DRAM as the 16-bit path (%u ops vs more)", ref_n);
       } else {
         CHECK(g_oplog_n == ref_n && !memcmp(g_oplog, ref, ref_n * sizeof(uint32_t)),
               "word %u mode %u: same port sequence as per-port (%u vs %u ops)", word, mode,

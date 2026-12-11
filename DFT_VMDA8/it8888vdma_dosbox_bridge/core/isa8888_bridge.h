@@ -89,6 +89,12 @@ typedef struct isa8888_config {
      byte writes.  Needs backend port_write16.  Default on for GUS (proven on
      hardware 2026-12-11). */
   int gus_pio_word;
+  /* GUS PIO: one 32-bit write to base+104h per byte: 104h address low, 105h
+     address high (executes 43h), 106h filler 0 (no GF1 write port), 107h data.
+     One PCI I/O transaction per byte instead of two.  Needs batches or backend
+     port_write32.  Default on for GUS (io-timing check 2026-12-11: 9.5 us per
+     byte instead of 15). */
+  int gus_pio_dword;
   /* Trace every guest IRQ raise/lower with the 2x6 status, reads of reg 8Fh
      and timer control writes (trace file only, not committed per line). */
   int gus_irq_trace;
@@ -130,7 +136,7 @@ typedef struct isa8888_dma_state {
 /* One port write in a batch (host port numbers). */
 typedef struct isa8888_port_op {
   uint16_t port;
-  uint8_t width; /* 1 or 2 */
+  uint8_t width; /* 1, 2 or 4 */
   uint8_t reserved;
   uint32_t value;
 } isa8888_port_op;
@@ -143,6 +149,8 @@ typedef struct isa8888_backend {
   int (*port_write)(void *ctx, uint16_t port, uint8_t val);
   /* Optional: one 16-bit I/O write (low byte to port, high to port+1). */
   int (*port_write16)(void *ctx, uint16_t port, uint16_t val);
+  /* Optional: one 32-bit I/O write (bytes to port..port+3, low first). */
+  int (*port_write32)(void *ctx, uint16_t port, uint32_t val);
   /* Size of the <16 MB host DMA buffer (allocates it if needed), 0 = none. */
   uint32_t (*dma_buf_size)(void *ctx);
   int (*dma_write)(void *ctx, uint32_t off, const uint8_t *data, uint32_t n);

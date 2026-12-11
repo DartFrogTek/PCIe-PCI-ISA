@@ -8084,8 +8084,134 @@ static int cmd_gus_ddma_wav_stream(HANDLE h, int ac, char **av)
     printf("  playing %u bytes (~%u ms)\n", out_n, play_ms);
     return land_gus_play_ddma_loaded_region(h, base, dram0, out_n, freq, play_ms);
 }
-static void usage(void) {
-  puts("it8888ctl commands:\n info dumpcfg init cfgread cfgwrite in out "
+/* io-timing (added 2026-12-11): how long one port access through the bridge
+   takes, per kind of access, on the GUS ports the DOSBox-X bridge already uses
+   (0x8240-0x824F, 0x8340-0x8347).  No PCI config, no DMA.  Uses
+   IOCTL_IT8888_PORT_BATCH (4096 ops per call) when the driver has it, else one
+   call per op.  Pokes GUS DRAM byte 0xFFFFF (top of 1 MB) with 0x00; restores
+   the register select at the end.  Run it only with DOSBox-X closed. */
+typedef struct { IT8888_PORT_BATCH_HEADER h; IT8888_PORT_BATCH_OP op[IT8888_BATCH_MAX_OPS]; } iot_batch;
+static double iot_qpf;
+static double iot_now_us(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)t.QuadPart * 1e6 / iot_qpf; }
+static BOOL iot_single(HANDLE h, const IT8888_PORT_BATCH_OP *o, ULONG *v) {
+  IT8888_PORT_ACCESS a, r; DWORD got = 0;
+  memset(&a, 0, sizeof(a)); memset(&r, 0, sizeof(r));
+  a.Port = o->Port; a.Width = o->Width; a.Value = o->Value;
+  if (o->Flags & IT8888_BATCH_OP_WRITE)
+    return DeviceIoControl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &got, NULL);
+  if (!DeviceIoControl(h, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &r, sizeof(r), &got, NULL)) return FALSE;
+  if (v) *v = r.Value;
+  return TRUE;
+}
+/* Run 'pat' (np ops) repeated until n ops; print us per op. */
+static int iot_case(HANDLE h, iot_batch *b, ULONG *vals, int use_batch, const char *name,
+                    const IT8888_PORT_BATCH_OP *pat, unsigned np, unsigned n) {
+  unsigned done = 0, calls = 0;
+  double t0, total = 0, cmin = 1e99, cmax = 0;
+  while (done < n) {
+    unsigned k = n - done, i;
+    if (!use_batch) k = np;
+    else {
+      if (k > IT8888_BATCH_MAX_OPS) k = IT8888_BATCH_MAX_OPS;
+      k -= k % np;
+      if (!k) k = np;
+    }
+    for (i = 0; i < k; ++i) b->op[i] = pat[i % np];
+    t0 = iot_now_us();
+    if (use_batch) {
+      DWORD got = 0;
+      memset(&b->h, 0, sizeof(b->h));
+      b->h.Version = IT8888_BATCH_VERSION; b->h.Count = k;
+      if (!DeviceIoControl(h, IOCTL_IT8888_PORT_BATCH, b, (DWORD)(sizeof(b->h) + k * sizeof(b->op[0])),
+                           vals, (DWORD)(k * sizeof(ULONG)), &got, NULL)) {
+        fprintf(stderr, "%s: batch failed: %lu\n", name, GetLastError()); return 1; }
+    } else {
+      for (i = 0; i < k; ++i)
+        if (!iot_single(h, &b->op[i], NULL)) {
+          fprintf(stderr, "%s: port access failed: %lu\n", name, GetLastError()); return 1; }
+    }
+    { double dt = (iot_now_us() - t0) / k; total += dt * k; if (dt < cmin) cmin = dt; if (dt > cmax) cmax = dt; }
+    done += k; calls++;
+  }
+  printf("  %-44s %8.2f us/op  (calls: %u, per-call avg min %.2f max %.2f)\n", name, total / done, calls, cmin, cmax);
+  return 0;
+}
+static int cmd_io_timing(HANDLE h, int ac, char **av) {
+  unsigned n = ac > 2 ? (unsigned)u32(av[2]) : 20000u, pass;
+  iot_batch *b = (iot_batch *)calloc(1, sizeof(iot_batch));
+  ULONG *vals = (ULONG *)calloc(IT8888_BATCH_MAX_OPS, sizeof(ULONG));
+  IT8888_PORT_ACCESS a, r; DWORD got = 0; UCHAR saved_sel;
+  int use_batch, rc = 0;
+  LARGE_INTEGER f;
+#define OPW(p, w, v) { (uint16_t)(p), (uint8_t)(w), IT8888_BATCH_OP_WRITE, 0, 0, (uint32_t)(v) }
+#define OPR(p, w)    { (uint16_t)(p), (uint8_t)(w), 0, 0, 0, 0 }
+  const IT8888_PORT_BATCH_OP rd246[] = { OPR(0x8246, 1) }, rd343[] = { OPR(0x8343, 1) },
+      wr343[] = { OPW(0x8343, 1, 0x43) }, rd347[] = { OPR(0x8347, 1) },
+      wr344w[] = { OPW(0x8344, 2, 0xFFFF) }, wr347[] = { OPW(0x8347, 1, 0x00) },
+      upl[] = { OPW(0x8344, 2, 0xFFFF), OPW(0x8347, 1, 0x00) },
+      /* one 32-bit write = 3x4 addr lo, 3x5 addr hi (executes 43h), 3x6 (not a
+         GUS write port: ignored), 3x7 data, if the IT8888 splits it low byte first */
+      upl32[] = { OPW(0x8344, 4, 0x0000FFFFu) };
+  if (!b || !vals || n < 2 || n > 10000000u) { free(b); free(vals); fprintf(stderr, "usage: io-timing [ops per case, default 20000]\n"); return 2; }
+  QueryPerformanceFrequency(&f); iot_qpf = (double)f.QuadPart;
+  memset(&b->h, 0, sizeof(b->h)); b->h.Version = IT8888_BATCH_VERSION; b->h.Count = 0;
+  use_batch = DeviceIoControl(h, IOCTL_IT8888_PORT_BATCH, b, sizeof(b->h), NULL, 0, &got, NULL);
+  printf("io-timing: %u ops per case, %s\n", n, use_batch ? "PORT_BATCH (time is bus + driver, almost no call overhead)"
+                                                          : "one driver call per op (this driver has no PORT_BATCH)");
+  memset(&a, 0, sizeof(a)); memset(&r, 0, sizeof(r));
+  a.Port = 0x8343; a.Width = 1;
+  if (!DeviceIoControl(h, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &r, sizeof(r), &got, NULL)) {
+    fprintf(stderr, "cannot read 0x8343 (window not set up this boot?): %lu\n", GetLastError()); free(b); free(vals); return 1; }
+  saved_sel = (UCHAR)r.Value;
+  /* DRAM address 0xFFFFF: reg 44h = 0x0F, reg 43h = 0xFFFF, then leave 43h selected */
+  {
+    const IT8888_PORT_BATCH_OP setup[] = { OPW(0x8343, 1, 0x44), OPW(0x8345, 1, 0x0F), OPW(0x8343, 1, 0x43), OPW(0x8344, 2, 0xFFFF) };
+    unsigned i;
+    for (i = 0; i < 4; ++i) if (!iot_single(h, &setup[i], NULL)) { rc = 1; goto out; }
+  }
+  for (pass = 0; pass < 2 && !rc; ++pass) {
+    int bm = pass == 0 ? use_batch : 0;
+    unsigned nn = pass == 0 ? n : (n / 10u < 2u ? 2u : n / 10u);
+    if (pass == 1 && !use_batch) break; /* already measured that way */
+    if (pass == 0) printf("%s:\n", bm ? "batched" : "one driver call per op");
+    else printf("one driver call per op (%u ops per case), for the call overhead:\n", nn);
+    rc |= iot_case(h, b, vals, bm, "read  0x8246 (IRQ status)", rd246, 1, nn);
+    rc |= iot_case(h, b, vals, bm, "read  0x8343 (register select)", rd343, 1, nn);
+    rc |= iot_case(h, b, vals, bm, "write 0x8343 = 43 (register select)", wr343, 1, nn);
+    rc |= iot_case(h, b, vals, bm, "read  0x8347 (DRAM peek FFFFF)", rd347, 1, nn);
+    rc |= iot_case(h, b, vals, bm, "write 0x8344 16-bit = FFFF (DRAM addr, 2 ISA)", wr344w, 1, nn);
+    rc |= iot_case(h, b, vals, bm, "write 0x8347 = 00 (DRAM poke FFFFF)", wr347, 1, nn);
+    rc |= iot_case(h, b, vals, bm, "upload pattern: 16-bit 0x8344 + 0x8347", upl, 2, nn);
+    rc |= iot_case(h, b, vals, bm, "upload by one 32-bit write to 0x8344", upl32, 1, nn);
+  }
+  /* Does the 32-bit form really write the byte?  Poke 5A at FFFFF with it, peek
+     it back with the proven path, then put 00 back. */
+  if (!rc) {
+    const IT8888_PORT_BATCH_OP chk[] = { OPW(0x8344, 4, 0x5A00FFFFu), OPW(0x8344, 2, 0xFFFF), OPR(0x8347, 1),
+                                         OPW(0x8344, 2, 0xFFFF), OPW(0x8347, 1, 0x00), OPW(0x8344, 2, 0xFFFF), OPR(0x8347, 1) };
+    ULONG got1 = 0, got2 = 0xFF;
+    unsigned i;
+    for (i = 0; i < 7 && !rc; ++i)
+      if (!iot_single(h, &chk[i], i == 2 ? &got1 : i == 6 ? &got2 : NULL)) rc = 1;
+    printf("32-bit upload check: wrote 5A at DRAM FFFFF with one 32-bit write, read back %02lX -> %s;"
+           " restored 00 (reads %02lX)\n", got1 & 0xFF, (got1 & 0xFF) == 0x5A ? "WORKS" : "DOES NOT WORK", got2 & 0xFF);
+  }
+out:
+  {
+    IT8888_PORT_BATCH_OP o = OPW(0x8343, 1, saved_sel);
+    iot_single(h, &o, NULL);
+  }
+  printf("register select restored to %02X\n", saved_sel);
+  printf("Reading it: one 8-bit ISA I/O cycle should take ~1-2 us. If writes to 0x8343 and 0x8347 cost\n"
+         "about the same and the 16-bit write costs ~2x, the time is per ISA cycle (bridge or card\n"
+         "wait states). If the single-call numbers are much higher than the batched ones, the\n"
+         "driver call is the cost.\n");
+#undef OPW
+#undef OPR
+  free(b); free(vals);
+  return rc;
+}static void usage(void) {
+  puts("it8888ctl commands:\n info io-timing dumpcfg init cfgread cfgwrite in out "
        "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
        "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test gus-ddma-wav-stream\n irq-status "
        "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
@@ -8103,6 +8229,8 @@ int main(int ac, char **av) {
 #define IS(x) strcmp(c, x) == 0
   if (IS("info"))
     rc = cmd_info(h);
+  else if (IS("io-timing"))
+    rc = cmd_io_timing(h, ac, av);
   else if (IS("dumpcfg"))
     rc = cmd_dumpcfg(h); else if (IS("pci-dumpcfg")) rc = cmd_pci_dumpcfg(h, ac, av); else if (IS("pci-cfgread")) rc = cmd_pci_cfgread(h, ac, av); else if (IS("pci-cfgwrite")) rc = cmd_pci_cfgwrite(h, ac, av); else if (IS("bridge-iowin")) rc = cmd_bridge_iowin(h, ac, av);
   else if (IS("init"))

@@ -234,6 +234,7 @@ static void isa8888_start(Section *sec) {
     isa.cfg.gus_pass_latches = section->Get_bool("gus pass latches") ? 1 : 0;
     isa.cfg.gus_raw_kick = section->Get_bool("gus raw kick") ? 1 : 0;
     isa.cfg.gus_pio_word = section->Get_bool("gus pio word") ? 1 : 0;
+    isa.cfg.gus_pio_dword = section->Get_bool("gus pio dword") ? 1 : 0;
     isa.cfg.gus_irq_trace = section->Get_bool("gus irq trace") ? 1 : 0;
     isa.cfg.gus_reg_gap_us = (uint32_t)section->Get_int("gus reg write gap us");
     isa.cfg.gus_pio_noskip = section->Get_bool("gus pio skip") ? 0 : 1;
@@ -415,6 +416,14 @@ void ISA8888_AddConfigSection(void) {
                     "(2 instead of 3 driver calls per changed byte). Relies on the IT8888 splitting a\n"
                     "16-bit I/O write for the 8-bit card. Default on: proven on 2026-12-11\n"
                     "(Doom at 96% speed, 6.7 ms per 512-byte upload, clean sound).");
+
+    Pbool = secprop->Add_bool("gus pio dword", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("GUS PIO: write each changed byte with ONE 32-bit write to base+104h (address\n"
+                    "low, address high, a filler byte to 106h, the data byte to 107h) instead of a\n"
+                    "16-bit address write plus a data write: one bus round trip per byte instead of two.\n"
+                    "Relies on the IT8888 splitting a 32-bit I/O write low byte first. Default on:\n"
+                    "io-timing on 2026-12-11 read the byte back correctly, 9.5 instead of 15 us per byte.\n"
+                    "Off: the gus pio word path.");
 
     Pint = secprop->Add_int("gus reg write gap us", Property::Changeable::OnlyAtStart, 50);
     Pint->SetMinMax(0, 2000);
