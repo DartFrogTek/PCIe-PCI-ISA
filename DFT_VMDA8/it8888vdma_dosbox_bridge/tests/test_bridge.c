@@ -224,8 +224,16 @@ static void sim_sb_cmd(sim *s) {
   }
 }
 
+/* Every port write the card sees, in order (for batch == per-port checks). */
+static uint32_t g_oplog[1u << 20];
+static unsigned g_oplog_n;
+static int g_oplog_on;
+static unsigned g_batches, g_batch_max;
+
 static int b_port_write(void *c, uint16_t port, uint8_t val) {
   sim *s = (sim *)c;
+  if (g_oplog_on && g_oplog_n < (1u << 20))
+    g_oplog[g_oplog_n++] = ((uint32_t)port << 8) | val;
   uint16_t p = (uint16_t)(port - ALIAS);
   police_io(s, port);
   s->last_wval = val;
@@ -281,8 +289,29 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
 /* A 16-bit I/O write to the 8-bit card: the bridge splits it, low first. */
 static int b_port_write16(void *c, uint16_t port, uint16_t val) {
   ((sim *)c)->word_writes++;
+  if (g_oplog_on && g_oplog_n < (1u << 20))
+    g_oplog[g_oplog_n++] = 0x80000000u | port;
   b_port_write(c, port, (uint8_t)val);
   return b_port_write(c, (uint16_t)(port + 1), (uint8_t)(val >> 8));
+}
+
+/* The driver batch: the same writes, in order, through the same paths. */
+static int b_port_batch(void *c, const isa8888_port_op *ops, unsigned n) {
+  unsigned i;
+  if (n > ISA8888_BATCH_MAX)
+    return -1;
+  g_batches++;
+  if (n > g_batch_max)
+    g_batch_max = n;
+  for (i = 0; i < n; ++i) {
+    if (ops[i].width == 2)
+      b_port_write16(c, ops[i].port, (uint16_t)ops[i].value);
+    else if (ops[i].width == 1)
+      b_port_write(c, ops[i].port, (uint8_t)ops[i].value);
+    else
+      return -1;
+  }
+  return 0;
 }
 
 static uint32_t b_dma_buf_size(void *c) { (void)c; return 65536; }
@@ -360,6 +389,8 @@ static uint32_t make_max_uploads; /* set before make() for one test */
 static int make_pio;              /* 1: gus upload = pio (the default) */
 static int make_pio_word = -1;    /* 0/1: gus pio word; -1: the default */
 static int make_noskip, make_verify;
+static int make_batch;            /* backend has port_batch */
+static int make_batch_off;        /* gus batch = off */
 static uint32_t make_gap;
 
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
@@ -377,6 +408,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   if (make_pio_word >= 0)
     cfg.gus_pio_word = make_pio_word;
   cfg.gus_pio_noskip = make_noskip;
+  cfg.gus_batch_off = make_batch_off;
   cfg.gus_reg_gap_us = make_gap;
   cfg.gus_pio_verify = make_verify;
   memset(&be, 0, sizeof(be));
@@ -384,6 +416,8 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   be.port_read = b_port_read;
   be.port_write = b_port_write;
   be.port_write16 = b_port_write16;
+  if (make_batch)
+    be.port_batch = b_port_batch;
   be.dma_buf_size = b_dma_buf_size;
   be.dma_write = b_dma_write;
   be.ddma_arm_start = b_arm;
@@ -1011,6 +1045,71 @@ static void test_gus_reg_gap(void) {
   isa8888_destroy(br);
   free(s);
 }
+/* GUS PIO through port batches: the card must see exactly the per-port
+   sequence; no batch over the driver cap; fallback without port_batch. */
+static void batch_script(isa8888_bridge *br, sim *s) {
+  uint32_t i;
+  unsigned w;
+  for (i = 0; i < 9000; ++i)
+    s->ram[0x40000 + i] = (uint8_t)(i * 7 + 3);
+  guest_w16(br, 0x42, 0x0040);                     /* 512 at 00400 */
+  (void)pio_upload(br, s, 0x40000, 512, 0xA9, &w);
+  (void)pio_upload(br, s, 0x40000, 512, 0xA9, &w); /* unchanged: skipped */
+  guest_w16(br, 0x42, (uint16_t)(0xFF000u >> 4));  /* 8-bit, crosses into bank F.. wrap */
+  (void)pio_upload(br, s, 0x40000, 9000, 0x21, &w);
+  guest_w16(br, 0x43, 0x1234);                      /* a guest poke between */
+  guest_w16(br, 0x44, 0x0300);
+  isa8888_io_write(br, 0x347, 0x77);
+  guest_w16(br, 0x42, (uint16_t)(0x3FF00u >> 4));  /* 16-bit data across a bank */
+  (void)pio_upload(br, s, 0x40100, 3000, 0xC1, &w);
+}
+
+static void test_gus_batch(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  static uint32_t ref[1u << 20];
+  static uint8_t refdram[0x100000];
+  unsigned ref_n = 0, word, mode;
+  isa8888_bridge *br;
+  isa8888_stats st;
+  printf("GUS PIO port batches\n");
+  for (word = 0; word < 2; ++word) {
+    for (mode = 0; mode < 4; ++mode) { /* 0 per-port, 1 batch, 2 no port_batch, 3 batch off */
+      make_pio = 1;
+      make_pio_word = (int)word;
+      make_batch = mode == 1 || mode == 3;
+      make_batch_off = mode == 3;
+      br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+      make_pio = 0; make_pio_word = -1; make_batch = make_batch_off = 0;
+      g_oplog_n = 0; g_oplog_on = 1; g_batches = g_batch_max = 0;
+      batch_script(br, s);
+      g_oplog_on = 0;
+      isa8888_get_stats(br, &st);
+      if (mode == 0) {
+        memcpy(ref, g_oplog, g_oplog_n * sizeof(uint32_t));
+        ref_n = g_oplog_n;
+        memcpy(refdram, s->gdram, sizeof(refdram));
+        CHECK(st.batches == 0, "per-port: no batches");
+      } else {
+        CHECK(g_oplog_n == ref_n && !memcmp(g_oplog, ref, ref_n * sizeof(uint32_t)),
+              "word %u mode %u: same port sequence as per-port (%u vs %u ops)", word, mode,
+              g_oplog_n, ref_n);
+        CHECK(!memcmp(s->gdram, refdram, sizeof(refdram)), "word %u mode %u: same DRAM", word, mode);
+        if (mode == 1) {
+          CHECK(st.batches == g_batches && st.batches >= 4, "batches sent (%u)", st.batches);
+          CHECK(g_batch_max <= ISA8888_BATCH_MAX, "no batch over the cap (%u)", g_batch_max);
+          CHECK(g_batch_max == ISA8888_BATCH_MAX, "the 9000-byte upload filled a batch (%u)", g_batch_max);
+          printf("  word=%u: %u ops in %u batches (largest %u)\n", word, (unsigned)st.batch_ops,
+                 st.batches, g_batch_max);
+        } else {
+          CHECK(st.batches == 0 && g_batches == 0, "mode %u: per-port fallback", mode);
+        }
+      }
+      isa8888_destroy(br);
+    }
+  }
+  CHECK(violations(s) == 0, "rule violations");
+  free(s);
+}
 static void test_sb_single(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
@@ -1193,6 +1292,7 @@ int main(void) {
   test_gus_pio_sizes();
   test_gus_music_mix();
   test_gus_reg_gap();
+  test_gus_batch();
   test_sb_single();
   test_sb_autoinit();
   test_refuse_channel();

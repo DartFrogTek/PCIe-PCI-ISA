@@ -97,8 +97,11 @@ typedef struct isa8888_config {
   /* GUS: minimum real time (us) after a guest write that executes a voice
      register (00h-0Dh, at base+105h) before the next guest write to
      base+102h..105h.  The PicoGUS misses voice stops written in a burst
-     (2026-12-11, attract-mode drone).  0 = off; DOSBox-X default 100. */
+     (2026-12-11, attract-mode drone).  0 = off; DOSBox-X default 50 (100 and 50 both proven drone-free). */
   uint32_t gus_reg_gap_us;
+  /* GUS PIO uploads in batches of port writes (one driver call per batch)
+     when the backend has port_batch.  1 = off (gus batch = off). */
+  int gus_batch_off;
   int gus_pio_noskip;
   int gus_pio_verify;
 
@@ -123,6 +126,15 @@ typedef struct isa8888_dma_state {
   uint8_t tc;          /* terminal count status bit */
   uint8_t is16;
 } isa8888_dma_state;
+
+/* One port write in a batch (host port numbers). */
+typedef struct isa8888_port_op {
+  uint16_t port;
+  uint8_t width; /* 1 or 2 */
+  uint8_t reserved;
+  uint32_t value;
+} isa8888_port_op;
+#define ISA8888_BATCH_MAX 4096u
 
 /* Real hardware.  Every function returns 0 on success. */
 typedef struct isa8888_backend {
@@ -150,6 +162,9 @@ typedef struct isa8888_backend {
   void (*sleep_ms)(void *ctx, uint32_t ms);
   /* Optional: wait this many microseconds exactly (busy wait). */
   void (*spin_us)(void *ctx, uint32_t us);
+  /* Optional: n (<= ISA8888_BATCH_MAX) port writes in order, in one driver
+     call (it8888vdma IOCTL_IT8888_PORT_BATCH).  NULL when the driver lacks it. */
+  int (*port_batch)(void *ctx, const isa8888_port_op *ops, unsigned n);
 } isa8888_backend;
 
 /* The emulator. */
@@ -173,6 +188,9 @@ typedef struct isa8888_stats {
   uint64_t pio_bytes;     /* bytes the guest uploaded */
   uint64_t pio_written;   /* of those, bytes actually written (changed) */
   uint32_t pio_verify_bad; /* gus pio verify mismatches */
+  uint32_t batches;       /* port batches sent */
+  uint64_t batch_ops;     /* port writes in them */
+  uint64_t batch_us;      /* time in the batch calls */
   uint32_t gap_waits;     /* gus reg write gap: waits */
   uint64_t gap_us;        /* and microseconds waited */
   uint64_t io_us_total;  /* wall time spent in backend port reads/writes */

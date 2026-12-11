@@ -30,7 +30,8 @@ param(
     [switch]$Music,
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated GUS on (no card access)
     [switch]$IrqTrace,      # isa8888 gus irq trace=true
-    [int]$RegGap = -1,      # gus reg write gap us (default 100)
+    [int]$RegGap = -1,      # gus reg write gap us (default 50)
+    [switch]$NoBatch,       # gus batch=off: one driver call per port write (old path)
     [switch]$NoSkip,        # gus pio skip=false: write every upload byte
     [switch]$Verify,        # gus pio verify=true: read 3 bytes of each small upload back
     [switch]$SkipSetup,
@@ -190,6 +191,7 @@ if ($Emulated) {
                  "-set", "gus gusirq=5", "-set", "gus gusdma=1", "-set", "gus ultradir=C:\ULTRASND")
 }
 if ($RegGap -ge 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus reg write gap us=$RegGap"); Say "Voice register write gap: $RegGap us (-RegGap)" }
+if ($NoBatch -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus batch=off"); Say "Batched uploads OFF (-NoBatch)" }
 if ($NoSkip -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio skip=false"); Say "Skip of unchanged bytes OFF (-NoSkip)" }
 if ($Verify -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio verify=true"); Say "Upload readback verify ON (-Verify)" }
 if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace=true"); Say "GUS IRQ trace on" }

@@ -193,7 +193,7 @@ starved DOSBox-X with `cycles=max`), `trace file` (every bridge message,
 committed to disk line by line so it survives a hard freeze, except the
 per-upload lines). GUS: `gus upload` (`pio`/`ddma`), `gus pio word` (on),
 `gus pass latches` (off), `gus dma max uploads` (0 = no limit),
-`gus reg write gap us` (100: after the game writes a voice register 00h-0Dh,
+`gus reg write gap us` (50, confirmed drone-free in a Doom music run; 100 is the fallback via -RegGap 100: after the game writes a voice register 00h-0Dh,
 its next GF1 register write waits until this much real time has passed; the
 PicoGUS misses voice stops written in a burst, which left music notes droning
 in attract mode; 0 = off), `gus pio skip` (on; script `-NoSkip` writes every
@@ -203,6 +203,14 @@ script `-IrqTrace`). DDMA only:
 `ddma rate` (default 120000 bytes/s), `gus dma poll ms` (1),
 `gus min dma gap ms` (2), `gus raw kick` (off: the kick goes out with the rate
 bits and DMA IRQ enable cleared, as the proven tool sends it).
+
+Batched uploads (`gus batch`, default `auto`; script `-NoBatch` = `off`): with an it8888vdma
+build that has `IOCTL_IT8888_PORT_BATCH` (added 2026-12-11, additive: same port allowlist
+and port access as PORT_WRITE, at most 4096 ops / 500 us per op / 50 ms of delays per call),
+the bridge sends a GUS PIO upload's port writes in one driver call per 4096 writes instead of
+one call per write, in exactly the same order (simulator-tested). With an older driver it
+falls back by itself. isa8888.log says which: `GUS uploads: batched port writes` or
+`one driver call per port write (...)`; the exit summary adds `GUS port batches: ...`.
 
 Other GUS programs: `.\dev_gus_doom.ps1 -App st3` (Scream Tracker 3.21 with its example song
 ARMANI.S3M) or `-App secondreality` (Future Crew's demo) run a freeware DOS program from

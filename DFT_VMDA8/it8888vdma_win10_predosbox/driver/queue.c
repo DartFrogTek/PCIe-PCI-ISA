@@ -96,6 +96,20 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
       status = It8888PortWrite(ctx, in->Port, in->Width, in->Value);
       break;
     }
+    case IOCTL_IT8888_PORT_BATCH:
+    {
+      /* METHOD_BUFFERED: in and out share one system buffer. */
+      PVOID buf = NULL;
+      size_t inLen = 0, done = 0;
+      status = WdfRequestRetrieveInputBuffer(Request, sizeof(IT8888_PORT_BATCH_HEADER),
+                                             &buf, &inLen);
+      if (!NT_SUCCESS(status))
+        break;
+      status = It8888PortBatch(ctx, buf, InputBufferLength, OutputBufferLength, &done);
+      if (NT_SUCCESS(status))
+        COMPLETE(done);
+      break;
+    }
     case IOCTL_IT8888_INIT_DEFAULT:
     {
       status = It8888ApplyDefaultInit(ctx);

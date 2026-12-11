@@ -152,6 +152,8 @@ NTSTATUS It8888PortRead(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
                         PULONG value);
 NTSTATUS It8888PortWrite(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
                          ULONG value);
+NTSTATUS It8888PortBatch(PDEVICE_CONTEXT ctx, PVOID buf, size_t inLen,
+                         size_t outLen, size_t *outBytes);
 NTSTATUS It8888DmaAllocate(PDEVICE_CONTEXT ctx, ULONG size, ULONG flags, PIT8888_DMA_INFO outInfo);
 VOID It8888DmaFree(PDEVICE_CONTEXT ctx);
 NTSTATUS It8888DmaInfo(PDEVICE_CONTEXT ctx, PIT8888_DMA_INFO outInfo); NTSTATUS It8888DmaFill(PDEVICE_CONTEXT ctx, PIT8888_DMA_MEMOP op);

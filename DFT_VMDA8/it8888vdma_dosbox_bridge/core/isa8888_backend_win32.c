@@ -34,6 +34,7 @@ typedef struct win32_ctx {
   uint32_t buf_size;
   IT8888_DMA_WRITE *wr;
   IT8888_DDMA_FINISH_RESULT last_finish; /* what the driver saw at the last finish */
+  uint8_t *batch;                        /* IOCTL_IT8888_PORT_BATCH buffer */
 } win32_ctx;
 
 static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
@@ -66,6 +67,28 @@ static void w_spin_us(void *ctx, uint32_t us) {
   uint64_t end = w_now_us(ctx) + us;
   while (w_now_us(ctx) < end)
     YieldProcessor();
+}
+
+/* n port writes in one IOCTL_IT8888_PORT_BATCH call (writes only, no delays). */
+static int w_port_batch(void *ctx, const isa8888_port_op *ops, unsigned n) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  IT8888_PORT_BATCH_HEADER *h = (IT8888_PORT_BATCH_HEADER *)c->batch;
+  IT8888_PORT_BATCH_OP *o = (IT8888_PORT_BATCH_OP *)(h + 1);
+  unsigned i;
+  if (n > ISA8888_BATCH_MAX || n > IT8888_BATCH_MAX_OPS)
+    return -1;
+  memset(h, 0, sizeof(*h));
+  h->Version = IT8888_BATCH_VERSION;
+  h->Count = n;
+  for (i = 0; i < n; ++i) {
+    memset(&o[i], 0, sizeof(o[i]));
+    o[i].Port = ops[i].port;
+    o[i].Width = ops[i].width;
+    o[i].Flags = IT8888_BATCH_OP_WRITE;
+    o[i].Value = ops[i].value;
+  }
+  return dev_ioctl(c, IOCTL_IT8888_PORT_BATCH, h,
+                   (DWORD)(sizeof(*h) + n * sizeof(*o)), NULL, 0) ? 0 : -1;
 }
 
 static int w_port_read(void *ctx, uint16_t port, uint8_t *val) {
@@ -263,6 +286,12 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   be->port_write = w_port_write;
   be->port_write16 = w_port_write16;
   be->spin_us = w_spin_us;
+  /* Batched port writes, if this driver build has them: a batch of 0 ops is
+     a harmless probe (an older driver answers invalid-function). */
+  c->batch = (uint8_t *)calloc(1, sizeof(IT8888_PORT_BATCH_HEADER) +
+                                      IT8888_BATCH_MAX_OPS * sizeof(IT8888_PORT_BATCH_OP));
+  if (c->batch && w_port_batch(c, NULL, 0) == 0)
+    be->port_batch = w_port_batch;
   be->dma_buf_size = w_dma_buf_size;
   be->dma_write = w_dma_write;
   be->ddma_arm_start = w_ddma_arm_start;
@@ -291,6 +320,7 @@ void isa8888_win32_close(isa8888_backend *be) {
   DeleteCriticalSection(&c->lock);
   CloseHandle(c->dev);
   free(c->wr);
+  free(c->batch);
   free(c);
   memset(be, 0, sizeof(*be));
 }

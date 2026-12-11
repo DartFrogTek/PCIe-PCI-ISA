@@ -183,6 +183,9 @@ static void isa8888_stop(void) {
             LOG_MSG("ISA8888: %u GUS uploads by PIO (%llu bytes, %llu changed and written)",
                     (unsigned)st.pio_uploads, (unsigned long long)st.pio_bytes,
                     (unsigned long long)st.pio_written);
+        if (st.batches)
+            LOG_MSG("ISA8888: GUS port batches: %u calls, %llu port writes, %llu us in all", (unsigned)st.batches,
+                    (unsigned long long)st.batch_ops, (unsigned long long)st.batch_us);
         if (st.gap_waits)
             LOG_MSG("ISA8888: GUS voice register gap: %u waits, %llu us in all", (unsigned)st.gap_waits,
                     (unsigned long long)st.gap_us);
@@ -236,6 +239,7 @@ static void isa8888_start(Section *sec) {
     isa.cfg.gus_pio_noskip = section->Get_bool("gus pio skip") ? 0 : 1;
     isa.cfg.gus_pio_verify = section->Get_bool("gus pio verify") ? 1 : 0;
     isa.cfg.gus_upload_ddma = std::string(section->Get_string("gus upload")) == "ddma" ? 1 : 0;
+    isa.cfg.gus_batch_off = std::string(section->Get_string("gus batch")) == "off" ? 1 : 0;
     {
         const int pm = section->Get_int("gus dma poll ms");
         const int gm = section->Get_int("gus min dma gap ms");
@@ -397,13 +401,22 @@ void ISA8888_AddConfigSection(void) {
                           "  ddma  real IT8888 DDMA (locked the PC at Doom's upload rate on 2026-12-11)");
     }
 
+    {
+        const char *batch[] = { "auto", "off", 0 };
+        Pstring = secprop->Add_string("gus batch", Property::Changeable::OnlyAtStart, "auto");
+        Pstring->Set_values(batch);
+        Pstring->Set_help("GUS PIO uploads as batches of port writes, one driver call per batch:\n"
+                          "  auto  when the installed it8888vdma has PORT_BATCH (else one call per write)\n"
+                          "  off   always one driver call per port write");
+    }
+
     Pbool = secprop->Add_bool("gus pio word", Property::Changeable::OnlyAtStart, true);
     Pbool->Set_help("GUS PIO: set the DRAM address with one 16-bit write instead of two byte writes\n"
                     "(2 instead of 3 driver calls per changed byte). Relies on the IT8888 splitting a\n"
                     "16-bit I/O write for the 8-bit card. Default on: proven on 2026-12-11\n"
                     "(Doom at 96% speed, 6.7 ms per 512-byte upload, clean sound).");
 
-    Pint = secprop->Add_int("gus reg write gap us", Property::Changeable::OnlyAtStart, 100);
+    Pint = secprop->Add_int("gus reg write gap us", Property::Changeable::OnlyAtStart, 50);
     Pint->SetMinMax(0, 2000);
     Pint->Set_help("GUS: minimum real time in microseconds after the game writes a voice register\n"
                    "(00h-0Dh) before its next GF1 register write. The PicoGUS misses voice stops\n"

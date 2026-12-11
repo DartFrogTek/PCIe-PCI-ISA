@@ -78,6 +78,9 @@ struct isa8888_bridge {
   uint8_t gus_voice;        /* guest's voice select (2x2), for the IRQ trace */
   uint64_t gus_vtrace_t;     /* real time of the last traced voice control write */
   uint64_t gus_vwrite_t;     /* real time of the last voice register execute */
+  isa8888_port_op *bq;       /* queued port writes (GUS PIO batching) */
+  unsigned bq_n;
+  int batching;              /* raw writes go to bq, not straight to the bus */
   uint8_t card41;           /* what the card's reg 41h holds, as far as we know */
   uint8_t *dram_shadow;     /* PIO mode: GUS DRAM bytes the bridge wrote */
   uint8_t *dram_valid;      /* bit per DRAM byte: shadow is current */
@@ -146,6 +149,49 @@ static void io_time(isa8888_bridge *br, uint64_t t0) {
     br->stats.io_us_max = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
 }
 
+/* Send the queued writes in one backend call, in order. */
+static void bq_flush(isa8888_bridge *br) {
+  uint64_t t0;
+  int rc;
+  if (!br->bq_n)
+    return;
+  t0 = br->be.now_us(br->be.ctx);
+  rc = br->be.port_batch(br->be.ctx, br->bq, br->bq_n);
+  {
+    uint64_t dt = br->be.now_us(br->be.ctx) - t0;
+    br->stats.batch_us += dt;
+  }
+  io_time(br, t0);
+  if (rc == 0) {
+    br->stats.port_writes += br->bq_n;
+    br->stats.batches++;
+    br->stats.batch_ops += br->bq_n;
+  } else {
+    warn_once(br, 0x4000u, "GUS port batch failed: the writes in it may not have reached the card");
+  }
+  br->bq_n = 0;
+}
+
+static void bq_add(isa8888_bridge *br, uint16_t hp, uint8_t width, uint32_t v) {
+  isa8888_port_op *o = &br->bq[br->bq_n++];
+  o->port = hp;
+  o->width = width;
+  o->reserved = 0;
+  o->value = v;
+  if (br->bq_n >= ISA8888_BATCH_MAX)
+    bq_flush(br);
+}
+
+static void batch_begin(isa8888_bridge *br) {
+  br->batching = br->bq != NULL;
+}
+
+static void batch_end(isa8888_bridge *br) {
+  if (br->batching)
+    bq_flush(br);
+  br->batching = 0;
+}
+
 static uint8_t raw_read(isa8888_bridge *br, uint16_t guest_port) {
   uint16_t hp;
   uint8_t v = 0xFF;
@@ -153,6 +199,8 @@ static uint8_t raw_read(isa8888_bridge *br, uint16_t guest_port) {
   int rc;
   if (br->dead || !map_port(br, guest_port, &hp))
     return 0xFF;
+  if (br->batching)
+    bq_flush(br); /* reads see every write queued before them */
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_read(br->be.ctx, hp, &v);
   io_time(br, t0);
@@ -168,6 +216,10 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   int rc;
   if (br->dead || !map_port(br, guest_port, &hp))
     return;
+  if (br->batching) {
+    bq_add(br, hp, 1, val);
+    return;
+  }
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_write(br->be.ctx, hp, val);
   io_time(br, t0);
@@ -410,6 +462,7 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
           "GUS PIO #%u: large upload, %u bytes to DRAM %05X (%s data), writing...",
           (unsigned)br->gus_uploads, (unsigned)n, (unsigned)addr,
           (kick & 0x40) ? "16-bit" : "8-bit");
+  batch_begin(br);
   for (i = 0; i < n; ++i) {
     uint8_t v = br->scratch[i];
     uint32_t a = (addr + i) & 0xFFFFFu;
@@ -441,7 +494,9 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
        write when the backend has it and `gus pio word` is on, else 104h+105h. */
     if (word) {
       uint16_t hp;
-      if (!br->dead && map_port(br, lo, &hp)) {
+      if (br->batching && !br->dead && map_port(br, lo, &hp)) {
+        bq_add(br, hp, 2, (uint16_t)(a & 0xFFFFu));
+      } else if (!br->dead && map_port(br, lo, &hp)) {
         uint64_t tw = br->be.now_us(br->be.ctx);
         int rc = br->be.port_write16(br->be.ctx, hp, (uint16_t)(a & 0xFFFFu));
         io_time(br, tw);
@@ -456,8 +511,11 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
     br->dram_shadow[a] = v;
     br->dram_valid[a >> 3] |= (uint8_t)(1u << (a & 7));
     written++;
-    if (br->dead)
+    if (br->dead) {
+      br->bq_n = 0;
+      br->batching = 0;
       return;
+    }
   }
   /* gus pio verify: read a few bytes of a small upload back from the card
      (address per byte, as written) and compare with what was sent. */
@@ -504,6 +562,7 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
   }
   if (cur_bank >= 0)
     raw_write(br, sel, br->gus_reg);
+  batch_end(br);
 
   br->stats.pio_uploads++;
   br->stats.pio_bytes += n;
@@ -1407,6 +1466,12 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
         br->buf_size = ISA8888_DMA_MAX;
         br->dram_shadow = (uint8_t *)malloc(0x100000u);
         br->dram_valid = (uint8_t *)calloc(1, 0x100000u / 8u);
+        if (br->be.port_batch && !br->cfg.gus_batch_off)
+          br->bq = (isa8888_port_op *)malloc(ISA8888_BATCH_MAX * sizeof(isa8888_port_op));
+        logf_(br, ISA8888_LOG_INFO, "GUS uploads: %s",
+              br->bq ? "batched port writes (it8888vdma PORT_BATCH)"
+                     : br->cfg.gus_batch_off ? "one driver call per port write (gus batch = off)"
+                     : "one driver call per port write (this it8888vdma has no PORT_BATCH)");
         if (!br->dram_shadow || !br->dram_valid) {
           isa8888_destroy(br);
           return NULL;
@@ -1487,6 +1552,7 @@ void isa8888_destroy(isa8888_bridge *br) {
     gus_silence(br);
   free(br->shadow);
   free(br->scratch);
+  free(br->bq);
   free(br->dram_shadow);
   free(br->dram_valid);
   free(br);

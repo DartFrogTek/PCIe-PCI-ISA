@@ -130,6 +130,21 @@ typedef UINT64 uint64_t;
   IT8888_IOCTL(0x882, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_IT8888_CLEAR_ERRORS \
   IT8888_IOCTL(0x883, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* Added 2026-12-11: a list of port reads/writes in one call (the DOSBox-X
+   bridge's GUS uploads).  Same port allowlist and port access as
+   PORT_READ/PORT_WRITE.  Input: IT8888_PORT_BATCH_HEADER then Count ops,
+   exact length.  Output (optional unless an op reads): one uint32_t per op,
+   the value read (writes: the value written).  All ops are checked before
+   any runs; a bad op fails the whole call with nothing done.  Drivers
+   older than this answer STATUS_INVALID_DEVICE_REQUEST (Win32
+   ERROR_INVALID_FUNCTION); a batch with Count 0 is a harmless probe. */
+#define IOCTL_IT8888_PORT_BATCH \
+  IT8888_IOCTL(0x830, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_BATCH_VERSION 1u
+#define IT8888_BATCH_MAX_OPS 4096u
+#define IT8888_BATCH_MAX_DELAY_US 500u          /* per op, after it */
+#define IT8888_BATCH_MAX_TOTAL_DELAY_US 50000u  /* all delays in one call */
+#define IT8888_BATCH_OP_WRITE 0x01u             /* else a read */
 
 #define IT8888_DDMA_FLAG_DRY_RUN 0x00000001u
 #define IT8888_DDMA_FLAG_MASTER_CLEAR 0x00000040u
@@ -414,6 +429,24 @@ typedef struct IT8888_TRACE_PACKET
   uint32_t Dropped;
   IT8888_TRACE_ENTRY Entries[IT8888_TRACE_MAX_USER];
 } IT8888_TRACE_PACKET, *PIT8888_TRACE_PACKET;
+
+typedef struct IT8888_PORT_BATCH_HEADER
+{
+  uint32_t Version;   /* IT8888_BATCH_VERSION */
+  uint32_t Count;     /* ops that follow, <= IT8888_BATCH_MAX_OPS */
+  uint32_t Flags;     /* 0 */
+  uint32_t Reserved;  /* 0 */
+} IT8888_PORT_BATCH_HEADER, *PIT8888_PORT_BATCH_HEADER;
+
+typedef struct IT8888_PORT_BATCH_OP
+{
+  uint16_t Port;
+  uint8_t Width;      /* 1, 2 or 4 */
+  uint8_t Flags;      /* IT8888_BATCH_OP_WRITE or 0 (read) */
+  uint16_t DelayUs;   /* busy wait after the op, <= IT8888_BATCH_MAX_DELAY_US */
+  uint16_t Reserved;  /* 0 */
+  uint32_t Value;     /* written value (writes) */
+} IT8888_PORT_BATCH_OP, *PIT8888_PORT_BATCH_OP;
 
 #pragma pack(pop)
 
