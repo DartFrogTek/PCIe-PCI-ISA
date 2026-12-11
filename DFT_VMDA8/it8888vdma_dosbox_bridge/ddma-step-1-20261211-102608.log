@@ -1,0 +1,8 @@
+     0.013 ms  ddma-step-test stage 1: one 8 KB transfer, as gus-ddma-tone-test
+    16.070 ms  settings: count=1 bytes=8192 gap=0 ms first poll at 50 ms then every 10 ms, prereads=1, kick=01, ch=1, dram=00100, base=8240; DMA buffer 65536 bytes at 0xff0000; driver IRQ count 0
+    25.368 ms  log: ddma-step-1-20261211-102608.log (flushed before every step; after a freeze the last line is the step that hung)
+    31.524 ms  setup: GF1 reg 4Ch = 01 (out of reset, DAC and IRQs off), 41h = 00, read 41h
+    51.361 ms  setup: 41h read 00
+    60.676 ms  #1 DMA_WRITE 8192 bytes into the host buffer
+    65.432 ms  #1 PIO: zero DRAM 00100..+15 and the last 16 bytes
+    71.328 ms  #1 DDMA_ARM ch1 count 8192 (master clear, address/count/mode writes, unmask)

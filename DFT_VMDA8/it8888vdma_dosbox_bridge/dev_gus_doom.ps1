@@ -24,7 +24,7 @@
 param(
     [ValidateSet("pio", "ddma")][string]$Upload = "pio",
     [int]$MaxUploads = -1,   # -1: 0 (no limit) for pio, 8 for ddma
-    [int]$Cycles = 60000,
+    [string]$Cycles = "60000",  # a number = fixed; or any DOSBox-X cycles value, e.g. "max" or "auto limit 80000"
     [switch]$NoDoom,
     [ValidateSet("", "st3", "secondreality")][string]$App = "",  # a DOS program from isa8888-test\apps instead of Doom
     [switch]$Music,
@@ -44,7 +44,7 @@ param(
 $ErrorActionPreference = "Stop"
 # The -App programs ran at ~60-67% speed at 60000 cycles even on DOSBox-X's own emulated GUS
 # (2026-12-11): this PC can't emulate them that fast.  30000 is plenty for them (a fast 486).
-if ($App -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = 30000 }
+if ($App -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = "30000" }
 if ($MaxUploads -lt 0) { $MaxUploads = if ($Upload -eq "ddma") { 8 } else { 0 } }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -92,6 +92,23 @@ if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyCont
 # Card setup, once per boot.
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")
 $done = (Test-Path $mark) -and ((Get-Content $mark -Raw).Trim() -eq $boot)
+# Was the it8888vdma driver (re)installed after this boot started?  The setup
+# cannot be repeated in the same boot (a second init froze the PC), and PnP
+# never re-runs `init` on a driver restart.  PIO kept working after such a
+# reinstall (2026-12-11), but a DDMA arm in that state ended in a WHEA blue
+# screen the same day: no DDMA until a reboot.
+if (-not $Emulated) {
+    $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' } | Select-Object -First 1
+    if ($dev) {
+        $inst = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_InstallDate -ErrorAction SilentlyContinue).Data
+        $bootT = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+        if ($inst -and $inst -gt $bootT) {
+            Say "NOTE: the it8888vdma driver was (re)installed at $inst, after this boot started ($bootT)."
+            if ($Upload -eq "ddma") { Say "Refusing -Upload ddma until a reboot (DDMA after a reinstall blue-screened on 2026-12-11)."; Finish }
+            Say "PIO is known to keep working after a reinstall; reboot before any DDMA test."
+        }
+    }
+}
 function Ctl([string[]]$a, [switch]$Quiet) {
     if (-not $Quiet) { Say "> it8888ctl $($a -join ' ')" }
     if ($DryRun) { return "" }
@@ -184,7 +201,7 @@ foreach ($f in @($trace, $log)) {
 # DOSBox-X.
 $dbArgs = @("-conf", $conf,
             "-set", "log logfile=$log",
-            "-set", "cpu cycles=fixed $Cycles",
+            "-set", "cpu cycles=$(if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles })",
             "-set", "isa8888 trace file=$trace",
             "-set", "isa8888 gus upload=$Upload")
 if ($Emulated) {
