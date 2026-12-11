@@ -14,8 +14,8 @@
 #define DFTFDC_ABI_VERSION      0x00010000u
 #define DFTFDC_VERSION_MAJOR    0u
 #define DFTFDC_VERSION_MINOR    1u
-#define DFTFDC_VERSION_PATCH    17u
-#define DFTFDC_VERSION_BUILD    18u
+#define DFTFDC_VERSION_PATCH    15u
+#define DFTFDC_VERSION_BUILD    16u
 
 #define DFTFDC_DEVICE_TYPE      0x8337u
 #define DFTFDC_IOCTL(_index_)   CTL_CODE(DFTFDC_DEVICE_TYPE, (_index_), METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -64,15 +64,9 @@
 #define DFTFDC_READDBG_DOUBLE_STEP_SEEK   0x00000080u
 #define DFTFDC_READDBG_DDMA_PATH          0x00000100u
 #define DFTFDC_READDBG_CHRN_MISMATCH      0x00000200u
-/* Pass 1.16 additions */
-#define DFTFDC_READDBG_NDM_EARLY_END      0x00000400u  /* PIO: MSR.NDM dropped before 512 data bytes (FDC aborted) */
-#define DFTFDC_READDBG_DDMA_COUNT_RESIDUAL 0x00000800u /* DDMA: IT8888 current count did not reach terminal (0xFFFF) */
-#define DFTFDC_READDBG_DDMA_NO_TC         0x00001000u  /* DDMA: IT8888 status register did not report TC for ch2 */
-#define DFTFDC_READDBG_DDMA_CFG_MISMATCH  0x00002000u  /* DDMA: Cfg 44h read-back differs from what was written */
 
 #define DFTFDC_GEOMETRY_360K        1u
 #define DFTFDC_GEOMETRY_1200K       2u
-#define DFTFDC_GEOMETRY_360K_250    3u  /* pass 1.17: 360K/DD media, 250 kbps (300 RPM spindle / LG-jumper drives) */
 
 #define DFTFDC_TRANSFER_PIO         0u
 #define DFTFDC_TRANSFER_IT8888_DDMA 1u
@@ -97,11 +91,6 @@ typedef struct _DFTFDC_INSTANCE_INFO {
     ULONG InstanceId;
     WCHAR NtDeviceName[64];
     WCHAR DosDeviceName[64];
-    /* pass 1.17: PCI location so two IT8888 bridges can be told apart from user mode */
-    ULONG PciBusNumber;      /* 0xFFFFFFFF if unknown */
-    ULONG PciDevice;         /* 0xFFFFFFFF if unknown */
-    ULONG PciFunction;       /* 0xFFFFFFFF if unknown */
-    ULONG Reserved;
 } DFTFDC_INSTANCE_INFO, *PDFTFDC_INSTANCE_INFO;
 
 typedef struct _DFTFDC_VERSION_INFO {

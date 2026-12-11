@@ -1,0 +1,38 @@
+# Add ONE of these blocks to your dosbox-x.conf.
+# Guest settings (SET BLASTER / SET ULTRASND) must match base, irq and dma here.
+
+# --- PicoGUS (or a real GUS) in GUS mode at 240h ------------------------------
+[isa8888]
+enabled = true
+card    = gus
+base    = 240
+irq     = 5
+dma     = 1
+# ports default to 240-24f,340-347; add 1d0-1d2 to reach the PicoGUS control port
+# ports = 240-24f,340-347,1d0-1d2
+
+[gus]
+gus = false
+
+# --- PicoGUS in Sound Blaster mode (or a real SB) at 220h ---------------------
+# [isa8888]
+# enabled = true
+# card    = sb
+# base    = 220
+# irq     = 5
+# dma     = 1
+# # ports default to 220-22f,388-38b
+#
+# [sblaster]
+# sbtype  = none
+# oplmode = none
+
+# --- AdLib / OPL only, no IRQ or DMA ------------------------------------------
+# [isa8888]
+# enabled = true
+# card    = generic
+# ports   = 388-38b
+#
+# [sblaster]
+# sbtype  = none
+# oplmode = none

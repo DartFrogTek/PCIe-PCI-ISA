@@ -1,0 +1,6 @@
+# dftfdcctl dump-image badmap/recovery log
+# image=gg3.img geometry=360k-250 retries=20 transfer=pio safe_ddma=0
+BAD lba=0 C/H/S=0/0/1 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000485 result_len=7 result=40 01 00 00 00 01 02
+BAD lba=1 C/H/S=0/0/2 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000485 result_len=7 result=40 01 00 00 00 02 02
+BAD lba=2 C/H/S=0/0/3 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000485 result_len=7 result=40 01 00 00 00 03 02
+BAD lba=3 C/H/S=0/0/4 status=0xc0000001 data_bytes=0 last_msr=0x80 flags=0x00000485 result_len=7 result=40 01 00 00 00 04 02

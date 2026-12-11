@@ -1,0 +1,1090 @@
+/*
+ * isa8888_bridge core.  See isa8888_bridge.h and ../README.md.
+ *
+ * Bring-up rules from DDMA_PROVEN_2026-12-01.md that this file enforces:
+ *
+ *  1. Nothing here ever reads the IT8888 DDMA slave window or its config
+ *     space.  Completion is detected on the ISA device (GF1 reg 41h) or
+ *     predicted from the DSP sample rate.
+ *  2. The moment a transfer is known to be complete the very next bridge
+ *     access is ddma_finish (mask + master clear, posted writes).
+ *  3. A DDMA channel is only ever unmasked for the one channel the card is
+ *     configured on, and only 1 or 3 (the channels with a DREQ source).
+ *  4. If the IT8888 stops answering after a finish the bridge goes dead and
+ *     refuses every further access until the emulator is restarted.
+ */
+#include "isa8888_bridge.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* 8237 state the stream mapping was built from at arm time. */
+typedef struct stream_map {
+  uint32_t page_base;
+  uint16_t start_addr;
+  uint32_t rem0;      /* bytes left before the first terminal count */
+  uint16_t base_addr;
+  uint32_t base_len;
+  int autoinit;
+} stream_map;
+
+typedef struct sb_run {
+  int active;
+  int autoinit;      /* DSP auto-init: IRQ every block, never stops */
+  int exit_auto;     /* 0xDA seen: stop at the next block boundary */
+  int silence;       /* DSP 0x80: no DMA, just an IRQ after the duration */
+  int paused;        /* DSP 0xD0 */
+  int wait_unmask;   /* 8237 channel is masked, arm when it is unmasked */
+  uint32_t block;    /* bytes per IRQ */
+  uint32_t rate;     /* DMA bytes per second */
+  uint32_t into_block; /* bytes of the current block already played */
+  /* current DDMA segment */
+  uint32_t seg_len;  /* bytes until the planned end of this segment */
+  uint32_t armed_len;/* bytes actually armed (seg_len + slack) */
+  uint32_t reported; /* bytes of this segment already applied to the 8237 */
+  uint64_t t0;       /* host time the segment started */
+  stream_map map;
+} sb_run;
+
+struct isa8888_bridge {
+  isa8888_config cfg;
+  isa8888_backend be;
+  isa8888_host host;
+  isa8888_stats stats;
+
+  int dead;
+  int dma_ok;
+  int armed;
+  uint32_t buf_size;
+  uint8_t *shadow;  /* copy of what is in the host DMA buffer */
+  uint8_t *scratch;
+  unsigned warned;  /* bit per one-shot warning */
+
+  /* GUS */
+  uint8_t gus_reg;
+  uint8_t gus_mixctl;
+  uint8_t gus_tc_latch;   /* TC seen by the bridge, not yet read by the guest */
+  uint8_t gus_irq_latch;  /* DMA TC IRQ pending for the guest */
+  uint8_t gus_kick_pending;
+  uint8_t gus_kick_val;
+  uint8_t gus_irq_level;
+
+  /* SB */
+  uint8_t dsp_cmd;
+  uint8_t dsp_args[4];
+  uint8_t dsp_need, dsp_have;
+  uint8_t dsp_in_cmd;
+  uint8_t dsp_highspeed;
+  uint8_t dsp_reset_high;
+  uint8_t sb_just_started; /* a run began during the current DSP write */
+  uint32_t sb_tc_rate;   /* bytes/s from time constant (0x40) */
+  uint32_t sb16_rate;    /* samples/s from 0x41 */
+  uint32_t sb_block;     /* bytes, from 0x48 */
+  sb_run run;
+};
+
+enum {
+  WARN_GUS_READBACK = 1u << 0,
+  WARN_DMA16 = 1u << 1,
+  WARN_DIR = 1u << 2,
+  WARN_SB_RECORD = 1u << 3,
+  WARN_SB_16BIT = 1u << 4,
+  WARN_NO_DMA = 1u << 5,
+  WARN_UNMAPPED = 1u << 6
+};
+
+/* ------------------------------------------------------------------ misc */
+
+static void logf_(isa8888_bridge *br, int level, const char *fmt, ...) {
+  char buf[256];
+  va_list ap;
+  if (!br->host.log)
+    return;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  br->host.log(br->host.ctx, level, buf);
+}
+
+static void warn_once(isa8888_bridge *br, unsigned bit, const char *msg) {
+  if (br->warned & bit)
+    return;
+  br->warned |= bit;
+  logf_(br, ISA8888_LOG_WARN, "%s", msg);
+}
+
+static int map_port(const isa8888_bridge *br, uint16_t port, uint16_t *hostp) {
+  int i;
+  for (i = 0; i < br->cfg.n_ranges; ++i) {
+    const isa8888_port_range *r = &br->cfg.ranges[i];
+    if (port >= r->guest_first && port <= r->guest_last) {
+      if (hostp)
+        *hostp = (uint16_t)(r->host_first + (port - r->guest_first));
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static uint8_t raw_read(isa8888_bridge *br, uint16_t guest_port) {
+  uint16_t hp;
+  uint8_t v = 0xFF;
+  if (br->dead || !map_port(br, guest_port, &hp))
+    return 0xFF;
+  if (br->be.port_read(br->be.ctx, hp, &v) != 0)
+    return 0xFF;
+  br->stats.port_reads++;
+  return v;
+}
+
+static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
+  uint16_t hp;
+  if (br->dead || !map_port(br, guest_port, &hp))
+    return;
+  if (br->be.port_write(br->be.ctx, hp, val) == 0)
+    br->stats.port_writes++;
+}
+
+static void irq_raise(isa8888_bridge *br) {
+  if (br->cfg.irq < 0 || !br->host.raise_irq)
+    return;
+  br->stats.irqs_raised++;
+  br->host.raise_irq(br->host.ctx, (unsigned)br->cfg.irq);
+}
+
+static void irq_lower(isa8888_bridge *br) {
+  if (br->cfg.irq < 0 || !br->host.lower_irq)
+    return;
+  br->host.lower_irq(br->host.ctx, (unsigned)br->cfg.irq);
+}
+
+/* Rule 2 + 4: tear the channel down, go dead if the bridge vanished. */
+static void ddma_finish(isa8888_bridge *br) {
+  int gone = 0;
+  if (!br->armed)
+    return;
+  br->armed = 0;
+  br->stats.ddma_finishes++;
+  if (br->be.ddma_finish(br->be.ctx, &gone) != 0 || gone) {
+    br->dead = 1;
+    logf_(br, ISA8888_LOG_ERROR,
+          "IT8888 is not responding after ddma-finish. The bridge is now "
+          "disabled; do not touch the IT8888 and reboot before any more DDMA.");
+  }
+}
+
+static int ddma_arm(isa8888_bridge *br, const uint8_t *data, uint32_t n,
+                    uint64_t deadline_us) {
+  if (br->dead || !br->dma_ok || n == 0 || n > br->buf_size)
+    return -1;
+  if (br->armed)
+    ddma_finish(br);
+  if (br->dead)
+    return -1;
+  if (br->be.dma_write(br->be.ctx, 0, data, n) != 0) {
+    logf_(br, ISA8888_LOG_ERROR, "host DMA buffer write of %u bytes failed",
+          (unsigned)n);
+    return -1;
+  }
+  memcpy(br->shadow, data, n);
+  if (br->be.ddma_arm_start(br->be.ctx, (unsigned)br->cfg.dma, n,
+                            deadline_us) != 0) {
+    logf_(br, ISA8888_LOG_ERROR, "ddma arm/start failed (ch %d, %u bytes)",
+          br->cfg.dma, (unsigned)n);
+    return -1;
+  }
+  br->armed = 1;
+  br->stats.ddma_arms++;
+  br->stats.dma_bytes += n;
+  return 0;
+}
+
+/* Is the emulated channel usable for a RAM->ISA transfer? */
+static int dma_state_ok(isa8888_bridge *br, const isa8888_dma_state *st) {
+  if (st->is16) {
+    warn_once(br, WARN_DMA16, "16-bit DMA channels are not supported yet");
+    return 0;
+  }
+  if (st->dir != 2 || st->decrement) {
+    warn_once(br, WARN_DIR,
+              "guest programmed the 8237 for something other than an "
+              "incrementing memory->device transfer; not armed");
+    return 0;
+  }
+  return 1;
+}
+
+/* Advance the emulated 8237 the way the real one would have moved. */
+static void dma_advance(isa8888_bridge *br, uint32_t bytes) {
+  isa8888_dma_state st;
+  if (br->cfg.dma < 0 || bytes == 0)
+    return;
+  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0)
+    return;
+  if (st.masked)
+    return;
+  while (bytes) {
+    uint32_t rem = (uint32_t)st.cur_count + 1u;
+    uint32_t step = bytes < rem ? bytes : rem;
+    st.cur_addr = (uint16_t)(st.cur_addr + step);
+    bytes -= step;
+    if (step == rem) {
+      st.tc = 1;
+      if (st.autoinit) {
+        st.cur_addr = st.base_addr;
+        st.cur_count = st.base_count;
+      } else {
+        st.cur_count = 0xFFFF;
+        st.masked = 1; /* a real 8237 masks the channel at TC */
+        break;
+      }
+    } else {
+      st.cur_count = (uint16_t)(st.cur_count - step);
+    }
+  }
+  br->host.dma_set(br->host.ctx, (unsigned)br->cfg.dma, &st);
+}
+
+/* --------------------------------------------------------- stream mapping */
+
+static void map_from_state(stream_map *m, const isa8888_dma_state *st) {
+  m->page_base = st->page_base;
+  m->start_addr = st->cur_addr;
+  m->rem0 = (uint32_t)st->cur_count + 1u;
+  m->base_addr = st->base_addr;
+  m->base_len = (uint32_t)st->base_count + 1u;
+  m->autoinit = st->autoinit;
+}
+
+/* Read n bytes of what the 8237 would deliver, starting s bytes from the
+   position the map was taken at.  Past the end of a non-auto-init transfer
+   the stream is 8-bit silence. */
+static void stream_read(isa8888_bridge *br, const stream_map *m, uint32_t s,
+                        uint8_t *dst, uint32_t n) {
+  while (n) {
+    uint32_t addr, chunk;
+    if (s < m->rem0) {
+      addr = (uint16_t)(m->start_addr + s);
+      chunk = m->rem0 - s;
+    } else if (m->autoinit) {
+      uint32_t t = (s - m->rem0) % m->base_len;
+      addr = (uint16_t)(m->base_addr + t);
+      chunk = m->base_len - t;
+    } else {
+      memset(dst, 0x80, n);
+      return;
+    }
+    if (chunk > n)
+      chunk = n;
+    if (chunk > 0x10000u - addr) /* the 8237 wraps inside its 64 KB page */
+      chunk = 0x10000u - addr;
+    br->host.mem_read(br->host.ctx, m->page_base + addr, dst, chunk);
+    dst += chunk;
+    s += chunk;
+    n -= chunk;
+  }
+}
+
+/* -------------------------------------------------------------------- GUS */
+
+#define GUS_MIX 0x000
+#define GUS_IRQSTAT 0x006
+#define GUS_REGSEL 0x103
+#define GUS_DATAHI 0x105
+#define GUS_REG_DMACTRL 0x41
+#define GUS_REG_RESET 0x4C
+
+static void gus_update_irq(isa8888_bridge *br, uint8_t status) {
+  uint8_t level = (br->gus_mixctl & 0x08) ? status : 0;
+  if (level & (uint8_t)~br->gus_irq_level)
+    irq_raise(br);
+  else if (!level && br->gus_irq_level)
+    irq_lower(br);
+  br->gus_irq_level = level;
+}
+
+/*
+ * The proven sequence from it8888ctl gus-ddma-tone-test, run to completion on
+ * the emulator thread so nothing else reaches the bridge while the transfer
+ * is in flight:
+ *   copy guest RAM -> host buffer, arm + start, kick the GF1, sleep for the
+ *   expected transfer time, poll GF1 reg 41h bit 6 over ISA I/O, finish.
+ */
+static void gus_run_transfer(isa8888_bridge *br, uint8_t kick, int do_kick) {
+  isa8888_dma_state st;
+  stream_map map;
+  uint32_t n, rate, expect_ms, waited = 0, poll, timeout;
+  uint64_t now;
+  uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
+  int tc = 0;
+
+  br->gus_kick_pending = 0;
+  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0 ||
+      !dma_state_ok(br, &st)) {
+    if (do_kick)
+      raw_write(br, data_port, kick);
+    return;
+  }
+  n = (uint32_t)st.cur_count + 1u;
+  if (n > br->buf_size)
+    n = br->buf_size;
+  map_from_state(&map, &st);
+  map.autoinit = 0;
+  stream_read(br, &map, 0, br->scratch, n);
+
+  rate = br->cfg.ddma_rate;
+  expect_ms = (uint32_t)(((uint64_t)n * 1000u) / rate);
+  timeout = br->cfg.dma_timeout_ms;
+  poll = br->cfg.dma_poll_ms;
+  now = br->be.now_us(br->be.ctx);
+  if (ddma_arm(br, br->scratch, n,
+               now + ((uint64_t)expect_ms + br->cfg.dma_settle_ms + timeout +
+                      1000u) * 1000u) != 0) {
+    if (do_kick)
+      raw_write(br, data_port, kick);
+    return;
+  }
+  if (do_kick)
+    raw_write(br, data_port, kick);
+
+  /* Stay off the bridge for the expected duration, then poll gently.  The
+     guest selected reg 41h to write the kick and has not run since, so the
+     data port still addresses it. */
+  br->be.sleep_ms(br->be.ctx, expect_ms + br->cfg.dma_settle_ms);
+  for (;;) {
+    uint8_t c = raw_read(br, data_port);
+    if (c & 0x40) {
+      tc = 1;
+      break;
+    }
+    if (waited >= timeout)
+      break;
+    br->be.sleep_ms(br->be.ctx, poll);
+    waited += poll;
+  }
+  ddma_finish(br); /* immediately, no grace: see the chunk-1 freeze note */
+  if (br->dead)
+    return;
+
+  if (!tc) {
+    br->stats.ddma_timeouts++;
+    logf_(br, ISA8888_LOG_WARN,
+          "GUS DMA upload of %u bytes: no terminal count after %u ms",
+          (unsigned)n, (unsigned)(expect_ms + br->cfg.dma_settle_ms + waited));
+    return;
+  }
+  logf_(br, ISA8888_LOG_DEBUG, "GUS DMA upload: %u bytes, ctrl 0x%02x",
+        (unsigned)n, kick);
+  dma_advance(br, n);
+  /* Our poll consumed the card's TC flag (and its IRQ); hand both to the
+     guest from latches. */
+  br->gus_tc_latch = 1;
+  if (kick & 0x20) {
+    br->gus_irq_latch = 1;
+    gus_update_irq(br, (uint8_t)(br->gus_irq_level | 0x80));
+  }
+}
+
+static void gus_dma_control(isa8888_bridge *br, uint8_t val) {
+  uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
+  isa8888_dma_state st;
+
+  br->gus_kick_pending = 0;
+  if (!(val & 0x01) || br->cfg.dma < 0 || !br->dma_ok) {
+    if ((val & 0x01) && !br->dma_ok)
+      warn_once(br, WARN_NO_DMA,
+                "GUS DMA requested but DMA is not available in the bridge");
+    raw_write(br, data_port, val);
+    return;
+  }
+  if (val & 0x02) {
+    warn_once(br, WARN_GUS_READBACK,
+              "GUS DRAM readback over DMA (ISA->RAM) is not supported yet");
+    raw_write(br, data_port, val);
+    return;
+  }
+  if (val & 0x04) {
+    warn_once(br, WARN_DMA16, "16-bit DMA channels are not supported yet");
+    raw_write(br, data_port, val);
+    return;
+  }
+  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) == 0 &&
+      st.masked) {
+    /* Kick first, unmask later: the card holds DREQ until we arm. */
+    br->gus_kick_pending = 1;
+    br->gus_kick_val = val;
+    raw_write(br, data_port, val);
+    return;
+  }
+  gus_run_transfer(br, val, 1);
+}
+
+static void gus_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  switch (off) {
+  case GUS_MIX:
+    br->gus_mixctl = val;
+    break;
+  case GUS_REGSEL:
+    br->gus_reg = val;
+    break;
+  case GUS_DATAHI:
+    if (br->gus_reg == GUS_REG_DMACTRL) {
+      gus_dma_control(br, val);
+      return;
+    }
+    if (br->gus_reg == GUS_REG_RESET && !(val & 0x01)) {
+      br->gus_tc_latch = 0;
+      br->gus_irq_latch = 0;
+      br->gus_kick_pending = 0;
+    }
+    break;
+  default:
+    break;
+  }
+  raw_write(br, port, val);
+}
+
+static uint8_t gus_read(isa8888_bridge *br, uint16_t port) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  uint8_t v = raw_read(br, port);
+  if (off == GUS_IRQSTAT) {
+    if (br->gus_irq_latch)
+      v |= 0x80;
+  } else if (off == GUS_DATAHI && br->gus_reg == GUS_REG_DMACTRL) {
+    /* Reading 41h reports TC in bit 6 and clears it and the DMA IRQ. */
+    if (br->gus_tc_latch)
+      v |= 0x40;
+    br->gus_tc_latch = 0;
+    if (br->gus_irq_latch) {
+      br->gus_irq_latch = 0;
+      gus_update_irq(br, (uint8_t)(br->gus_irq_level & 0x7F));
+    }
+  }
+  return v;
+}
+
+static void gus_tick(isa8888_bridge *br) {
+  uint8_t s;
+  if (br->cfg.irq < 0)
+    return;
+  s = raw_read(br, (uint16_t)(br->cfg.base + GUS_IRQSTAT));
+  if (br->dead)
+    return;
+  if (br->gus_irq_latch)
+    s |= 0x80;
+  gus_update_irq(br, s);
+}
+
+/* --------------------------------------------------------------------- SB */
+
+#define SB_RESET 0x6
+#define SB_WRITE 0xC
+#define SB_RSTAT 0xE
+
+static uint8_t dsp_arg_count(uint8_t cmd) {
+  if (cmd >= 0xB0 && cmd <= 0xCF)
+    return 3;
+  switch (cmd) {
+  case 0x10: case 0x38: case 0x40: case 0xE0: case 0xE2: case 0xE4:
+  case 0x0F: case 0xF9:
+    return 1;
+  case 0x14: case 0x16: case 0x17: case 0x24: case 0x41: case 0x42:
+  case 0x48: case 0x74: case 0x75: case 0x76: case 0x77: case 0x80:
+  case 0x05: case 0x0E:
+    return 2;
+  default:
+    return 0;
+  }
+}
+
+static uint32_t usec_for(uint32_t bytes, uint32_t rate) {
+  return (uint32_t)(((uint64_t)bytes * 1000000u) / rate);
+}
+
+static void sb_arm_segment(isa8888_bridge *br) {
+  sb_run *r = &br->run;
+  isa8888_dma_state st;
+  uint32_t total, slack;
+  uint64_t now, deadline;
+
+  r->wait_unmask = 0;
+  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0) {
+    r->active = 0;
+    return;
+  }
+  if (st.masked) {
+    r->wait_unmask = 1;
+    return;
+  }
+  if (!dma_state_ok(br, &st)) {
+    r->active = 0;
+    return;
+  }
+  map_from_state(&r->map, &st);
+
+  if (r->into_block >= r->block)
+    r->into_block %= r->block;
+  if (r->autoinit) {
+    /* Whole blocks up to sb_run_max, so the segment ends on an IRQ. */
+    uint32_t k = br->cfg.sb_run_max / r->block;
+    total = (k ? k : 1) * r->block;
+    slack = br->cfg.sb_slack;
+  } else {
+    total = r->block;
+    slack = 0; /* exact count: the real TC coincides with the card stopping */
+  }
+  r->seg_len = total - r->into_block;
+  if (r->seg_len > br->buf_size)
+    r->seg_len = br->buf_size;
+  r->armed_len = r->seg_len + slack;
+  if (r->armed_len > br->buf_size)
+    r->armed_len = br->buf_size;
+  r->reported = 0;
+
+  stream_read(br, &r->map, 0, br->scratch, r->armed_len);
+  now = br->be.now_us(br->be.ctx);
+  if (r->autoinit)
+    deadline = now + usec_for(r->seg_len + (r->armed_len - r->seg_len) * 3 / 4,
+                              r->rate);
+  else
+    deadline = now + usec_for(r->seg_len, r->rate) + 250000u;
+  if (ddma_arm(br, br->scratch, r->armed_len, deadline) != 0) {
+    r->active = 0;
+    return;
+  }
+  r->t0 = br->be.now_us(br->be.ctx);
+  br->sb_just_started = 1;
+}
+
+static void sb_stop(isa8888_bridge *br) {
+  ddma_finish(br);
+  br->run.active = 0;
+}
+
+/* Bytes the card has consumed from the current segment by now. */
+static uint32_t sb_estimate(isa8888_bridge *br, uint64_t now, uint64_t *el) {
+  sb_run *r = &br->run;
+  uint64_t elapsed = now > r->t0 ? now - r->t0 : 0;
+  uint64_t est = (elapsed * r->rate) / 1000000u;
+  uint32_t cap = r->silence ? r->block : r->armed_len;
+  if (el)
+    *el = elapsed;
+  return est > cap ? cap : (uint32_t)est;
+}
+
+/* Apply progress up to `est` to the emulated 8237 and the block counter.
+   Returns the number of block boundaries crossed. */
+static unsigned sb_account(isa8888_bridge *br, uint32_t est) {
+  sb_run *r = &br->run;
+  unsigned crossed = 0;
+  uint32_t delta;
+  if (est <= r->reported)
+    return 0;
+  delta = est - r->reported;
+  r->reported = est;
+  dma_advance(br, delta);
+  r->into_block += delta;
+  while (r->into_block >= r->block) {
+    r->into_block -= r->block;
+    crossed++;
+  }
+  return crossed;
+}
+
+/* Re-copy the part of the stream the card is about to play: games refill
+   their buffer after every IRQ and the IT8888 reads the host copy. */
+static void sb_refresh(isa8888_bridge *br, uint32_t est) {
+  sb_run *r = &br->run;
+  uint32_t n, first, last;
+  if (est >= r->armed_len)
+    return;
+  n = r->armed_len - est;
+  if (n > 16384u)
+    n = 16384u;
+  stream_read(br, &r->map, est, br->scratch, n);
+  if (memcmp(br->scratch, br->shadow + est, n) == 0)
+    return;
+  first = 0;
+  while (br->scratch[first] == br->shadow[est + first])
+    first++;
+  last = n - 1;
+  while (br->scratch[last] == br->shadow[est + last])
+    last--;
+  if (br->be.dma_write(br->be.ctx, est + first, br->scratch + first,
+                       last - first + 1) == 0)
+    memcpy(br->shadow + est + first, br->scratch + first, last - first + 1);
+}
+
+static void sb_service(isa8888_bridge *br) {
+  sb_run *r = &br->run;
+  uint64_t now, elapsed;
+  uint32_t est;
+
+  if (!r->active || r->paused || r->wait_unmask)
+    return;
+  now = br->be.now_us(br->be.ctx);
+  est = sb_estimate(br, now, &elapsed);
+
+  if (r->silence) {
+    if (est >= r->block) {
+      r->active = 0;
+      irq_raise(br);
+    }
+    return;
+  }
+
+  if (!r->autoinit) {
+    /* Single cycle.  The count is exact, so the card stops by itself; wait
+       a little past the predicted end so we never cut it short, then finish
+       (rule 2) and deliver the IRQ. */
+    if (elapsed >= (uint64_t)usec_for(r->seg_len, r->rate) +
+                       br->cfg.sb_single_guard_us) {
+      ddma_finish(br);
+      sb_account(br, r->seg_len);
+      r->active = 0;
+      if (!br->dead)
+        irq_raise(br);
+      return;
+    }
+    if (est > r->seg_len)
+      est = r->seg_len;
+    if (est == r->seg_len && est > 0)
+      est--; /* hold the last byte (and TC) back until the finish above */
+    sb_account(br, est);
+    sb_refresh(br, est);
+    return;
+  }
+
+  /* Auto-init. */
+  {
+    unsigned crossed = sb_account(br, est);
+    if (crossed && r->exit_auto) {
+      sb_stop(br);
+      irq_raise(br);
+      return;
+    }
+    if (est >= r->seg_len) {
+      /* End of this segment: the card is already eating into the slack.
+         Mask, then re-arm from exactly where the 8237 shadow now stands. */
+      ddma_finish(br);
+      if (br->dead) {
+        r->active = 0;
+        return;
+      }
+      sb_arm_segment(br);
+    } else {
+      sb_refresh(br, est);
+    }
+    if (crossed)
+      irq_raise(br);
+  }
+}
+
+static void sb_start(isa8888_bridge *br, int autoinit, uint32_t bytes,
+                     uint32_t rate, int silence) {
+  sb_run *r = &br->run;
+  if (r->active)
+    sb_stop(br);
+  if (br->dead || bytes == 0)
+    return;
+  if (rate == 0)
+    rate = 11025; /* DSP default when the game never set a time constant */
+  memset(r, 0, sizeof(*r));
+  r->active = 1;
+  r->autoinit = autoinit;
+  r->silence = silence;
+  r->block = bytes;
+  r->rate = rate;
+  if (silence) {
+    r->t0 = br->be.now_us(br->be.ctx);
+    br->sb_just_started = 1;
+    return;
+  }
+  if (br->cfg.dma < 0 || !br->dma_ok) {
+    warn_once(br, WARN_NO_DMA,
+              "SB DMA playback requested but DMA is not available in the bridge");
+    r->active = 0;
+    return;
+  }
+  sb_arm_segment(br);
+}
+
+static void sb_pause(isa8888_bridge *br) {
+  sb_run *r = &br->run;
+  if (!r->active || r->paused || r->silence)
+    return;
+  if (!r->wait_unmask && br->armed) {
+    uint32_t est = sb_estimate(br, br->be.now_us(br->be.ctx), NULL);
+    if (est > r->seg_len)
+      est = r->seg_len;
+    ddma_finish(br);
+    sb_account(br, est);
+  }
+  r->paused = 1;
+}
+
+static void sb_continue(isa8888_bridge *br) {
+  sb_run *r = &br->run;
+  if (!r->active || !r->paused)
+    return;
+  r->paused = 0;
+  sb_arm_segment(br);
+}
+
+static uint32_t sb_tc_to_rate(uint8_t tc) { return 1000000u / (256u - tc); }
+
+/* Called with a complete DSP command, before its last byte reaches the card,
+   so the DDMA channel is armed before the card raises DREQ. */
+static void sb_exec(isa8888_bridge *br) {
+  const uint8_t *a = br->dsp_args;
+  uint8_t c = br->dsp_cmd;
+  uint32_t len16 = ((uint32_t)a[0] | ((uint32_t)a[1] << 8)) + 1u;
+  uint32_t rate = br->sb_tc_rate;
+
+  if (c >= 0xB0 && c <= 0xBF) {
+    warn_once(br, WARN_SB_16BIT,
+              "16-bit SB16 DMA (DSP Bxh) is not supported yet");
+    return;
+  }
+  if (c >= 0xC0 && c <= 0xCF) {
+    uint32_t n = ((uint32_t)a[1] | ((uint32_t)a[2] << 8)) + 1u;
+    if (c & 0x08) {
+      warn_once(br, WARN_SB_RECORD, "SB recording is not supported yet");
+      return;
+    }
+    if (br->sb16_rate)
+      rate = br->sb16_rate * ((a[0] & 0x20) ? 2u : 1u);
+    sb_start(br, (c & 0x04) != 0, n, rate, 0);
+    return;
+  }
+  switch (c) {
+  case 0x40:
+    br->sb_tc_rate = sb_tc_to_rate(a[0]);
+    break;
+  case 0x41: case 0x42:
+    br->sb16_rate = ((uint32_t)a[0] << 8) | a[1];
+    break;
+  case 0x48:
+    br->sb_block = len16;
+    break;
+  case 0x14:
+    sb_start(br, 0, len16, rate, 0);
+    break;
+  case 0x74: case 0x75: /* 4-bit ADPCM: two samples per DMA byte */
+    sb_start(br, 0, len16, rate / 2, 0);
+    break;
+  case 0x76: case 0x77: /* 2.6-bit ADPCM */
+    sb_start(br, 0, len16, rate / 3, 0);
+    break;
+  case 0x16: case 0x17: /* 2-bit ADPCM */
+    sb_start(br, 0, len16, rate / 4, 0);
+    break;
+  case 0x91:
+    br->dsp_highspeed = 1;
+    sb_start(br, 0, br->sb_block, rate, 0);
+    break;
+  case 0x1C:
+    sb_start(br, 1, br->sb_block, rate, 0);
+    break;
+  case 0x90:
+    br->dsp_highspeed = 1;
+    sb_start(br, 1, br->sb_block, rate, 0);
+    break;
+  case 0x7D:
+    sb_start(br, 1, br->sb_block, rate / 2, 0);
+    break;
+  case 0x7F:
+    sb_start(br, 1, br->sb_block, rate / 3, 0);
+    break;
+  case 0x1F:
+    sb_start(br, 1, br->sb_block, rate / 4, 0);
+    break;
+  case 0x80:
+    sb_start(br, 0, len16, rate, 1);
+    break;
+  case 0x24: case 0x2C: case 0x98: case 0x99:
+    warn_once(br, WARN_SB_RECORD, "SB recording is not supported yet");
+    break;
+  case 0xD0:
+    sb_pause(br);
+    break;
+  case 0xD4:
+    sb_continue(br);
+    break;
+  case 0xDA:
+    if (br->run.active && br->run.autoinit)
+      br->run.exit_auto = 1;
+    break;
+  case 0xF2:
+    irq_raise(br);
+    break;
+  default:
+    break;
+  }
+}
+
+static void sb_dsp_reset(isa8888_bridge *br) {
+  sb_stop(br);
+  br->dsp_in_cmd = 0;
+  br->dsp_highspeed = 0;
+  br->sb_tc_rate = 0;
+  br->sb16_rate = 0;
+  br->sb_block = 0;
+  irq_lower(br);
+}
+
+static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  br->sb_just_started = 0;
+  if (off == SB_RESET) {
+    if (val & 1) {
+      br->dsp_reset_high = 1;
+    } else if (br->dsp_reset_high) {
+      br->dsp_reset_high = 0;
+      sb_dsp_reset(br);
+    }
+  } else if (off == SB_WRITE && !br->dsp_highspeed) {
+    if (!br->dsp_in_cmd) {
+      br->dsp_cmd = val;
+      br->dsp_need = dsp_arg_count(val);
+      br->dsp_have = 0;
+      memset(br->dsp_args, 0, sizeof(br->dsp_args));
+      if (br->dsp_need)
+        br->dsp_in_cmd = 1;
+      else
+        sb_exec(br);
+    } else {
+      br->dsp_args[br->dsp_have++] = val;
+      if (br->dsp_have >= br->dsp_need) {
+        br->dsp_in_cmd = 0;
+        sb_exec(br);
+      }
+    }
+  }
+  raw_write(br, port, val);
+  /* The card starts clocking when the last command byte lands. */
+  if (br->sb_just_started && br->run.active)
+    br->run.t0 = br->be.now_us(br->be.ctx);
+  br->sb_just_started = 0;
+}
+
+static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  uint8_t v = raw_read(br, port);
+  if (off == SB_RSTAT)
+    irq_lower(br); /* reading 2xEh acknowledges the 8-bit IRQ */
+  return v;
+}
+
+/* ----------------------------------------------------------------- public */
+
+void isa8888_config_defaults(isa8888_config *cfg, int card) {
+  memset(cfg, 0, sizeof(*cfg));
+  cfg->card = card;
+  cfg->irq = -1;
+  cfg->dma = -1;
+  if (card == ISA8888_CARD_GUS) {
+    cfg->base = 0x240;
+    cfg->irq = 5;
+    cfg->dma = 1;
+  } else if (card == ISA8888_CARD_SB) {
+    cfg->base = 0x220;
+    cfg->irq = 5;
+    cfg->dma = 1;
+  }
+}
+
+int isa8888_config_add_range(isa8888_config *cfg, uint16_t first, uint16_t last,
+                             uint16_t host_first) {
+  isa8888_port_range *r;
+  if (cfg->n_ranges >= ISA8888_MAX_RANGES || last < first)
+    return -1;
+  r = &cfg->ranges[cfg->n_ranges++];
+  r->guest_first = first;
+  r->guest_last = last;
+  r->host_first = host_first;
+  return 0;
+}
+
+int isa8888_config_parse_ports(isa8888_config *cfg, const char *spec,
+                               uint16_t alias) {
+  const char *p = spec;
+  while (p && *p) {
+    char *end;
+    unsigned long first, last;
+    while (*p == ' ' || *p == ',' || *p == ';')
+      p++;
+    if (!*p)
+      break;
+    first = strtoul(p, &end, 16);
+    if (end == p)
+      return -1;
+    last = first;
+    p = end;
+    if (*p == '-') {
+      p++;
+      last = strtoul(p, &end, 16);
+      if (end == p)
+        return -1;
+      p = end;
+    }
+    if (first > 0xFFFF || last > 0xFFFF || last < first ||
+        first + alias > 0xFFFF)
+      return -1;
+    if (isa8888_config_add_range(cfg, (uint16_t)first, (uint16_t)last,
+                                 (uint16_t)(first + alias)) != 0)
+      return -1;
+  }
+  return 0;
+}
+
+isa8888_bridge *isa8888_create(const isa8888_config *cfg,
+                               const isa8888_backend *be,
+                               const isa8888_host *host) {
+  isa8888_bridge *br;
+  if (!cfg || !be || !host || !be->port_read || !be->port_write ||
+      !be->now_us || !be->sleep_ms)
+    return NULL;
+  br = (isa8888_bridge *)calloc(1, sizeof(*br));
+  if (!br)
+    return NULL;
+  br->cfg = *cfg;
+  br->be = *be;
+  br->host = *host;
+  br->gus_mixctl = 0x0B; /* GF1 power-on: line out on, IRQ latches enabled */
+
+  if (!br->cfg.ddma_rate) br->cfg.ddma_rate = 100000;
+  if (!br->cfg.dma_settle_ms) br->cfg.dma_settle_ms = 10;
+  if (!br->cfg.dma_poll_ms) br->cfg.dma_poll_ms = 10;
+  if (!br->cfg.dma_timeout_ms) br->cfg.dma_timeout_ms = 3000;
+  if (!br->cfg.sb_run_max) br->cfg.sb_run_max = 32768;
+  if (!br->cfg.sb_slack) br->cfg.sb_slack = 2048;
+  if (!br->cfg.sb_single_guard_us) br->cfg.sb_single_guard_us = 3000;
+
+  if (br->cfg.card == ISA8888_CARD_GENERIC)
+    br->cfg.dma = -1;
+  if (br->cfg.dma >= 0) {
+    /* Rule 3: never unmask a channel nothing drives (the channel-0 freeze). */
+    if (br->cfg.dma != 1 && br->cfg.dma != 3) {
+      logf_(br, ISA8888_LOG_ERROR,
+            "DMA channel %d refused: only 8-bit channels 1 and 3 are "
+            "supported. DMA disabled.", br->cfg.dma);
+      br->cfg.dma = -1;
+    } else if (!be->dma_buf_size || !be->dma_write || !be->ddma_arm_start ||
+               !be->ddma_finish || !host->dma_get || !host->dma_set ||
+               !host->mem_read) {
+      br->cfg.dma = -1;
+    } else {
+      br->buf_size = be->dma_buf_size(be->ctx);
+      if (br->buf_size > ISA8888_DMA_MAX)
+        br->buf_size = ISA8888_DMA_MAX;
+      if (br->buf_size < 4096) {
+        logf_(br, ISA8888_LOG_ERROR,
+              "no usable host DMA buffer below 16 MB. DMA disabled.");
+        br->cfg.dma = -1;
+      }
+    }
+  }
+  if (br->cfg.dma >= 0) {
+    br->shadow = (uint8_t *)calloc(1, br->buf_size);
+    br->scratch = (uint8_t *)calloc(1, br->buf_size);
+    if (!br->shadow || !br->scratch) {
+      isa8888_destroy(br);
+      return NULL;
+    }
+    if (br->cfg.sb_run_max + br->cfg.sb_slack > br->buf_size)
+      br->cfg.sb_run_max = br->buf_size - br->cfg.sb_slack;
+    br->dma_ok = 1;
+  }
+
+  if (br->cfg.card == ISA8888_CARD_GUS &&
+      (!map_port(br, (uint16_t)(br->cfg.base + GUS_IRQSTAT), NULL) ||
+       !map_port(br, (uint16_t)(br->cfg.base + GUS_DATAHI), NULL)))
+    warn_once(br, WARN_UNMAPPED,
+              "GUS profile: base+006h and base+105h must both be in the "
+              "passthrough port list");
+  if (br->cfg.card == ISA8888_CARD_SB &&
+      !map_port(br, (uint16_t)(br->cfg.base + SB_WRITE), NULL))
+    warn_once(br, WARN_UNMAPPED,
+              "SB profile: base+0Ch must be in the passthrough port list");
+  return br;
+}
+
+void isa8888_destroy(isa8888_bridge *br) {
+  if (!br)
+    return;
+  isa8888_quiesce(br);
+  free(br->shadow);
+  free(br->scratch);
+  free(br);
+}
+
+int isa8888_owns_port(const isa8888_bridge *br, uint16_t port) {
+  return map_port(br, port, NULL);
+}
+
+uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port) {
+  if (br->dead)
+    return 0xFF;
+  if (br->cfg.card == ISA8888_CARD_GUS)
+    return gus_read(br, port);
+  if (br->cfg.card == ISA8888_CARD_SB)
+    return sb_read(br, port);
+  return raw_read(br, port);
+}
+
+void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
+  if (br->dead)
+    return;
+  if (br->cfg.card == ISA8888_CARD_GUS)
+    gus_write(br, port, val);
+  else if (br->cfg.card == ISA8888_CARD_SB)
+    sb_write(br, port, val);
+  else
+    raw_write(br, port, val);
+}
+
+void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked) {
+  if (br->dead || br->cfg.dma < 0 || ch != (unsigned)br->cfg.dma)
+    return;
+  if (br->cfg.card == ISA8888_CARD_GUS) {
+    if (!masked && br->gus_kick_pending)
+      gus_run_transfer(br, br->gus_kick_val, 0);
+  } else if (br->cfg.card == ISA8888_CARD_SB) {
+    sb_run *r = &br->run;
+    if (!r->active || r->silence)
+      return;
+    if (masked) {
+      /* The guest stopped the channel under a running transfer. */
+      if (br->armed)
+        ddma_finish(br);
+      r->wait_unmask = 1;
+    } else if (r->wait_unmask && !r->paused) {
+      sb_arm_segment(br);
+    }
+  }
+}
+
+void isa8888_tick(isa8888_bridge *br) {
+  if (br->dead)
+    return;
+  if (br->cfg.card == ISA8888_CARD_GUS)
+    gus_tick(br);
+  else if (br->cfg.card == ISA8888_CARD_SB)
+    sb_service(br);
+}
+
+void isa8888_quiesce(isa8888_bridge *br) {
+  ddma_finish(br);
+  br->run.active = 0;
+  br->gus_kick_pending = 0;
+}
+
+int isa8888_is_dead(const isa8888_bridge *br) { return br->dead; }
+
+void isa8888_get_stats(const isa8888_bridge *br, isa8888_stats *out) {
+  *out = br->stats;
+}

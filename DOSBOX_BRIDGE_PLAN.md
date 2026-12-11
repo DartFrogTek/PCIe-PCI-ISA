@@ -1,5 +1,11 @@
 # DOSBox bridge for the ISA8888 — design and build plan
 
+> **Implementation started:** see `DFT_VMDA8/it8888vdma_dosbox_bridge/`. It targets
+> DOSBox-X rather than Staging (the logic is in an emulator-independent core, so a
+> Staging adapter is one extra file), covers phases A to D for 8-bit playback with
+> polled/predicted IRQs (option B2), and needed none of the driver changes in
+> section 4. Its README lists what is still unproven on hardware.
+
 Goal: a DOS game running in DOSBox on Windows 10 talks to the **real** PicoGUS (or
 any ISA sound card) through the ISA8888, including Sound Blaster / GUS DMA, using the
 `it8888vdma` driver and the DDMA protocol proven on 2026-12-01.

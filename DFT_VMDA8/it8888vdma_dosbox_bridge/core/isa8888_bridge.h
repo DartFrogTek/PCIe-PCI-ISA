@@ -1,0 +1,164 @@
+/*
+ * isa8888_bridge - emulator-agnostic core that lets a DOS emulator talk to a
+ * real ISA card behind the ISA8888 (IT8888) bridge through the it8888vdma
+ * Windows driver.
+ *
+ * The core is plain C99, single threaded, and knows nothing about DOSBox or
+ * Windows.  It is driven from the emulator thread through three entry points
+ * (io_read / io_write / tick) plus the 8237 mask notifications, and it reaches
+ * the outside world through two small tables of callbacks:
+ *
+ *   isa8888_backend  - the real hardware (DeviceIoControl on \\.\IT8888VDMA)
+ *   isa8888_host     - the emulator (guest RAM, emulated 8237, emulated PIC)
+ *
+ * See ../README.md for the design and the bring-up rules it enforces.
+ */
+#ifndef ISA8888_BRIDGE_H
+#define ISA8888_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ISA8888_MAX_RANGES 16
+#define ISA8888_DMA_MAX 65536u
+
+enum isa8888_card {
+  ISA8888_CARD_GENERIC = 0, /* port passthrough only */
+  ISA8888_CARD_GUS = 1,     /* GF1: DMA sample upload, IRQ from status port */
+  ISA8888_CARD_SB = 2       /* Sound Blaster DSP: 8-bit DMA playback */
+};
+
+enum isa8888_log_level {
+  ISA8888_LOG_ERROR = 0,
+  ISA8888_LOG_WARN = 1,
+  ISA8888_LOG_INFO = 2,
+  ISA8888_LOG_DEBUG = 3
+};
+
+/* One guest port range and the host port its first port maps to. */
+typedef struct isa8888_port_range {
+  uint16_t guest_first;
+  uint16_t guest_last;
+  uint16_t host_first;
+} isa8888_port_range;
+
+typedef struct isa8888_config {
+  int card; /* enum isa8888_card */
+  uint16_t base; /* guest base port of the card (0x240 GUS, 0x220 SB) */
+  int irq;       /* guest IRQ to raise, -1 = none */
+  int dma;       /* guest/real 8-bit DMA channel (1 or 3), -1 = none */
+
+  isa8888_port_range ranges[ISA8888_MAX_RANGES];
+  int n_ranges;
+
+  /* GUS upload: the proven "arm, kick, wait, finish" sequence, run to
+     completion inside the kick write with no other bridge access. */
+  uint32_t ddma_rate;        /* expected DDMA bytes/s (0 = 100000) */
+  uint32_t dma_settle_ms;    /* extra wait before the first TC poll (0 = 10) */
+  uint32_t dma_poll_ms;      /* TC poll interval (0 = 10) */
+  uint32_t dma_timeout_ms;   /* give up waiting for TC (0 = 3000) */
+
+  /* SB streaming */
+  uint32_t sb_run_max;       /* max bytes per DDMA arm in auto-init (0 = 32768) */
+  uint32_t sb_slack;         /* spare bytes armed past the run (0 = 2048) */
+  uint32_t sb_single_guard_us; /* wait past predicted end of a single-cycle
+                                  block before finishing (0 = 3000) */
+} isa8888_config;
+
+/* Emulated 8237 channel as the core needs to see it (8-bit channels). */
+typedef struct isa8888_dma_state {
+  uint32_t page_base;  /* physical address of the 64 KB page */
+  uint16_t base_addr;
+  uint16_t cur_addr;
+  uint16_t base_count; /* programmed count (bytes - 1) */
+  uint16_t cur_count;  /* remaining count (bytes - 1) */
+  uint8_t masked;
+  uint8_t autoinit;
+  uint8_t decrement;   /* address decrement mode (not supported for DDMA) */
+  uint8_t dir;         /* 0 verify, 1 ISA->RAM (8237 "write"), 2 RAM->ISA ("read") */
+  uint8_t tc;          /* terminal count status bit */
+  uint8_t is16;
+} isa8888_dma_state;
+
+/* Real hardware.  Every function returns 0 on success. */
+typedef struct isa8888_backend {
+  void *ctx;
+  int (*port_read)(void *ctx, uint16_t port, uint8_t *val);
+  int (*port_write)(void *ctx, uint16_t port, uint8_t val);
+  /* Size of the <16 MB host DMA buffer (allocates it if needed), 0 = none. */
+  uint32_t (*dma_buf_size)(void *ctx);
+  int (*dma_write)(void *ctx, uint32_t off, const uint8_t *data, uint32_t n);
+  /* Program + unmask a RAM->ISA DDMA transfer of `count` bytes from buffer
+     offset 0.  `deadline_us` (0 = none) is a watchdog: if the core has not
+     called ddma_finish by then the backend must finish on its own. */
+  int (*ddma_arm_start)(void *ctx, unsigned ch, uint32_t count,
+                        uint64_t deadline_us);
+  /* Mask + master clear (posted writes only).  *gone = 1 if the IT8888 did
+     not answer afterwards; the bridge must then stop touching it. */
+  int (*ddma_finish)(void *ctx, int *gone);
+  uint64_t (*now_us)(void *ctx);
+  void (*sleep_ms)(void *ctx, uint32_t ms);
+} isa8888_backend;
+
+/* The emulator. */
+typedef struct isa8888_host {
+  void *ctx;
+  void (*raise_irq)(void *ctx, unsigned irq);
+  void (*lower_irq)(void *ctx, unsigned irq);
+  int (*dma_get)(void *ctx, unsigned ch, isa8888_dma_state *st);
+  /* Write back cur_addr, cur_count, tc and masked. */
+  void (*dma_set)(void *ctx, unsigned ch, const isa8888_dma_state *st);
+  void (*mem_read)(void *ctx, uint32_t phys, uint8_t *dst, uint32_t n);
+  void (*log)(void *ctx, int level, const char *msg);
+} isa8888_host;
+
+typedef struct isa8888_stats {
+  uint64_t port_reads, port_writes;
+  uint32_t ddma_arms, ddma_finishes, ddma_timeouts;
+  uint32_t irqs_raised;
+  uint64_t dma_bytes;
+} isa8888_stats;
+
+typedef struct isa8888_bridge isa8888_bridge;
+
+/* Fill a config with defaults for a card profile (no ranges). */
+void isa8888_config_defaults(isa8888_config *cfg, int card);
+/* Add guest ports [first,last] mapped to host ports starting at host_first. */
+int isa8888_config_add_range(isa8888_config *cfg, uint16_t first, uint16_t last,
+                             uint16_t host_first);
+/* Parse "220-22f,388-38b,1d0" (hex) and add each range at guest+alias. */
+int isa8888_config_parse_ports(isa8888_config *cfg, const char *spec,
+                               uint16_t alias);
+
+isa8888_bridge *isa8888_create(const isa8888_config *cfg,
+                               const isa8888_backend *be,
+                               const isa8888_host *host);
+void isa8888_destroy(isa8888_bridge *br);
+
+/* Does the bridge own this guest port? */
+int isa8888_owns_port(const isa8888_bridge *br, uint16_t port);
+
+uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port);
+void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val);
+
+/* Emulated 8237 mask bit of the configured channel changed. */
+void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked);
+
+/* Call about once per emulated millisecond. */
+void isa8888_tick(isa8888_bridge *br);
+
+/* Stop everything now (emulator reset, pause or exit). */
+void isa8888_quiesce(isa8888_bridge *br);
+
+/* 1 once the IT8888 stopped answering; all I/O is refused from then on. */
+int isa8888_is_dead(const isa8888_bridge *br);
+void isa8888_get_stats(const isa8888_bridge *br, isa8888_stats *out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

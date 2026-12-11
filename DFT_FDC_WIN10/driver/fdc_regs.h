@@ -41,11 +41,6 @@
 
 #define FDC_SECTOR_SIZE_CODE_512 2u
 
-/* SPECIFY parameters (pass 1.16) */
-#define FDC_SPECIFY_SRT_HUT     0xDFu   /* SRT 3 ms, HUT 240 ms @500 kbps */
-#define FDC_SPECIFY_HLT         0x10u   /* 32 ms @500 kbps, ~53 ms @300 kbps */
-#define FDC_HEAD_SETTLE_MS      15u     /* post-seek / post-recal settle delay */
-
 #define FDC_ST0_INTERRUPT_CODE_MASK 0xC0u
 #define FDC_ST0_SEEK_END            0x20u
 #define FDC_ST0_EQUIPMENT_CHECK     0x10u

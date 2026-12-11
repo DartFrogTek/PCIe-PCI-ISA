@@ -5,54 +5,6 @@
 #include <string.h>
 #include "public.h"
 
-/* Pass 1.16: human-readable decode of DFTFDC_READDBG_* bits. */
-/* Pass 1.17: one geometry parser for every command that takes <360k|360k-250|1200k>. */
-static int parse_geometry_arg(const char* arg, ULONG* geometryId, ULONG* totalSectors)
-{
-    if (_stricmp(arg, "360k") == 0 || _stricmp(arg, "360") == 0 || _stricmp(arg, "360k-300") == 0) {
-        *geometryId = DFTFDC_GEOMETRY_360K; *totalSectors = 720; return 1;
-    }
-    if (_stricmp(arg, "360k-250") == 0 || _stricmp(arg, "360-250") == 0 || _stricmp(arg, "360k250") == 0) {
-        *geometryId = DFTFDC_GEOMETRY_360K_250; *totalSectors = 720; return 1;
-    }
-    if (_stricmp(arg, "1200k") == 0 || _stricmp(arg, "1.2m") == 0 || _stricmp(arg, "1200") == 0) {
-        *geometryId = DFTFDC_GEOMETRY_1200K; *totalSectors = 2400; return 1;
-    }
-    fprintf(stderr, "unknown geometry: %s (use 360k, 360k-250 or 1200k)\n", arg);
-    return 0;
-}
-
-static void print_read_flags(ULONG flags)
-{
-    static const struct { ULONG bit; const char* name; } names[] = {
-        { DFTFDC_READDBG_SHORT_DATA,          "SHORT_DATA" },
-        { DFTFDC_READDBG_RESULT_SHORT,        "RESULT_SHORT" },
-        { DFTFDC_READDBG_BAD_FDC_STATUS,      "BAD_FDC_STATUS" },
-        { DFTFDC_READDBG_PIO_TIMEOUT,         "PIO_TIMEOUT" },
-        { DFTFDC_READDBG_TAIL_ACCEPTED,       "TAIL_ACCEPTED(legacy)" },
-        { DFTFDC_READDBG_EOC_ACCEPTED,        "EOC_NORMAL_NO_TC" },
-        { DFTFDC_READDBG_FULL_DATA_ACCEPTED,  "FULL_DATA_ACCEPTED(legacy)" },
-        { DFTFDC_READDBG_DOUBLE_STEP_SEEK,    "DOUBLE_STEP" },
-        { DFTFDC_READDBG_DDMA_PATH,           "DDMA" },
-        { DFTFDC_READDBG_CHRN_MISMATCH,       "CHRN_MISMATCH" },
-        { DFTFDC_READDBG_NDM_EARLY_END,       "NDM_EARLY_END" },
-        { DFTFDC_READDBG_DDMA_COUNT_RESIDUAL, "DDMA_COUNT_RESIDUAL" },
-        { DFTFDC_READDBG_DDMA_NO_TC,          "DDMA_NO_TC" },
-        { DFTFDC_READDBG_DDMA_CFG_MISMATCH,   "DDMA_CFG_MISMATCH" },
-    };
-    size_t i;
-    int first = 1;
-    if (flags == 0) { printf("flags: (none)\n"); return; }
-    printf("flags:");
-    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (flags & names[i].bit) {
-            printf("%s%s", first ? " " : "|", names[i].name);
-            first = 0;
-        }
-    }
-    printf("\n");
-}
-
 static WCHAR g_DevicePath[128] = DFTFDC_USER_DEVICE_PATH_W;
 
 static void usage(void)
@@ -85,7 +37,7 @@ static void usage(void)
     printf("  raw-out <port> <value>        write only; no readback, safe for FDC FIFO\n");
     printf("  raw-in-range <base> [length]\n");
     printf("  geometry\n");
-    printf("  geometry 360k|360k-250|1200k\n");
+    printf("  geometry 360k|1200k\n");
     printf("  transfer pio|ddma\n");
     printf("  reset\n");
     printf("  sense\n");
@@ -93,9 +45,9 @@ static void usage(void)
     printf("  seek <cyl> [head]\n");
     printf("  read-id\n");
     printf("  read-sector <lba> <out.bin>\n");
-    printf("  dump-image <360k|360k-250|1200k> <out.img> [retries]  fast retrying one-process PIO sector dump\n");
-    printf("  dump-image-ddma <360k|360k-250|1200k> <out.img> [retries]  experimental IT8888 DDMA channel-2 dump\n");
-    printf("  dump-image-verify <360k|360k-250|1200k> <out.img> [attempts]  read-twice/compare dump; catches silent bad 512-byte reads\n");
+    printf("  dump-image <360k|1200k> <out.img> [retries]  fast retrying one-process PIO sector dump\n");
+    printf("  dump-image-ddma <360k|1200k> <out.img> [retries]  experimental IT8888 DDMA channel-2 dump\n");
+    printf("  dump-image-verify <360k|1200k> <out.img> [attempts]  read-twice/compare dump; catches silent bad 512-byte reads\n");
     printf("  irq-count\n");
 }
 
@@ -232,11 +184,6 @@ static int cmd_list(void)
 
         if (ioctl_simple(h, IOCTL_DFTFDC_GET_INSTANCE_INFO, NULL, 0, &inst, sizeof(inst), &ret)) {
             printf(" instance=%lu nt=%S dos=%S", inst.InstanceId, inst.NtDeviceName, inst.DosDeviceName);
-            if (inst.PciBusNumber != 0xFFFFFFFFul) {
-                printf(" pci=%lu:%lu.%lu", inst.PciBusNumber, inst.PciDevice, inst.PciFunction);
-            } else {
-                printf(" pci=?");
-            }
         }
         if (ioctl_simple(h, IOCTL_DFTFDC_PROBE_FDC, NULL, 0, &probe, sizeof(probe), &ret)) {
             printf(" base=0x%04x MSR=%02x DIR=%02x irq=%lu", probe.BasePort, probe.MainStatus, probe.DigitalInput, probe.IrqCount);
@@ -259,8 +206,7 @@ static int cmd_instance(HANDLE h)
     DWORD ret;
     ZeroMemory(&info, sizeof(info));
     if (!ioctl_simple(h, IOCTL_DFTFDC_GET_INSTANCE_INFO, NULL, 0, &info, sizeof(info), &ret)) return 1;
-    printf("instance=%lu nt=%S dos=%S pci=%lu:%lu.%lu\n", info.InstanceId, info.NtDeviceName, info.DosDeviceName,
-           info.PciBusNumber, info.PciDevice, info.PciFunction);
+    printf("instance=%lu nt=%S dos=%S\n", info.InstanceId, info.NtDeviceName, info.DosDeviceName);
     return 0;
 }
 
@@ -691,9 +637,13 @@ static int cmd_set_geometry(HANDLE h, const char* arg)
     DWORD ret;
     ZeroMemory(&g, sizeof(g));
 
-    {
-        ULONG unusedTotal;
-        if (!parse_geometry_arg(arg, &g.GeometryId, &unusedTotal)) return 1;
+    if (_stricmp(arg, "360k") == 0 || _stricmp(arg, "360") == 0) {
+        g.GeometryId = DFTFDC_GEOMETRY_360K;
+    } else if (_stricmp(arg, "1200k") == 0 || _stricmp(arg, "1.2m") == 0 || _stricmp(arg, "1200") == 0) {
+        g.GeometryId = DFTFDC_GEOMETRY_1200K;
+    } else {
+        fprintf(stderr, "unknown geometry: %s\n", arg);
+        return 1;
     }
 
     if (!ioctl_simple(h, IOCTL_DFTFDC_SET_GEOMETRY, &g, sizeof(g), &g, sizeof(g), &ret)) return 1;
@@ -870,7 +820,6 @@ static int cmd_read_sector(HANDLE h, int argc, char** argv)
         for (i = 0; i < out.ResultLength && i < DFTFDC_MAX_FDC_RESULT_BYTES; i++) printf(" %02x", out.Result[i]);
         printf("\n");
     }
-    print_read_flags(out.DebugFlags);
 
     if (out.Status != 0) {
         if (out.DataBytesRead != 0) {
@@ -926,11 +875,20 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
     UCHAR filler[DFTFDC_SECTOR_BYTES];
 
     if (argc < 3) {
-        fprintf(stderr, "%s requires <360k|360k-250|1200k> <out.img> [retries]\n", argv[0]);
+        fprintf(stderr, "%s requires <360k|1200k> <out.img> [retries]\n", argv[0]);
         return 1;
     }
 
-    if (!parse_geometry_arg(argv[1], &geometryId, &totalSectors)) return 1;
+    if (_stricmp(argv[1], "360k") == 0 || _stricmp(argv[1], "360") == 0) {
+        geometryId = DFTFDC_GEOMETRY_360K;
+        totalSectors = 720;
+    } else if (_stricmp(argv[1], "1200k") == 0 || _stricmp(argv[1], "1.2m") == 0 || _stricmp(argv[1], "1200") == 0) {
+        geometryId = DFTFDC_GEOMETRY_1200K;
+        totalSectors = 2400;
+    } else {
+        fprintf(stderr, "unknown geometry: %s\n", argv[1]);
+        return 1;
+    }
 
     maxRetries = 12;
     if (argc >= 4) {
@@ -1023,15 +981,10 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
                 return 1;
             }
 
-            /*
-             * Pass 1.16: the driver now decides success (NDM-aware PIO loop,
-             * correct no-TC status predicate, DDMA TC/count verification).
-             * A 512-byte payload with a failing status is a corrupt sector,
-             * not a "warning"; retry it.  warn512 now counts those rejects.
-             */
-            if (out.Status == 0 && out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
+            if (out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
                 got = 1;
-                ok++;
+                if (out.Status == 0) ok++;
+                else warn512++;
                 if ((out.DebugFlags & DFTFDC_READDBG_CHRN_MISMATCH) != 0) {
                     chrnMismatch++;
                     if (badmap != INVALID_HANDLE_VALUE && chrnMismatch <= 64) {
@@ -1057,7 +1010,6 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
                 break;
             }
 
-            if (out.DataBytesRead == DFTFDC_SECTOR_BYTES) warn512++;
             lastBad = out;
 
             if (safeDdma && attempt < maxRetries) {
@@ -1109,7 +1061,7 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
         }
 
         if ((lba % 18) == 17 || lba + 1 == totalSectors) {
-            printf("%lu/%lu sectors ok=%lu rejected512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu\r",
+            printf("%lu/%lu sectors ok=%lu warn512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu\r",
                    lba + 1, totalSectors, ok, warn512, recovered, failed, chrnMismatch);
             fflush(stdout);
         }
@@ -1118,7 +1070,7 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
     CloseHandle(img);
     if (badmap != INVALID_HANDLE_VALUE) CloseHandle(badmap);
 
-    printf("\nDONE wrote %s sectors=%lu bytes=%lu ok=%lu rejected512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu badmap=%s\n",
+    printf("\nDONE wrote %s sectors=%lu bytes=%lu ok=%lu warn512=%lu recovered=%lu bad=%lu chrn_mismatch=%lu badmap=%s\n",
            argv[2], totalSectors, totalSectors * DFTFDC_SECTOR_BYTES, ok, warn512, recovered, failed, chrnMismatch, badmapPath);
     return failed == 0 ? 0 : 2;
 }
@@ -1146,6 +1098,7 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
     ULONG maxAttempts;
     ULONG lba;
     ULONG attempt;
+    ULONG i;
     ULONG ok;
     ULONG verified;
     ULONG single;
@@ -1173,11 +1126,20 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
     int sawMismatch;
 
     if (argc < 3) {
-        fprintf(stderr, "dump-image-verify requires <360k|360k-250|1200k> <out.img> [attempts]\n");
+        fprintf(stderr, "dump-image-verify requires <360k|1200k> <out.img> [attempts]\n");
         return 1;
     }
 
-    if (!parse_geometry_arg(argv[1], &geometryId, &totalSectors)) return 1;
+    if (_stricmp(argv[1], "360k") == 0 || _stricmp(argv[1], "360") == 0) {
+        geometryId = DFTFDC_GEOMETRY_360K;
+        totalSectors = 720;
+    } else if (_stricmp(argv[1], "1200k") == 0 || _stricmp(argv[1], "1.2m") == 0 || _stricmp(argv[1], "1200") == 0) {
+        geometryId = DFTFDC_GEOMETRY_1200K;
+        totalSectors = 2400;
+    } else {
+        fprintf(stderr, "unknown geometry: %s\n", argv[1]);
+        return 1;
+    }
 
     maxAttempts = 20;
     if (argc >= 4) {
@@ -1259,7 +1221,7 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
                 return 1;
             }
 
-            if (out.Status == 0 && out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
+            if (out.DataBytesRead == DFTFDC_SECTOR_BYTES) {
                 if (!haveBest) {
                     best = out;
                     haveBest = 1;

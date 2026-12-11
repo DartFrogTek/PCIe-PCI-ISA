@@ -41,21 +41,8 @@ DftFdcEvtInterruptIsr(
 
     UNREFERENCED_PARAMETER(MessageID);
 
-    /*
-     * Pass 1.16 fix: this ISR runs at DIRQL.  KeSetEvent requires
-     * IRQL <= DISPATCH_LEVEL, so the event is now signalled from the DPC.
-     * The ISR only counts and queues the DPC.
-     *
-     * Known limitation (unchanged from pass 1): the ISR claims the interrupt
-     * unconditionally and does not acknowledge the FDC.  On a level-triggered,
-     * shared PCI INTx line that would storm as long as the 765 holds IRQ
-     * asserted (until SENSE INTERRUPT / result read).  That is acceptable only
-     * while the IT8888 does not actually route IRQ6 onto INTA#.  Before relying
-     * on the IRQ path, make the ISR deassert the source (e.g. clear DOR bit 3
-     * and let the command thread re-enable it) or confirm via MSR that this
-     * device interrupted before returning TRUE.
-     */
     InterlockedIncrement(&ctx->IrqCount);
+    KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
     WdfInterruptQueueDpcForIsr(Interrupt);
 
     return TRUE;
@@ -67,11 +54,6 @@ DftFdcEvtInterruptDpc(
     _In_ WDFOBJECT AssociatedObject
     )
 {
-    WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
-    PDEVICE_CONTEXT ctx = DftFdcGetContext(device);
-
+    UNREFERENCED_PARAMETER(Interrupt);
     UNREFERENCED_PARAMETER(AssociatedObject);
-
-    /* DISPATCH_LEVEL: legal place for KeSetEvent. */
-    KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
 }

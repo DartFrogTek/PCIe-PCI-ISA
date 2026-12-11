@@ -57,36 +57,14 @@ DftFdcAllocateDmaBuffer(
     PHYSICAL_ADDRESS boundary;
 
     low.QuadPart = 0;
-    boundary.QuadPart = 0x10000ull;   /* never cross a 64 KB ISA DMA page */
+    high.QuadPart = 0xFFFFFFFFull;
+    boundary.QuadPart = 0x10000ull;
 
-    /*
-     * Pass 1.16: try below 16 MB first so the classic 24-bit ISA DMA address
-     * (+0/+1/+2) is sufficient and the IT8888 "extended A[31:24]" mode
-     * (Cfg_44h bit 3, whose +3 register semantics are not yet confirmed) is
-     * never exercised.  Fall back to below 4 GB with EXTADDR if the low
-     * region is exhausted.
-     *
-     * Pass 2 note: replace this with WdfDmaEnablerCreate + WdfCommonBufferCreate
-     * so the buffer is reachable through an IOMMU (VT-d / Kernel DMA
-     * Protection).  A raw MmGetPhysicalAddress is only valid while the IOMMU
-     * is off or identity-mapped; with it on, IT8888 master writes are faulted
-     * and the only symptom is "DMA never completes".
-     */
-    high.QuadPart = 0x00FFFFFFull;
     Ctx->DmaBuffer = MmAllocateContiguousMemorySpecifyCache(DFTFDC_DMA_BUFFER_BYTES,
                                                             low,
                                                             high,
                                                             boundary,
                                                             MmCached);
-    if (Ctx->DmaBuffer == NULL) {
-        DftFdcTrace("DMA bounce buffer below 16MB unavailable, retrying below 4GB\n");
-        high.QuadPart = 0xFFFFFFFFull;
-        Ctx->DmaBuffer = MmAllocateContiguousMemorySpecifyCache(DFTFDC_DMA_BUFFER_BYTES,
-                                                                low,
-                                                                high,
-                                                                boundary,
-                                                                MmCached);
-    }
     if (Ctx->DmaBuffer == NULL) {
         DftFdcTrace("DMA bounce buffer allocation failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -203,9 +181,6 @@ DftFdcCreateDevice(
     ctx->FdcBase = DFTFDC_DEFAULT_FDC_BASE;
     ctx->Drive = DFTFDC_DEFAULT_DRIVE;
     ctx->TransferMode = DFTFDC_TRANSFER_PIO;
-    ctx->PciBusNumber = 0xFFFFFFFFul;
-    ctx->PciDevice = 0xFFFFFFFFul;
-    ctx->PciFunction = 0xFFFFFFFFul;
     KeInitializeEvent(&ctx->IrqEvent, NotificationEvent, FALSE);
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->FdcLock);
@@ -255,29 +230,6 @@ DftFdcEvtDevicePrepareHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     DftFdcTrace("PrepareHardware\n");
-
-    /*
-     * Pass 1.17: record where on PCI this bridge lives so `dftfdcctl list`
-     * can tell two IT8888 devices apart.  DevicePropertyAddress for a PCI
-     * device is (Device << 16) | Function.
-     */
-    {
-        ULONG busNumber = 0;
-        ULONG address = 0;
-        ULONG len = 0;
-        NTSTATUS qs;
-
-        qs = WdfDeviceQueryProperty(Device, DevicePropertyBusNumber, sizeof(busNumber), &busNumber, &len);
-        if (NT_SUCCESS(qs) && len == sizeof(busNumber)) {
-            ctx->PciBusNumber = busNumber;
-        }
-        qs = WdfDeviceQueryProperty(Device, DevicePropertyAddress, sizeof(address), &address, &len);
-        if (NT_SUCCESS(qs) && len == sizeof(address)) {
-            ctx->PciDevice = (address >> 16) & 0xFFFFul;
-            ctx->PciFunction = address & 0xFFFFul;
-        }
-        DftFdcTrace("PCI location bus=%lu dev=%lu fn=%lu\n", ctx->PciBusNumber, ctx->PciDevice, ctx->PciFunction);
-    }
 
     if (!ctx->DmaBufferValid) {
         status = DftFdcAllocateDmaBuffer(ctx);
