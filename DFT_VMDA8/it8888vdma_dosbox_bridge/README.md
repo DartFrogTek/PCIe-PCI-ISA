@@ -204,6 +204,14 @@ script `-IrqTrace`). DDMA only:
 `gus min dma gap ms` (2), `gus raw kick` (off: the kick goes out with the rate
 bits and DMA IRQ enable cleared, as the proven tool sends it).
 
+Other GUS programs: `.\dev_gus_doom.ps1 -App st3` (Scream Tracker 3.21 with its example song
+ARMANI.S3M) or `-App secondreality` (Future Crew's demo) run a freeware DOS program from
+`isa8888-test\apps\<name>\c` (drive D:) instead of Doom; `-Emulated` works with them too.
+On DOSBox-X's emulated GUS both load their samples by DRAM pokes (107h), use no GF1 DMA,
+no GF1 timers and no GUS IRQs during play (tempo from the PC timer), so they test the plain
+port pass-through rather than the PIO/IRQ paths Doom needs.
+
+
 `ports` is a hex list of guest ranges. Each range goes to guest port + `alias`,
 or to an explicit real port after `:`: `388-38b:8788` sends 388h-38Bh to real
 8788h-878Bh. Defaults: gus `240-24f,340-347`; sb `220-22f,388-38b:8788`.

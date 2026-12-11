@@ -10,6 +10,8 @@
 #                                        # emulated GUS: no card, no bridge (A/B)
 #   .\dev_gus_doom.ps1 -NoSkip -Verify   # write every byte; read small uploads back
 #   .\dev_gus_doom.ps1 -IrqTrace         # trace every GUS IRQ, 8Fh read, timer ack
+#   .\dev_gus_doom.ps1 -App st3          # Scream Tracker 3.21 instead of Doom (see apps\st3)
+#   .\dev_gus_doom.ps1 -App secondreality # Future Crew's Second Reality demo
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -24,12 +26,13 @@ param(
     [int]$MaxUploads = -1,   # -1: 0 (no limit) for pio, 8 for ddma
     [int]$Cycles = 60000,
     [switch]$NoDoom,
+    [ValidateSet("", "st3", "secondreality")][string]$App = "",  # a DOS program from isa8888-test\apps instead of Doom
     [switch]$Music,
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated GUS on (no card access)
     [switch]$IrqTrace,      # isa8888 gus irq trace=true
     [int]$RegGap = -1,      # gus reg write gap us (default 100)
     [switch]$NoSkip,        # gus pio skip=false: write every upload byte
-    [switch]$Verify,        # gus pio verify=true: read 3 bytes of each small upload back         # snd_musicdevice 5 (GUS) with patches from doom\ULTRASND
+    [switch]$Verify,        # gus pio verify=true: read 3 bytes of each small upload back
     [switch]$SkipSetup,
     [switch]$Silence,
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
@@ -37,6 +40,9 @@ param(
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
+# The -App programs ran at ~60-67% speed at 60000 cycles even on DOSBox-X's own emulated GUS
+# (2026-12-11): this PC can't emulate them that fast.  30000 is plenty for them (a fast 486).
+if ($App -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = 30000 }
 if ($MaxUploads -lt 0) { $MaxUploads = if ($Upload -eq "ddma") { 8 } else { 0 } }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -191,7 +197,25 @@ if ($Emulated) {} elseif ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio wo
 else { $dbArgs += @("-set", "isa8888 gus pio word=true"); Say "16-bit address writes on (default)" }
 if ($MaxUploads -gt 0) { $dbArgs += @("-set", "isa8888 gus dma max uploads=$MaxUploads") }
 if ($Music) { $dbArgs += @("-c", "SET ULTRADIR=C:\ULTRASND") }
-if (-not $NoDoom) { $dbArgs += @("-c", "doom -config $doomCfg") }
+if ($App) {
+    # The program's folder is D: (C: stays the Doom folder from gus-doom.conf).
+    # ULTRASND=240,1,1,5,5 comes from gus-doom.conf.
+    $appDir = Join-Path $t "apps\$App\c"
+    if (-not (Test-Path $appDir)) { Say "No ${appDir}: the program is not there."; Finish }
+    switch ($App) {
+        "st3" {
+            $appCmd = "ST3 -s2 -a240"
+            Say "Scream Tracker 3.21 (-s2 = Gravis UltraSound, -a240 = port 240)."
+            Say "Inside: ESC, Enter (File), Enter (Load), Tab, Enter on ARMANI.S3M, then F5 = play, F8 = stop, Ctrl-Q = quit."
+        }
+        "secondreality" {
+            $appCmd = "SECOND"
+            Say "Second Reality. Its setup screen should say Soundcard: Gravis Ultrasound (left/right arrows change it); Enter starts."
+            Say "Expect a pause at the start while it loads ~330 KB of samples into the card. ESC quits."
+        }
+    }
+    $dbArgs += @("-c", "mount d $appDir", "-c", "d:", "-c", $appCmd)
+} elseif (-not $NoDoom) { $dbArgs += @("-c", "doom -config $doomCfg") }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
 Say "> dosbox-x $($quoted -join ' ')"
@@ -232,15 +256,7 @@ if (Test-Path $trace) {
             Say ("Speed: {0:N1} s emulated in {1:N1} s real = {2:N0}%; {3:N0} uploads per emulated second" -f $emu, $real, (100 * $emu / $real), $(if ($emu -gt 0) { $up / $emu } else { 0 }))
         }
     }
-    Say "16-bit address writes $(if ($Emulated) {
-    $dbArgs += @("-set", "isa8888 enabled=false", "-set", "gus gus=true", "-set", "gus gusbase=240",
-                 "-set", "gus gusirq=5", "-set", "gus gusdma=1", "-set", "gus ultradir=C:\ULTRASND")
-}
-if ($RegGap -ge 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus reg write gap us=$RegGap"); Say "Voice register write gap: $RegGap us (-RegGap)" }
-if ($NoSkip -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio skip=false"); Say "Skip of unchanged bytes OFF (-NoSkip)" }
-if ($Verify -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio verify=true"); Say "Upload readback verify ON (-Verify)" }
-if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace=true"); Say "GUS IRQ trace on" }
-if ($Emulated) {} elseif ($NoPioWord) { 'OFF' } else { 'on' })"
+    Say "16-bit address writes $(if ($Emulated) { 'n/a (emulated GUS)' } elseif ($NoPioWord) { 'OFF' } else { 'on' })"
     Say "--- trace.txt, last 40 lines (PIO upload lines left out):"
     $tr | Where-Object { $_ -notmatch 'GUS PIO #' } | Select-Object -Last 40 | ForEach-Object { Say $_ }
 }
