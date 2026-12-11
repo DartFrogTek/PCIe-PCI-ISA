@@ -4,6 +4,12 @@
 #   .\dev_gus_doom.ps1                   # Doom, GUS uploads by PIO, no limit
 #   .\dev_gus_doom.ps1 -Upload ddma      # uploads by DDMA, stops after 8
 #   .\dev_gus_doom.ps1 -MaxUploads 20    # stop uploading after 20
+#   .\dev_gus_doom.ps1 -Music            # GUS music too (needs a Gravis patch set,
+#                                        # see below)
+#   .\dev_gus_doom.ps1 -Music -Emulated  # same Doom + patches on DOSBox-X's own
+#                                        # emulated GUS: no card, no bridge (A/B)
+#   .\dev_gus_doom.ps1 -NoSkip -Verify   # write every byte; read small uploads back
+#   .\dev_gus_doom.ps1 -IrqTrace         # trace every GUS IRQ, 8Fh read, timer ack
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -18,6 +24,12 @@ param(
     [int]$MaxUploads = -1,   # -1: 0 (no limit) for pio, 8 for ddma
     [int]$Cycles = 60000,
     [switch]$NoDoom,
+    [switch]$Music,
+    [switch]$Emulated,      # bridge off, DOSBox-X's emulated GUS on (no card access)
+    [switch]$IrqTrace,      # isa8888 gus irq trace=true
+    [int]$RegGap = -1,      # gus reg write gap us (default 100)
+    [switch]$NoSkip,        # gus pio skip=false: write every upload byte
+    [switch]$Verify,        # gus pio verify=true: read 3 bytes of each small upload back         # snd_musicdevice 5 (GUS) with patches from doom\ULTRASND
     [switch]$SkipSetup,
     [switch]$Silence,
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
@@ -36,6 +48,8 @@ $trace  = Join-Path $t "trace.txt"
 $log    = Join-Path $t "isa8888.log"
 $report = Join-Path $t "last-report.txt"
 $mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
+$doomDir = Join-Path $t "doom"            # mounted as C: in the guest
+$ultra  = Join-Path $doomDir "ULTRASND"    # C:\ULTRASND in the guest
 
 $out = New-Object System.Collections.Generic.List[string]
 function Say([string]$s) { Write-Host $s; $out.Add($s) }
@@ -79,7 +93,9 @@ function Ctl([string[]]$a, [switch]$Quiet) {
     return $r
 }
 Say ""
-if ($SkipSetup) {
+if ($Emulated) {
+    Say "EMULATED GUS (A/B reference): the bridge is off, the card is not touched, no setup."
+} elseif ($SkipSetup) {
     Say "Setup skipped (-SkipSetup)."
 } elseif ($done) {
     Say "Card setup already ran this boot ($boot), skipping it."
@@ -105,7 +121,7 @@ if ($SkipSetup) {
 # (voice stop) and reg 0Dh = 03h (volume ramp stop), as it8888ctl
 # gus-voice-stop does; then reg 4Ch = 00h (GF1 master reset).  Real ports
 # 8342/8343/8345 only.
-if ($Silence) {
+if ($Silence -and -not $Emulated) {
     Say ""
     Say "Quieting the card: 32 x (out 0x8342 1 <voice>; out 0x8343 1 0x00; out 0x8345 1 0x03; out 0x8343 1 0x0D; out 0x8345 1 0x03), then out 0x8343 1 0x4C; out 0x8345 1 0x00"
     for ($v = 0; $v -lt 32; $v++) {
@@ -119,6 +135,34 @@ if ($Silence) {
     Ctl @("out", "0x8345", "1", "0x00") | Out-Null
     Say "Card quiet (all voices stopped, GF1 held in reset)."
     Finish
+}
+# -Music: Doom plays music on the GUS itself (DMX), which loads instrument
+# patches from %ULTRADIR%\MIDI\*.PAT at startup.  Doom 1.9 device numbers:
+# 0 none, 1 PC speaker, 2 AdLib, 3 Sound Blaster, 4 PAS, 5 GUS (the working
+# DOOMGUS.CFG already uses sfx device 5).
+$doomCfg = "doomgus.cfg"
+if ($Music) {
+    $pats = @(Get-ChildItem (Join-Path $ultra "MIDI") -Filter *.pat -ErrorAction SilentlyContinue)
+    if ($pats.Count -eq 0) {
+        Say ""
+        Say "-Music needs a Gravis UltraSound patch set, and there is none yet."
+        Say "Put it here (the folder Doom sees as C:\ULTRASND):"
+        Say "    $ultra\MIDI\*.PAT    (the instrument patches, e.g. ACPIANO.PAT)"
+        Say "    $ultra\ULTRASND.INI  (if your set has one)"
+        Say "From an UltraSound driver/install disk you own. DOSBox-X was not started."
+        Finish
+    }
+    Say ""
+    Say "Music on the GUS: $($pats.Count) patches in $ultra\MIDI, ULTRADIR=C:\ULTRASND."
+    Say "Doom loads the instruments into the card at startup (by PIO: expect a few seconds with the window frozen)."
+    $orig = Join-Path $doomDir "DEFAULT.ORG"
+    $cfgPath = Join-Path $doomDir "DOOMGUSM.CFG"
+    if (-not $DryRun) {
+        (Get-Content $orig) -replace '^(snd_musicdevice\s+)\d+', '${1}5' -replace '^(snd_sfxdevice\s+)\d+', '${1}5' |
+            Set-Content -Encoding ascii $cfgPath
+    }
+    Say "Wrote $cfgPath (snd_sfxdevice 5, snd_musicdevice 5)."
+    $doomCfg = "doomgusm.cfg"
 }
 # Never overwrite an old trace or log.
 foreach ($f in @($trace, $log)) {
@@ -135,10 +179,19 @@ $dbArgs = @("-conf", $conf,
             "-set", "cpu cycles=fixed $Cycles",
             "-set", "isa8888 trace file=$trace",
             "-set", "isa8888 gus upload=$Upload")
-if ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio word=false"); Say "16-bit address writes OFF (-NoPioWord)" }
+if ($Emulated) {
+    $dbArgs += @("-set", "isa8888 enabled=false", "-set", "gus gus=true", "-set", "gus gusbase=240",
+                 "-set", "gus gusirq=5", "-set", "gus gusdma=1", "-set", "gus ultradir=C:\ULTRASND")
+}
+if ($RegGap -ge 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus reg write gap us=$RegGap"); Say "Voice register write gap: $RegGap us (-RegGap)" }
+if ($NoSkip -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio skip=false"); Say "Skip of unchanged bytes OFF (-NoSkip)" }
+if ($Verify -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio verify=true"); Say "Upload readback verify ON (-Verify)" }
+if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace=true"); Say "GUS IRQ trace on" }
+if ($Emulated) {} elseif ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio word=false"); Say "16-bit address writes OFF (-NoPioWord)" }
 else { $dbArgs += @("-set", "isa8888 gus pio word=true"); Say "16-bit address writes on (default)" }
 if ($MaxUploads -gt 0) { $dbArgs += @("-set", "isa8888 gus dma max uploads=$MaxUploads") }
-if (-not $NoDoom) { $dbArgs += @("-c", "doom -config doomgus.cfg") }
+if ($Music) { $dbArgs += @("-c", "SET ULTRADIR=C:\ULTRASND") }
+if (-not $NoDoom) { $dbArgs += @("-c", "doom -config $doomCfg") }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
 Say "> dosbox-x $($quoted -join ' ')"
@@ -156,6 +209,12 @@ if (Test-Path $trace) {
     $tr = @(Get-Content $trace)
     Say ""
     Say "--- trace.txt: $($tr.Count) lines, $(@($tr | Select-String 'arming ch|GUS PIO #').Count) uploads. Warnings:"
+    $tr | Select-String "large upload" | Select-Object -First 10 | ForEach-Object { Say $_.Line }
+    $big = @($tr | Select-String "large upload done").Count
+    if ($big -gt 10) { Say "... $big large uploads in all" }
+    $vb = @($tr | Select-String " verify: ").Count
+    if ($vb) { Say "VERIFY: $vb mismatches, first ones:"; $tr | Select-String " verify: " | Select-Object -First 8 | ForEach-Object { Say $_.Line } }
+    elseif ($Verify) { Say "VERIFY: no mismatches" }
     $tr | Select-String "WARN|not started|slow to answer|no TC|NOT RESPONDING|retries=[1-9]" |
         Select-Object -First 15 | ForEach-Object { Say $_.Line }
     $pio = @($tr | ForEach-Object { if ($_ -match 'GUS PIO #\d+: (\d+) bytes.*: (\d+) changed, (\d+) port writes, (\d+) us') {
@@ -173,7 +232,15 @@ if (Test-Path $trace) {
             Say ("Speed: {0:N1} s emulated in {1:N1} s real = {2:N0}%; {3:N0} uploads per emulated second" -f $emu, $real, (100 * $emu / $real), $(if ($emu -gt 0) { $up / $emu } else { 0 }))
         }
     }
-    Say "16-bit address writes $(if ($NoPioWord) { 'OFF' } else { 'on' })"
+    Say "16-bit address writes $(if ($Emulated) {
+    $dbArgs += @("-set", "isa8888 enabled=false", "-set", "gus gus=true", "-set", "gus gusbase=240",
+                 "-set", "gus gusirq=5", "-set", "gus gusdma=1", "-set", "gus ultradir=C:\ULTRASND")
+}
+if ($RegGap -ge 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus reg write gap us=$RegGap"); Say "Voice register write gap: $RegGap us (-RegGap)" }
+if ($NoSkip -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio skip=false"); Say "Skip of unchanged bytes OFF (-NoSkip)" }
+if ($Verify -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio verify=true"); Say "Upload readback verify ON (-Verify)" }
+if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace=true"); Say "GUS IRQ trace on" }
+if ($Emulated) {} elseif ($NoPioWord) { 'OFF' } else { 'on' })"
     Say "--- trace.txt, last 40 lines (PIO upload lines left out):"
     $tr | Where-Object { $_ -notmatch 'GUS PIO #' } | Select-Object -Last 40 | ForEach-Object { Say $_ }
 }

@@ -89,6 +89,18 @@ typedef struct isa8888_config {
      byte writes.  Needs backend port_write16.  Default on for GUS (proven on
      hardware 2026-12-11). */
   int gus_pio_word;
+  /* Trace every guest IRQ raise/lower with the 2x6 status, reads of reg 8Fh
+     and timer control writes (trace file only, not committed per line). */
+  int gus_irq_trace;
+  /* GUS PIO: 1 = write every byte (no skipping of bytes the card already
+     holds); 1 = read back first/middle/last byte of each upload <= 512. */
+  /* GUS: minimum real time (us) after a guest write that executes a voice
+     register (00h-0Dh, at base+105h) before the next guest write to
+     base+102h..105h.  The PicoGUS misses voice stops written in a burst
+     (2026-12-11, attract-mode drone).  0 = off; DOSBox-X default 100. */
+  uint32_t gus_reg_gap_us;
+  int gus_pio_noskip;
+  int gus_pio_verify;
 
   /* SB streaming */
   uint32_t sb_run_max;       /* max bytes per DDMA arm in auto-init (0 = 32768) */
@@ -136,6 +148,8 @@ typedef struct isa8888_backend {
                       uint32_t *cmdstat);
   uint64_t (*now_us)(void *ctx);
   void (*sleep_ms)(void *ctx, uint32_t ms);
+  /* Optional: wait this many microseconds exactly (busy wait). */
+  void (*spin_us)(void *ctx, uint32_t us);
 } isa8888_backend;
 
 /* The emulator. */
@@ -158,6 +172,9 @@ typedef struct isa8888_stats {
   uint32_t pio_uploads;   /* GUS uploads done by PIO */
   uint64_t pio_bytes;     /* bytes the guest uploaded */
   uint64_t pio_written;   /* of those, bytes actually written (changed) */
+  uint32_t pio_verify_bad; /* gus pio verify mismatches */
+  uint32_t gap_waits;     /* gus reg write gap: waits */
+  uint64_t gap_us;        /* and microseconds waited */
   uint64_t io_us_total;  /* wall time spent in backend port reads/writes */
   uint32_t io_us_max;    /* slowest single port access */
 } isa8888_stats;

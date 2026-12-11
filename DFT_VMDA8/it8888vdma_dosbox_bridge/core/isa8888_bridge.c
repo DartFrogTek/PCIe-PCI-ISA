@@ -74,6 +74,10 @@ struct isa8888_bridge {
   uint64_t t_last_finish;  /* host us when the last DDMA finish returned (0 = none) */
   uint32_t gus_uploads;    /* GUS uploads armed so far */
   uint16_t gus_r42, gus_r43, gus_r44; /* guest's DMA start / DRAM address regs */
+  uint8_t gus_serviced;     /* guest touched the IRQ sources since the last raise */
+  uint8_t gus_voice;        /* guest's voice select (2x2), for the IRQ trace */
+  uint64_t gus_vtrace_t;     /* real time of the last traced voice control write */
+  uint64_t gus_vwrite_t;     /* real time of the last voice register execute */
   uint8_t card41;           /* what the card's reg 41h holds, as far as we know */
   uint8_t *dram_shadow;     /* PIO mode: GUS DRAM bytes the bridge wrote */
   uint8_t *dram_valid;      /* bit per DRAM byte: shadow is current */
@@ -328,10 +332,20 @@ static void stream_read(isa8888_bridge *br, const stream_map *m, uint32_t s,
 
 static void gus_update_irq(isa8888_bridge *br, uint8_t status) {
   uint8_t level = (br->gus_mixctl & 0x08) ? status : 0;
-  if (level & (uint8_t)~br->gus_irq_level)
+  /* The GF1 fires once, then again only after the guest's handler has run
+     (2x6, 8Fh, 41h read or 45h write) and something is still or again
+     pending.  The bridge only sees the status every poll, so it cannot see
+     the status drop to 0 between two events: a guest service is the cue. */
+  if ((level & (uint8_t)~br->gus_irq_level) || (level && br->gus_serviced)) {
+    br->gus_serviced = 0;
     irq_raise(br);
-  else if (!level && br->gus_irq_level)
+    if (br->cfg.gus_irq_trace)
+      logf_(br, ISA8888_LOG_STATS, "GUS IRQ raise: status %02X (was %02X)", level, br->gus_irq_level);
+  } else if (!level && br->gus_irq_level) {
     irq_lower(br);
+    if (br->cfg.gus_irq_trace)
+      logf_(br, ISA8888_LOG_STATS, "GUS IRQ lower (was %02X)", br->gus_irq_level);
+  }
   br->gus_irq_level = level;
 }
 
@@ -389,7 +403,13 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
   uint64_t t0 = br->be.now_us(br->be.ctx), w0 = br->stats.port_writes;
   int cur_bank = -1, sel43 = 0, word = br->cfg.gus_pio_word && br->be.port_write16;
   uint8_t want41 = (uint8_t)(kick & ~0x01);
+  uint8_t lo_v = 0xFF, hi_v = 0x00;
 
+  if (n > 4096u) /* a patch load: the emulator stops for a while, say so */
+    logf_(br, ISA8888_LOG_INFO,
+          "GUS PIO #%u: large upload, %u bytes to DRAM %05X (%s data), writing...",
+          (unsigned)br->gus_uploads, (unsigned)n, (unsigned)addr,
+          (kick & 0x40) ? "16-bit" : "8-bit");
   for (i = 0; i < n; ++i) {
     uint8_t v = br->scratch[i];
     uint32_t a = (addr + i) & 0xFFFFFu;
@@ -399,7 +419,10 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
     }
     /* Skip what the card already holds: our own earlier writes, never
        invalidated by a guest poke or a GF1 reset since. */
-    if ((br->dram_valid[a >> 3] & (1u << (a & 7))) && br->dram_shadow[a] == v)
+    if (v < lo_v) lo_v = v;
+    if (v > hi_v) hi_v = v;
+    if (!br->cfg.gus_pio_noskip && (br->dram_valid[a >> 3] & (1u << (a & 7))) &&
+        br->dram_shadow[a] == v)
       continue;
     if ((int)(a >> 16) != cur_bank) {
       raw_write(br, sel, GUS_REG_DRAMHI);
@@ -418,9 +441,13 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
        write when the backend has it and `gus pio word` is on, else 104h+105h. */
     if (word) {
       uint16_t hp;
-      if (!br->dead && map_port(br, lo, &hp) &&
-          br->be.port_write16(br->be.ctx, hp, (uint16_t)(a & 0xFFFFu)) == 0)
-        br->stats.port_writes++;
+      if (!br->dead && map_port(br, lo, &hp)) {
+        uint64_t tw = br->be.now_us(br->be.ctx);
+        int rc = br->be.port_write16(br->be.ctx, hp, (uint16_t)(a & 0xFFFFu));
+        io_time(br, tw);
+        if (rc == 0)
+          br->stats.port_writes++;
+      }
     } else {
       raw_write(br, lo, (uint8_t)a);
       raw_write(br, hi, (uint8_t)(a >> 8));
@@ -432,7 +459,33 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
     if (br->dead)
       return;
   }
-  /* Give the guest back what it had: 43h/44h address (only if we moved it),
+  /* gus pio verify: read a few bytes of a small upload back from the card
+     (address per byte, as written) and compare with what was sent. */
+  if (br->cfg.gus_pio_verify && n && n <= 512u && !br->dead) {
+    uint32_t idx[3], k;
+    idx[0] = 0; idx[1] = n / 2u; idx[2] = n - 1u;
+    for (k = 0; k < 3; ++k) {
+      uint32_t a = (addr + idx[k]) & 0xFFFFFu;
+      uint8_t want = br->scratch[idx[k]], got;
+      if ((kick & 0x80) && (!(kick & 0x40) || (idx[k] & 1)))
+        want ^= 0x80;
+      raw_write(br, sel, GUS_REG_DRAMHI);
+      raw_write(br, lo, 0x00);
+      raw_write(br, hi, (uint8_t)(a >> 16));
+      raw_write(br, sel, GUS_REG_DRAMLO);
+      raw_write(br, lo, (uint8_t)a);
+      raw_write(br, hi, (uint8_t)(a >> 8));
+      got = raw_read(br, (uint16_t)(base + GUS_DRAM));
+      if (got != want) {
+        br->stats.pio_verify_bad++;
+        logf_(br, ISA8888_LOG_WARN,
+              "GUS PIO #%u verify: DRAM %05X holds %02X, expected %02X (%s)",
+              (unsigned)br->gus_uploads, (unsigned)a, got, want,
+              written ? "after writing" : "skipped as unchanged");
+      }
+    }
+    cur_bank = 0; /* the address regs moved: restore them below */
+  }  /* Give the guest back what it had: 43h/44h address (only if we moved it),
      41h minus the start bit (only if the card holds something else), then
      its own register selection. */
   if (cur_bank >= 0) {
@@ -455,12 +508,16 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
   br->stats.pio_uploads++;
   br->stats.pio_bytes += n;
   br->stats.pio_written += written;
+  if (n > 4096u)
+    logf_(br, ISA8888_LOG_INFO, "GUS PIO #%u: large upload done, %u of %u bytes written in %u ms",
+          (unsigned)br->gus_uploads, (unsigned)written, (unsigned)n,
+          (unsigned)((br->be.now_us(br->be.ctx) - t0) / 1000u));
   logf_(br, ISA8888_LOG_STATS,
         "GUS PIO #%u: %u bytes from guest %05X to DRAM %05X, kick %02X: %u changed, "
-        "%u port writes, %u us",
+        "%u port writes, %u us, data %02X-%02X",
         (unsigned)br->gus_uploads, (unsigned)n, (unsigned)guest_phys, (unsigned)addr,
         kick, (unsigned)written, (unsigned)(br->stats.port_writes - w0),
-        (unsigned)(br->be.now_us(br->be.ctx) - t0));
+        (unsigned)(br->be.now_us(br->be.ctx) - t0), lo_v, hi_v);
   dma_advance(br, n);
   br->gus_tc_latch = 1;
   if (kick & 0x20) {
@@ -668,6 +725,20 @@ static void gus_dma_control(isa8888_bridge *br, uint8_t val) {
 }
 static void gus_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
+  if (br->gus_vwrite_t && off >= 0x102 && off <= GUS_DATAHI) {
+    /* keep voice register writes apart in real time (gus reg write gap) */
+    uint64_t now = br->be.now_us(br->be.ctx), due = br->gus_vwrite_t - 1u + br->cfg.gus_reg_gap_us;
+    br->gus_vwrite_t = 0;
+    if (now < due) {
+      uint32_t w = (uint32_t)(due - now);
+      if (br->be.spin_us)
+        br->be.spin_us(br->be.ctx, w);
+      else
+        br->be.sleep_ms(br->be.ctx, (w + 999u) / 1000u);
+      br->stats.gap_waits++;
+      br->stats.gap_us += w;
+    }
+  }
   switch (off) {
   case GUS_MIX:
     br->gus_mixctl = val;
@@ -696,6 +767,14 @@ static void gus_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
     if (r)
       *r = off == GUS_DATALO ? (uint16_t)((*r & 0xFF00u) | val)
                              : (uint16_t)((*r & 0x00FFu) | ((uint16_t)val << 8));
+    if (br->cfg.gus_irq_trace && (br->gus_reg == 0x45 || br->gus_reg == 0x46 ||
+                                  br->gus_reg == 0x47 || br->gus_reg == GUS_REG_RESET))
+      logf_(br, ISA8888_LOG_STATS, "GUS reg %02X %s= %02X%s", br->gus_reg,
+            off == GUS_DATALO ? "lo " : "", val,
+            br->gus_reg == 0x45 ? " (timer control)" : br->gus_reg == 0x46 ? " (timer 1 count)"
+            : br->gus_reg == 0x47 ? " (timer 2 count)" : " (reset)");
+    if (off == GUS_DATAHI && br->gus_reg == 0x45)
+      br->gus_serviced = 1; /* timer IRQ acknowledged */
     if (off == GUS_DATALO)
       break;
   }
@@ -711,21 +790,54 @@ static void gus_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
       br->gus_kick_pending = 0;
     }
     break;
+  case 0x008:
+  case 0x009:
+    if (br->cfg.gus_irq_trace)
+      logf_(br, ISA8888_LOG_STATS, "GUS %s = %02X", off == 8 ? "2x8 (timer command)" : "2x9 (timer data)", val);
+    break;
   case GUS_DRAM: /* the guest pokes DRAM itself: forget what we know there */
     dram_invalidate(br, ((uint32_t)(br->gus_r44 >> 8) << 16) | br->gus_r43);
+    break;
+  case 0x102:
+    br->gus_voice = val;
     break;
   default:
     break;
   }
   raw_write(br, port, val);
+  if (off == GUS_DATAHI && br->gus_reg <= 0x0D && br->cfg.gus_reg_gap_us)
+    br->gus_vwrite_t = br->be.now_us(br->be.ctx) + 1u; /* 0 = none */
+  if (br->cfg.gus_irq_trace && off == GUS_DATAHI &&
+      (br->gus_reg == 0x00 || br->gus_reg == 0x0D)) {
+    uint64_t now = br->be.now_us(br->be.ctx);
+    char rb[24] = "";
+    if ((val & 0x03) == 0x03) {
+      /* a stop: read the voice's control back (reg 80h/8Dh) to see whether
+         the card took it, then reselect the guest's register */
+      uint16_t sel = (uint16_t)(br->cfg.base + GUS_REGSEL);
+      raw_write(br, sel, (uint8_t)(br->gus_reg | 0x80));
+      snprintf(rb, sizeof(rb), ", card reads %02X", raw_read(br, port));
+      raw_write(br, sel, br->gus_reg);
+    }
+    logf_(br, ISA8888_LOG_STATS, "GUS voice %2u reg %02X = %02X (%u us after the last)%s",
+          br->gus_voice & 0x1Fu, br->gus_reg, val,
+          (unsigned)(now - br->gus_vtrace_t), rb);
+    br->gus_vtrace_t = now;
+  }
 }
 
 static uint8_t gus_read(isa8888_bridge *br, uint16_t port) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
   uint8_t v = raw_read(br, port);
   if (off == GUS_IRQSTAT) {
+    br->gus_serviced = 1;
     if (br->gus_irq_latch)
       v |= 0x80;
+  } else if ((off == GUS_DATAHI || off == GUS_DATALO) && br->gus_reg == 0x8F) {
+    if (br->cfg.gus_irq_trace)
+      logf_(br, ISA8888_LOG_STATS, "GUS reg 8F read: %02X (voice %u%s%s)", v, v & 0x1Fu,
+            (v & 0x40) ? "" : ", ramp", (v & 0x80) ? "" : ", wave");
+    br->gus_serviced = 1; /* voice IRQ acknowledged */
   } else if (off == GUS_DATAHI && br->gus_reg == GUS_REG_DMACTRL) {
     /* Reading 41h reports TC in bit 6 and clears it and the DMA IRQ. */
     if (br->gus_tc_latch)
@@ -735,6 +847,7 @@ static uint8_t gus_read(isa8888_bridge *br, uint16_t port) {
       br->gus_irq_latch = 0;
       gus_update_irq(br, (uint8_t)(br->gus_irq_level & 0x7F));
     }
+    br->gus_serviced = 1;
   }
   return v;
 }

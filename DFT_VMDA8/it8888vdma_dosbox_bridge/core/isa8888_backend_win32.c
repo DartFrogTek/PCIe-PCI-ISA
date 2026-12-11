@@ -62,6 +62,12 @@ static void w_sleep_ms(void *ctx, uint32_t ms) {
     YieldProcessor();
 }
 
+static void w_spin_us(void *ctx, uint32_t us) {
+  uint64_t end = w_now_us(ctx) + us;
+  while (w_now_us(ctx) < end)
+    YieldProcessor();
+}
+
 static int w_port_read(void *ctx, uint16_t port, uint8_t *val) {
   win32_ctx *c = (win32_ctx *)ctx;
   IT8888_PORT_ACCESS in, out;
@@ -256,6 +262,7 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   be->port_read = w_port_read;
   be->port_write = w_port_write;
   be->port_write16 = w_port_write16;
+  be->spin_us = w_spin_us;
   be->dma_buf_size = w_dma_buf_size;
   be->dma_write = w_dma_write;
   be->ddma_arm_start = w_ddma_arm_start;

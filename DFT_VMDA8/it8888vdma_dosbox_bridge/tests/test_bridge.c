@@ -187,6 +187,8 @@ static int b_port_read(void *c, uint16_t port, uint8_t *val) {
         s->tc_seen_unfinished = 1;
       s->g_tc = 0;
       s->g_irqstat &= 0x7F;
+    } else if (p == 0x347) {
+      *val = s->gdram[(((uint32_t)(s->g_r44 >> 8) << 16) | s->g_r43) & 0xFFFFFu];
     } else {
       *val = 0;
     }
@@ -332,6 +334,7 @@ static int b_finish(void *c, int *gone) {
 
 static uint64_t b_now(void *c) { return ((sim *)c)->now; }
 static void b_sleep(void *c, uint32_t ms) { sim_step((sim *)c, (uint64_t)ms * 1000u); }
+static void b_spin(void *c, uint32_t us) { sim_step((sim *)c, us); }
 
 /* host */
 static void h_raise(void *c, unsigned irq) { sim *s = (sim *)c; (void)irq; s->irq_raised++; s->irq_line = 1; }
@@ -356,6 +359,8 @@ static void h_log(void *c, int level, const char *msg) {
 static uint32_t make_max_uploads; /* set before make() for one test */
 static int make_pio;              /* 1: gus upload = pio (the default) */
 static int make_pio_word = -1;    /* 0/1: gus pio word; -1: the default */
+static int make_noskip, make_verify;
+static uint32_t make_gap;
 
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config cfg;
@@ -371,6 +376,9 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   cfg.gus_upload_ddma = !make_pio;
   if (make_pio_word >= 0)
     cfg.gus_pio_word = make_pio_word;
+  cfg.gus_pio_noskip = make_noskip;
+  cfg.gus_reg_gap_us = make_gap;
+  cfg.gus_pio_verify = make_verify;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
   be.port_read = b_port_read;
@@ -382,6 +390,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   be.ddma_finish = b_finish;
   be.now_us = b_now;
   be.sleep_ms = b_sleep;
+  be.spin_us = b_spin;
   memset(&host, 0, sizeof(host));
   host.ctx = s;
   host.raise_irq = h_raise;
@@ -539,6 +548,47 @@ static void test_gus(void) {
   s->g_irqstat = 0;
   isa8888_tick(br);
   CHECK(!s->irq_line, "line dropped when status clears");
+  /* a voice IRQ still pending after the guest read 8Fh is raised again */
+  s->g_irqstat = 0x20;
+  isa8888_tick(br);
+  isa8888_tick(br);
+  CHECK(s->irq_raised == 3, "wave IRQ raised (%u)", s->irq_raised);
+  isa8888_io_write(br, 0x343, 0x8F);
+  (void)isa8888_io_read(br, 0x345); /* ISR acknowledges one voice */
+  isa8888_tick(br);
+  isa8888_tick(br);
+  CHECK(s->irq_raised == 4, "next pending voice IRQ is a new edge (%u)", s->irq_raised);
+  /* a ramp IRQ pending across polls: one IRQ until the guest services it,
+     then one more per service while the card still reports it (the GF1
+     fires again once the handler has run and something is pending) */
+  s->g_irqstat = 0x40;
+  {
+    unsigned r0 = s->irq_raised;
+    isa8888_tick(br); isa8888_tick(br); isa8888_tick(br); isa8888_tick(br);
+    CHECK(s->irq_raised == r0 + 1, "ramp IRQ: one raise without service (%u)", s->irq_raised - r0);
+    (void)isa8888_io_read(br, 0x246);   /* handler: status */
+    isa8888_io_write(br, 0x343, 0x8F);
+    (void)isa8888_io_read(br, 0x345);   /* handler: voice source */
+    isa8888_tick(br); isa8888_tick(br);
+    CHECK(s->irq_raised == r0 + 2, "ramp IRQ: raised again after service (%u)", s->irq_raised - r0);
+    isa8888_tick(br); isa8888_tick(br); isa8888_tick(br); isa8888_tick(br);
+    CHECK(s->irq_raised == r0 + 2, "ramp IRQ: no storm without service (%u)", s->irq_raised - r0);
+    s->g_irqstat = 0;
+    isa8888_tick(br); isa8888_tick(br);
+    CHECK(!s->irq_line, "line drops when the card is clear");
+  }
+  /* timer IRQ re-armed by the guest's write to 45h */
+  s->g_irqstat = 0x24;
+  isa8888_tick(br);
+  isa8888_tick(br);
+  isa8888_io_write(br, 0x343, 0x45);
+  isa8888_io_write(br, 0x345, 0x0C);
+  isa8888_tick(br);
+  isa8888_tick(br);
+  CHECK(s->irq_raised == 8, "timer IRQ still pending after ack is a new edge (%u)", s->irq_raised);
+  s->g_irqstat = 0;
+  isa8888_tick(br);
+  isa8888_tick(br);
   {
     isa8888_stats a, b;
     int k;
@@ -824,6 +874,143 @@ static void test_gus_pio_fast(void) {
   CHECK(violations(s) == 0, "rule violations");
   free(s);
 }
+/* Patch loads: any size up to 64 KB, any DRAM address, banks and the 1 MB
+   wrap, 8- and 16-bit data: PIO lands exactly where DDMA would. */
+static void test_gus_pio_sizes(void) {
+  static const uint32_t sizes[] = { 1, 2, 3, 511, 4097, 32768, 65536 };
+  static const uint32_t drams[] = { 0x00000, 0x3FFF0, 0x7FF00, 0xFFF80 };
+  static const uint8_t kicks[] = { 0x21, 0xC1 };
+  sim *s = (sim *)malloc(sizeof(sim));
+  unsigned si, di, ki, wd, wp, bad = 0, runs = 0;
+  printf("GUS PIO sizes and DRAM banks\n");
+  for (si = 0; si < sizeof(sizes) / sizeof(sizes[0]); ++si)
+    for (di = 0; di < sizeof(drams) / sizeof(drams[0]); ++di)
+      for (ki = 0; ki < sizeof(kicks); ++ki) {
+        uint32_t phys = sizes[si] == 65536 ? 0x30000 : 0x3F000;
+        uint8_t *d = upload_once(s, 0, kicks[ki], phys, sizes[si], drams[di], &wd);
+        uint8_t *p = upload_once(s, 1, kicks[ki], phys, sizes[si], drams[di], &wp);
+        runs++;
+        if (memcmp(d, p, 0x100000) != 0) {
+          bad++;
+          printf("  mismatch: %u bytes to %05X kick %02X\n", (unsigned)sizes[si],
+                 (unsigned)drams[di], kicks[ki]);
+        }
+        if (sizes[si] == 65536 && di == 1 && ki == 0)
+          printf("  64 KB upload: %u port writes\n", wp);
+        free(d);
+        free(p);
+      }
+  CHECK(bad == 0, "%u of %u size/address/kick cases differ from ddma", bad, runs);
+  CHECK(violations(s) == 0, "rule violations");
+  free(s);
+}
+/* Music + SFX: high-bank patch loads, guest pokes/peeks with their own
+   43h/44h, and ring uploads interleaved; the ring in card DRAM must always be
+   what the game uploaded.  Plus verify and no-skip modes. */
+static void ring_upload(isa8888_bridge *br, sim *s, uint32_t slot, uint8_t seed) {
+  uint32_t i, dram = slot * 0x200u, phys = 0x50000;
+  unsigned w;
+  for (i = 0; i < 512; ++i)
+    s->ram[phys + i] = (uint8_t)(seed + (i & 7) * 3);
+  guest_w16(br, 0x42, (uint16_t)(dram >> 4));
+  (void)pio_upload(br, s, phys, 512, 0xA9, &w);
+  CHECK(dram_matches(s, phys, 512, dram, 0xA9), "ring slot %u seed %02X in DRAM", (unsigned)slot, seed);
+}
+
+static void test_gus_music_mix(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  unsigned mode, step, w;
+  uint32_t i;
+  printf("GUS PIO ring vs patch loads, pokes, verify\n");
+  for (mode = 0; mode < 3; ++mode) { /* 0 skip, 1 no skip, 2 verify */
+    isa8888_stats st;
+    make_pio = 1;
+    make_noskip = mode == 1;
+    make_verify = mode == 2;
+    br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+    make_pio = 0;
+    make_noskip = make_verify = 0;
+    for (step = 0; step < 48; ++step) {
+      uint32_t slot = step % 16u;
+      ring_upload(br, s, slot, (uint8_t)(step / 3u)); /* data repeats now and then */
+      if (step % 5 == 1) { /* a patch chunk in a high bank, 16-bit data */
+        uint32_t dram = 0x20000u + step * 0x3000u;
+        for (i = 0; i < 3000; ++i)
+          s->ram[0x60000 + i] = (uint8_t)(i * 5 + step);
+        guest_w16(br, 0x42, (uint16_t)(dram >> 4));
+        (void)pio_upload(br, s, 0x60000, 3000, 0xC1, &w);
+        CHECK(dram_matches(s, 0x60000, 3000, dram, 0xC1), "patch at %05X", (unsigned)dram);
+      }
+      if (step % 7 == 3) { /* the guest pokes and peeks a ring byte itself */
+        uint32_t a = slot * 0x200u + 17u;
+        guest_w16(br, 0x43, (uint16_t)a);
+        guest_w16(br, 0x44, 0x0000);
+        isa8888_io_write(br, 0x347, 0x5A);
+        CHECK(isa8888_io_read(br, 0x347) == 0x5A, "guest peek sees its poke");
+        guest_w16(br, 0x43, 0x0000);
+        guest_w16(br, 0x44, 0x0F00); /* and leaves 44h in bank 15 */
+      }
+    }
+    isa8888_get_stats(br, &st);
+    CHECK(st.pio_verify_bad == 0, "mode %u: no verify mismatches (%u)", mode, st.pio_verify_bad);
+    if (mode == 2) { /* corrupt the card behind the bridge: verify must see it */
+      for (i = 0; i < 512; ++i)
+        s->gdram[0x200u * 3u + i] ^= 0xFF;
+      for (i = 0; i < 512; ++i) /* slot 3 last got step 35's data: skipped */
+        s->ram[0x50000 + i] = (uint8_t)(35 / 3 + (i & 7) * 3);
+      guest_w16(br, 0x42, (uint16_t)((0x200u * 3u) >> 4));
+      (void)pio_upload(br, s, 0x50000, 512, 0xA9, &w);
+      isa8888_get_stats(br, &st);
+      CHECK(st.pio_verify_bad == 3, "verify catches a stale ring (%u)", st.pio_verify_bad);
+    }
+    if (mode == 1) {
+      ring_upload(br, s, 3, (uint8_t)(47 / 3));
+      isa8888_get_stats(br, &st);
+      CHECK(st.pio_written == st.pio_bytes, "no skip: every byte written (%u of %u)",
+            (unsigned)st.pio_written, (unsigned)st.pio_bytes);
+    }
+    isa8888_destroy(br);
+  }
+  CHECK(violations(s) == 0, "rule violations");
+  free(s);
+}
+/* Voice register writes are kept apart in real time; nothing else waits. */
+static void test_gus_reg_gap(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  uint64_t t0;
+  printf("GUS voice register write gap\n");
+  make_gap = 100;
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  make_gap = 0;
+  isa8888_io_write(br, 0x342, 7);    /* voice 7 */
+  isa8888_io_write(br, 0x343, 0x00); /* voice control */
+  t0 = s->now;
+  isa8888_io_write(br, 0x345, 0x03); /* stop */
+  isa8888_io_write(br, 0x345, 0x03); /* the double write: must wait */
+  isa8888_get_stats(br, &st);
+  CHECK(st.gap_waits == 1 && s->now - t0 >= 100, "second stop waited (%u waits, %u us)",
+        st.gap_waits, (unsigned)(s->now - t0));
+  sim_step(s, 500);
+  isa8888_io_write(br, 0x343, 0x0D);  /* long after: no wait */
+  isa8888_get_stats(br, &st);
+  CHECK(st.gap_waits == 1, "no wait when the gap already passed");
+  isa8888_io_write(br, 0x345, 0x40);  /* ramp control: voice reg */
+  isa8888_io_write(br, 0x342, 8);     /* voice select right after: waits */
+  isa8888_get_stats(br, &st);
+  CHECK(st.gap_waits == 2, "voice select after a voice write waits (%u)", st.gap_waits);
+  isa8888_io_write(br, 0x343, 0x44);  /* global regs: no gap after them */
+  isa8888_io_write(br, 0x345, 0x00);
+  isa8888_io_write(br, 0x343, 0x43);
+  isa8888_io_write(br, 0x344, 0x00);
+  isa8888_io_write(br, 0x246, 0x00);  /* other ports never wait */
+  isa8888_get_stats(br, &st);
+  CHECK(st.gap_waits == 2, "global register writes do not wait (%u)", st.gap_waits);
+  isa8888_destroy(br);
+  free(s);
+}
 static void test_sb_single(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
@@ -1003,6 +1190,9 @@ int main(void) {
   test_gus_kick_order();
   test_gus_pio();
   test_gus_pio_fast();
+  test_gus_pio_sizes();
+  test_gus_music_mix();
+  test_gus_reg_gap();
   test_sb_single();
   test_sb_autoinit();
   test_refuse_channel();

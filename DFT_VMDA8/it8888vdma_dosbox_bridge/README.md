@@ -180,6 +180,8 @@ committed to disk one by one (that cost about 6 ms each). When the bridge is
 destroyed (DOSBox-X exit or reset) it stops all 32 voices and leaves the GF1 in
 reset, as it8888ctl gus-voice-stop and gus-enable-dac do.
 
+**GUS music (`dev_gus_doom.ps1 -Music`).** Doom plays music on the GUS itself and loads instrument patches from `%ULTRADIR%\MIDI\*.PAT` at startup. Put a Gravis patch set in `isa8888-test\doom\ULTRASND\MIDI` (plus `ULTRASND.INI` if the set has one); the script writes `DOOMGUSM.CFG` (sfx and music device 5 = GUS), sets `ULTRADIR=C:\ULTRASND` and refuses to start without patches. The patch load goes through the PIO path: at the measured ~13 us per byte, about 7 s per 512 KB, with the DOSBox-X window frozen meanwhile; uploads over 4 KB get a `large upload` trace line before and after. Voice (wave/ramp) and timer IRQs are polled; a guest read of reg 8Fh or write of reg 45h acknowledges them, so one still pending at the next poll is raised again.
+
 DDMA history: 512-byte uploads every ~7 ms locked the PC on the 17th cycle
 with a 10 ms TC poll, and on the 2nd with a 1 ms poll and a clean finish
 (driver: cfg04=02800007, no retries, no overflow bits); the lock is inside the
@@ -190,7 +192,14 @@ next arm. Traces: `isa8888-test\trace-lock1.txt`, `trace-lock2.txt`.
 starved DOSBox-X with `cycles=max`), `trace file` (every bridge message,
 committed to disk line by line so it survives a hard freeze, except the
 per-upload lines). GUS: `gus upload` (`pio`/`ddma`), `gus pio word` (on),
-`gus pass latches` (off), `gus dma max uploads` (0 = no limit). DDMA only:
+`gus pass latches` (off), `gus dma max uploads` (0 = no limit),
+`gus reg write gap us` (100: after the game writes a voice register 00h-0Dh,
+its next GF1 register write waits until this much real time has passed; the
+PicoGUS misses voice stops written in a burst, which left music notes droning
+in attract mode; 0 = off), `gus pio skip` (on; script `-NoSkip` writes every
+byte), `gus pio verify` (off; script `-Verify` reads 3 bytes of each upload
+of 512 bytes or less back and warns on a mismatch), `gus irq trace` (off;
+script `-IrqTrace`). DDMA only:
 `ddma rate` (default 120000 bytes/s), `gus dma poll ms` (1),
 `gus min dma gap ms` (2), `gus raw kick` (off: the kick goes out with the rate
 bits and DMA IRQ enable cleared, as the proven tool sends it).
