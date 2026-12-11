@@ -355,7 +355,7 @@ static void h_log(void *c, int level, const char *msg) {
 
 static uint32_t make_max_uploads; /* set before make() for one test */
 static int make_pio;              /* 1: gus upload = pio (the default) */
-static int make_pio_word;         /* 1: gus pio word */
+static int make_pio_word = -1;    /* 0/1: gus pio word; -1: the default */
 
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config cfg;
@@ -369,7 +369,8 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
     return NULL;
   cfg.dma_max_uploads = make_max_uploads;
   cfg.gus_upload_ddma = !make_pio;
-  cfg.gus_pio_word = make_pio_word;
+  if (make_pio_word >= 0)
+    cfg.gus_pio_word = make_pio_word;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
   be.port_read = b_port_read;
@@ -768,17 +769,22 @@ static int dram_matches(const sim *s, uint32_t phys, uint32_t n, uint32_t dram, 
 }
 
 static void test_gus_pio_fast(void) {
+  isa8888_config dc;
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br;
   unsigned w, written, word;
   uint32_t i, phys = 0x50000, dram = 0x00420;
   printf("GUS PIO skip/invalidate\n");
+  isa8888_config_defaults(&dc, ISA8888_CARD_GUS);
+  CHECK(dc.gus_pio_word == 1, "gus pio word is on by default");
+  isa8888_config_defaults(&dc, ISA8888_CARD_SB);
+  CHECK(dc.gus_pio_word == 0, "and off for other cards");
   for (word = 0; word < 2; ++word) {
     make_pio = 1;
     make_pio_word = (int)word;
     br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
     make_pio = 0;
-    make_pio_word = 0;
+    make_pio_word = -1;
     for (i = 0; i < 512; ++i)
       s->ram[phys + i] = (uint8_t)(i * 13 + 1);
     guest_w16(br, 0x42, (uint16_t)(dram >> 4));

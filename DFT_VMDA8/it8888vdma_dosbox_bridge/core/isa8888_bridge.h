@@ -86,7 +86,8 @@ typedef struct isa8888_config {
   int gus_upload_ddma;
   /* GUS PIO: set the DRAM address with one 16-bit write to base+104h (the
      IT8888 splits it into 104h then 105h for the 8-bit card) instead of two
-     byte writes.  Needs backend port_write16. */
+     byte writes.  Needs backend port_write16.  Default on for GUS (proven on
+     hardware 2026-12-11). */
   int gus_pio_word;
 
   /* SB streaming */

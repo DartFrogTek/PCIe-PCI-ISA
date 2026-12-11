@@ -1165,6 +1165,7 @@ void isa8888_config_defaults(isa8888_config *cfg, int card) {
     cfg->base = 0x240;
     cfg->irq = 5;
     cfg->dma = 1;
+    cfg->gus_pio_word = 1; /* proven 2026-12-11: 96% speed, clean sound */
   } else if (card == ISA8888_CARD_SB) {
     cfg->base = 0x220;
     cfg->irq = 5;

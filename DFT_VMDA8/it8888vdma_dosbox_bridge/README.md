@@ -12,35 +12,48 @@ gus-ddma-tone-test` proved on 2026-12-01. **No driver change is needed.**
 
 | Piece | State |
 |---|---|
-| Bridge core (`core/isa8888_bridge.c`) | Written. Passes `tests/run_tests.sh` against a simulated IT8888 + GF1 + SB DSP, clean under ASan/UBSan. |
-| Windows backend (`core/isa8888_backend_win32.c`) | Written. Compiles with MinGW-w64. **Not yet run against the driver.** |
-| DOSBox-X glue (`dosbox-x/isa8888.cpp`) | Written. Compiles and links in a full DOSBox-X v2024.03.01 build (Linux, where it reports that it needs Windows). **Not yet run on the ISA8888 machine.** |
+| Bridge core (`core/isa8888_bridge.c`) | Passes `tests/test_bridge.c` against a simulated IT8888 + GF1 + SB DSP. |
+| Windows backend (`core/isa8888_backend_win32.c`) | Runs against the it8888vdma driver (VS2022 build). |
+| DOSBox-X glue (`dosbox-x/isa8888.cpp`) | Built into DOSBox-X (VS2022, Release SDL2 x64) and run on the ISA8888 machine. |
 
-Nothing here has touched the real hardware yet. Follow [Bring-up order](#bring-up-order).
+**Proven on hardware, 2026-12-11 (GUS mode only):** shareware Doom runs on the
+PicoGUS in GUS mode with clean sound, uploads by PIO, no lock, clean shutdown.
+With 16-bit address writes (`gus pio word`, now the default): 91.7 s emulated
+in 95.2 s real (96% speed), 7,811 uploads, 6.7 ms and 873 port writes per
+512-byte upload, 4 us per port access. With byte address writes: 246 s real,
+19,411 uploads, 9.5 ms and 1,317 port writes per upload, 63% speed.
+
+**Unsupported for now:** SB mode (it locked the PC four times on 2026-12-11)
+and GUS uploads by DDMA (`gus upload = ddma` locked the PC on the 17th and on
+the 2nd back-to-back upload).
+
+**IRQs are always polled.** On the rev 00 board the IT8888's SERIRQ pin only
+has its pull-up, and the PCI INTA#-INTD# pins are not connected (checked in
+`ISA8888_KiCAD\ISA8888.kicad_pcb`), so no card IRQ can reach the host.
 
 ## What works, by card type
 
 `card = generic` passes ports through and nothing else. Enough for AdLib/OPL
 music, MPU-401 output, and card setup tools such as `pgusinit`.
 
-`card = gus` (PicoGUS in GUS mode, or a real GUS):
+`card = gus` (PicoGUS in GUS mode, or a real GUS), the proven profile:
 
 - All GF1 ports go to the card, so voices, DRAM pokes and timers work as PIO.
-- **DMA sample upload** (GF1 reg 41h bit 0): when the game writes the kick, the
-  bridge runs the proven sequence to completion before the write returns:
-  copy guest RAM to the host buffer, `DDMA_ARM` + `DDMA_START`, forward the kick,
-  sleep for the expected transfer time, poll reg 41h bit 6 over ISA I/O,
-  `DDMA_FINISH`. The emulator is stalled for the transfer (about 10 ms per KB at
-  the measured 110 KB/s), so nothing else reaches the bridge meanwhile.
-  The bridge's poll consumes the card's TC flag, so TC (reg 41h bit 6) and the
-  DMA IRQ (status bit 7) are handed to the game from latches.
+- **DMA sample upload** (GF1 reg 41h bit 0), `gus upload = pio` (default): the
+  bridge copies the guest's buffer from emulated memory and writes it into GUS
+  DRAM itself, byte by byte with the address set per byte (as
+  `gus-known-good-selftest-safe` does), applying the GF1's MSB-invert
+  transforms. No DDMA is armed and bit 0 of reg 41h never reaches the card.
+  The guest gets TC (reg 41h bit 6), the 8237 at terminal count and, if asked
+  for, the DMA IRQ (status bit 7) from latches. The emulator is stalled for
+  the upload.
+- `gus upload = ddma` runs the old DDMA sequence (arm, kick, poll, finish).
+  Kept for investigation only: it locks the PC at Doom's upload rate.
 - **IRQ**: the status port (base+6) is polled every `status poll ms` (default 2)
-  of emulated time and the guest IRQ follows it. No INTx is needed, so the game's
-  IRQ latch write (base+0Bh) reaches the card as 'no IRQ' unless `gus real irq`
-  is on: where the IT8888 sends an ISA IRQ is unknown and the driver's ISR
-  claims its INTx unconditionally, a storm risk.
+  of emulated time and the guest IRQ follows it. The game's IRQ/DMA latch
+  writes (base+0Bh) stay in the bridge (`gus pass latches = false`).
 
-`card = sb` (PicoGUS in SB mode, or a real Sound Blaster):
+`card = sb` (PicoGUS in SB mode, or a real Sound Blaster): unsupported for now, it locked the PC four times on 2026-12-11. Kept for reference:
 
 - All DSP, mixer and OPL ports go to the card.
 - **8-bit DMA playback**: the bridge follows the DSP command stream (time
@@ -119,39 +132,68 @@ If the script cannot make its edits on a newer DOSBox-X, do them by hand:
 
 ## Run
 
-**GUS uploads default to PIO (`gus upload = pio`).** Real DDMA for GUS uploads (`gus upload = ddma`) hard-locked the PC at Doom's upload rate on 2026-12-11: 512-byte uploads every ~7 ms locked on the 17th cycle with a 10 ms TC poll, and on the 2nd cycle with a 1 ms poll and a clean finish (driver: cfg04=02800007, no retries, no overflow bits); the lock is inside the next arm. Traces: `isa8888-test\trace-lock1.txt`, `trace-lock2.txt`. In PIO mode the bridge writes the guest's buffer into GUS DRAM itself (address per byte, as gus-known-good-selftest-safe does; 1552 port writes per 512-byte upload, so ~30 ms at the measured 20 us per access) and never arms DDMA or sets reg 41h bit 0 on the card. The game's IRQ/DMA latch writes (base+0Bh) stay in the bridge (`gus pass latches`), and in ddma mode the card's kick has the rate bits and DMA IRQ enable cleared (`gus raw kick`).
+**Quick GUS Doom test:** double-click `dev_gus_doom.bat`. It elevates, runs the
+card setup only on the first run after each boot, starts DOSBox-X with
+`isa8888-test\gus-doom.conf`, a crash-safe trace and Doom, keeps old
+traces/logs, and copies a report to the clipboard (also
+`isa8888-test\last-report.txt`): uploads, time per upload, emulated vs real
+seconds and the speed percentage. Switches: `-NoPioWord` (byte DRAM address
+writes instead of the default 16-bit ones), `-Silence` (only quiet the card: stop all voices,
+GF1 reset), `-NoDoom`, `-SkipSetup`, `-DryRun`, `-Upload ddma` (locks the PC;
+stops after 8 uploads unless `-MaxUploads` says otherwise).
 
-**Quick GUS Doom test:** double-click `dev_gus_doom.bat`. It elevates, runs the card setup only on the first run after each boot, starts DOSBox-X with `gus-doom.conf`, a crash-safe trace and Doom (PIO uploads by default; `-Upload ddma` stops after 8 uploads unless `-MaxUploads` says otherwise), keeps old traces/logs, and copies a report to the clipboard (also `isa8888-test\last-report.txt`). `-DryRun` prints the commands only.
-
+By hand:
 
 1. Bind the IT8888 to the `it8888vdma` driver. The floppy driver
    (`dftfdc`) matches the same hardware ID and has a newer date, so pick
    "IT8888 PCI-to-ISA VDMA/DDMA Diagnostic Driver" by hand in Device Manager
    (Update driver > Browse > Let me pick).
-2. **Once per boot**, elevated, from `..\it8888vdma_win10_predosbox`:
-   `it8888ctl init`, `it8888ctl bridge-iowin 0 28 3 0x8000 0x8fff`,
-   `it8888ctl bridge-iowin 3 0 0 0x8000 0x8fff`. **Never twice in one boot**
-   (see Open hardware questions).
-3. Put the card in the mode you want (`pgusinit`, or the PicoGUS control port
-   mapped with `cfgwrite 0x60 4 0xe20081d0`).
-4. Elevated PowerShell: `.\start_isa8888.ps1 -Card gus` (or `sb`). It does not
-   run init or bridge-iowin; it checks `info` (stops if cmd/status reads
-   FFFFFFFF) and writes the decode windows only. Close `it8888ctl` afterwards.
-5. Add a block from `dosbox-x/isa8888.conf.example` to `dosbox-x.conf` and turn
-   off the emulated device on the same ports.
-6. Start DOSBox-X. The log shows the port mapping, for example
-   `ISA8888: guest ports 388-38B -> real 8788-878B`, and on exit a line of
-   counters (port reads/writes, DDMA transfers, IRQs, watchdog finishes).
-7. In the guest set `ULTRASND=240,1,1,5,5` or `BLASTER=A220 I5 D1 T3` to match.
+2. **Once per boot**, elevated, from `..\it8888vdma_win10_predosbox\dist\Debug_x64`:
+   ```
+   it8888ctl init
+   it8888ctl bridge-iowin 0 28 3 0x8000 0x8fff
+   it8888ctl bridge-iowin 3 0 0 0x8000 0x8fff
+   it8888ctl cfgwrite 0x5C 4 0xe3008340
+   it8888ctl cfgwrite 0x60 4 0xe4008240
+   it8888ctl in 0x8246 1
+   ```
+   The last line must not read FFh. Use `e4008240` (16 ports, 240h-24Fh), not
+   the old `e2008240` (4 ports): with `e2`, the status port 8246h is outside the
+   window and every access to it takes about 1.5 ms. A second init/bridge-iowin
+   in the same boot froze the PC once.
+3. In DOSBox-X: `[isa8888] enabled=true, card=gus, base=240, irq=5, dma=1`,
+   the emulated GUS off, and `ULTRASND=240,1,1,5,5` in the guest (see
+   `isa8888-test\gus-doom.conf`).
+4. The log shows the port mapping and on exit the counters, the PIO totals and
+   the port access time (7 us average on 2026-12-11).
+5. If the card keeps looping a sound after a crash: `dev_gus_doom.ps1 -Silence`,
+   or `it8888ctl out 0x8343 1 0x4C` then `it8888ctl out 0x8345 1 0x00`.
+
+PIO details: the bridge keeps a copy of every GUS DRAM byte it has written
+(1 MB plus a valid bit per byte) and skips bytes the card already holds (15%
+in the Doom run); a guest write to base+107h forgets that byte, a GF1 reset
+(reg 4Ch bit 0 clear) forgets all of it. A changed byte costs 3 port writes
+(104h, 105h: the GF1 only acts on a 16-bit register when 105h is written; then
+107h), or 2 with `gus pio word = true` (the default; the IT8888 splits the
+16-bit write to 104h into 104h then 105h, proven on 2026-12-11). Per-upload trace lines are not
+committed to disk one by one (that cost about 6 ms each). When the bridge is
+destroyed (DOSBox-X exit or reset) it stops all 32 voices and leaves the GF1 in
+reset, as it8888ctl gus-voice-stop and gus-enable-dac do.
+
+DDMA history: 512-byte uploads every ~7 ms locked the PC on the 17th cycle
+with a 10 ms TC poll, and on the 2nd with a 1 ms poll and a clean finish
+(driver: cfg04=02800007, no retries, no overflow bits); the lock is inside the
+next arm. Traces: `isa8888-test\trace-lock1.txt`, `trace-lock2.txt`.
 
 `[isa8888]` settings: `enabled`, `card` (`generic`/`gus`/`sb`), `base`, `irq`,
-`dma`, `ports`, `alias` (default `8000`), `ddma rate` (bytes/s, default
-130000: a GUS upload is left alone until it would end at this rate, then reg 41h
-is polled every 10 ms, so keep it above the real 110-120 KB/s), `status poll ms`
-(default 2; 1 starved DOSBox-X with `cycles=max`), `gus real irq` (default off),
-`trace file` (every bridge message and DMA step, committed to disk line by line so
-it survives a hard freeze). On exit the log also shows port access time; 20 us
-average was measured on 2026-12-11.
+`dma`, `ports`, `alias` (default `8000`), `status poll ms` (default 2; 1
+starved DOSBox-X with `cycles=max`), `trace file` (every bridge message,
+committed to disk line by line so it survives a hard freeze, except the
+per-upload lines). GUS: `gus upload` (`pio`/`ddma`), `gus pio word` (on),
+`gus pass latches` (off), `gus dma max uploads` (0 = no limit). DDMA only:
+`ddma rate` (default 120000 bytes/s), `gus dma poll ms` (1),
+`gus min dma gap ms` (2), `gus raw kick` (off: the kick goes out with the rate
+bits and DMA IRQ enable cleared, as the proven tool sends it).
 
 `ports` is a hex list of guest ranges. Each range goes to guest port + `alias`,
 or to an explicit real port after `:`: `388-38b:8788` sends 388h-38Bh to real
@@ -162,21 +204,11 @@ lands there; that is why OPL cannot use the plain 8000h alias.
 
 ## Bring-up order
 
-Each step only adds one unproven thing. Stop at the first surprise.
-
-1. **OPL only** (`card = generic`, `ports = 388-38b:8788`, PicoGUS in SB/AdLib
-   mode). Any game with AdLib music. Proves the backend, the port mapping and
-   the IOCTL rate. No DMA, no IRQ.
-2. **GUS PIO** (`card = gus`, `dma = -1`). `ULTRINIT`, then a player that pokes
-   samples without DMA. Proves GF1 passthrough and the polled IRQ.
-3. **GUS DMA upload** (`dma = 1`). This is `gus-ddma-tone-test` driven by a
-   game: same IOCTLs, same order, same waits. Expect a short stall per sample
-   while loading.
-4. **SB single cycle** (`card = sb`): a game with plain `14h` effects. New on
-   hardware here: guest I/O (OPL music, 2xEh acknowledge) reaching the card
-   *while a DDMA transfer is running*.
-5. **SB auto-init**: Doom or a mod player. New here: masking a channel in the
-   middle of a transfer once per segment.
+1. **GUS PIO, no DMA** (`gus-pio.conf`): proven 2026-12-11.
+2. **GUS uploads by PIO** (`gus-doom.conf`, Doom): proven 2026-12-11.
+3. **16-bit address writes** (`gus pio word`): proven 2026-12-11, 96% speed.
+4. Next, if busy scenes still lag: a block DRAM write call in the driver.
+5. GUS DDMA uploads and SB mode: unsupported, both lock the PC.
 
 ## Open hardware questions
 
@@ -209,11 +241,11 @@ Each step only adds one unproven thing. Stop at the first surprise.
   firmware string read through it). Cause not known: the registers may not
   read back through this path, or the IT8888 had stopped answering config
   space. `start_isa8888.ps1` now checks `info` first.
-- **Window size code.** The low bits of the top byte of a decode window look
-  like a size code: `e2` = 4 ports, `e3` = 8, `e4` = 16, judging by
-  `applydefs.ps1` (220h `e4`, 330h `e3`, 388h `e2`). Then the proven GUS
-  value `e2008240` covers only 240h-243h, and the GUS profile, which polls
-  base+6, probably needs `e4008240`. Unverified.
+- **Window size code.** The low bits of the top byte of a decode window are a
+  size code: `e2` = 4 ports, `e3` = 8, `e4` = 16 (as in `applydefs.ps1`: 220h
+  `e4`, 330h `e3`, 388h `e2`). Confirmed for GUS on 2026-12-11: with
+  `e2008240` the status port 8246h is outside the window; `e4008240` is the
+  value to use.
 
 ## Tests
 
