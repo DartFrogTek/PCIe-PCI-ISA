@@ -54,6 +54,13 @@ typedef struct sim {
   unsigned v_kick_unarmed; /* GF1 41h bit 0 written with no channel armed */
   unsigned g_kicks;        /* GF1 41h writes with bit 0 set */
   int arm_fail;            /* make the next arm fail */
+  /* GF1 DRAM as addressed by the card (DDMA lands at reg 42h << 4, PIO
+     pokes at 44h:43h) */
+  uint8_t gdram[0x100000];
+  uint16_t g_r42, g_r43, g_r44;
+  unsigned g_resets;  /* reg 4Ch written with 00h */
+  unsigned word_writes;
+  unsigned g_stops;   /* voice reg 00h written with 03h */
   uint64_t g_tc_at;   /* when the GF1 reached TC (0 = not yet) */
   uint64_t max_tc_gap; /* longest TC -> finish time, us */
   uint64_t last_finish_at, min_finish_to_arm; /* us */
@@ -93,8 +100,13 @@ static void sim_gus_advance(sim *s) {
     uint32_t rem = s->count - s->pos;
     if (n >= rem && !s->g_tc_at) /* exact moment the last byte went over */
       s->g_tc_at = s->now - dt + ((uint64_t)rem * 1000000u + DDMA_SIM_RATE - 1) / DDMA_SIM_RATE;
-    while (n-- && s->pos < s->count)
+    while (n-- && s->pos < s->count) {
+      uint8_t v = s->hbuf[s->pos];
+      if ((s->g_ctrl & 0x80) && (!(s->g_ctrl & 0x40) || (s->pos & 1)))
+        v ^= 0x80; /* GF1 DMA data transform */
+      s->gdram[(((uint32_t)s->g_r42 << 4) + s->pos) & 0xFFFFFu] = v;
       s->dram[s->dram_n++] = s->hbuf[s->pos++];
+    }
     if (s->pos >= s->count) {
       s->g_dma_active = 0;
       s->g_tc = 1;
@@ -217,6 +229,19 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
   s->last_wval = val;
   sim_advance(s);
   if (s->card == ISA8888_CARD_GUS) {
+    if (p == 0x344 || p == 0x345) {
+      uint16_t *r = s->g_reg == 0x42 ? &s->g_r42 : s->g_reg == 0x43 ? &s->g_r43
+                  : s->g_reg == 0x44 ? &s->g_r44 : NULL;
+      if (r)
+        *r = p == 0x344 ? (uint16_t)((*r & 0xFF00u) | val)
+                        : (uint16_t)((*r & 0x00FFu) | ((uint16_t)val << 8));
+    }
+    if (p == 0x345 && s->g_reg == 0x4C && val == 0x00)
+      s->g_resets++;
+    if (p == 0x345 && s->g_reg == 0x00 && val == 0x03)
+      s->g_stops++;
+    if (p == 0x347)
+      s->gdram[(((uint32_t)(s->g_r44 >> 8) << 16) | s->g_r43) & 0xFFFFFu] = val;
     if (p == 0x343)
       s->g_reg = val;
     else if (p == 0x345 && s->g_reg == 0x41) {
@@ -249,6 +274,13 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
     }
   }
   return 0;
+}
+
+/* A 16-bit I/O write to the 8-bit card: the bridge splits it, low first. */
+static int b_port_write16(void *c, uint16_t port, uint16_t val) {
+  ((sim *)c)->word_writes++;
+  b_port_write(c, port, (uint8_t)val);
+  return b_port_write(c, (uint16_t)(port + 1), (uint8_t)(val >> 8));
 }
 
 static uint32_t b_dma_buf_size(void *c) { (void)c; return 65536; }
@@ -322,6 +354,8 @@ static void h_log(void *c, int level, const char *msg) {
 }
 
 static uint32_t make_max_uploads; /* set before make() for one test */
+static int make_pio;              /* 1: gus upload = pio (the default) */
+static int make_pio_word;         /* 1: gus pio word */
 
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config cfg;
@@ -334,10 +368,13 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   if (isa8888_config_parse_ports(&cfg, ports, ALIAS) != 0)
     return NULL;
   cfg.dma_max_uploads = make_max_uploads;
+  cfg.gus_upload_ddma = !make_pio;
+  cfg.gus_pio_word = make_pio_word;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
   be.port_read = b_port_read;
   be.port_write = b_port_write;
+  be.port_write16 = b_port_write16;
   be.dma_buf_size = b_dma_buf_size;
   be.dma_write = b_dma_write;
   be.ddma_arm_start = b_arm;
@@ -484,13 +521,13 @@ static void test_gus(void) {
   isa8888_io_write(br, 0x343, 0x41);
   CHECK(isa8888_io_read(br, 0x345) & 0x40, "polled TC visible");
 
-  /* IRQ latch: the card is told 'no IRQ line'; the DMA latch passes */
+  /* IRQ/DMA latches stay in the bridge: the card keeps its own setup */
   isa8888_io_write(br, 0x240, 0x4B); /* mixctl: select IRQ latch */
-  isa8888_io_write(br, 0x24B, 0x45); /* IRQ 5 (code 5) + combine */
-  CHECK(s->last_port == 0x824B && s->last_wval == 0x40, "IRQ latch sent as 40 (%02X)", s->last_wval);
+  isa8888_io_write(br, 0x24B, 0x45);
+  CHECK(s->last_port == 0x8240, "IRQ latch not sent to the card (%04X)", s->last_port);
   isa8888_io_write(br, 0x240, 0x0B); /* mixctl: select DMA latch */
   isa8888_io_write(br, 0x24B, 0x01);
-  CHECK(s->last_wval == 0x01, "DMA latch passed through (%02X)", s->last_wval);
+  CHECK(s->last_port == 0x8240, "DMA latch not sent to the card (%04X)", s->last_port);
 
   /* 3. status-port IRQs (voices, timers) come from the tick */
   s->g_irqstat = 0x04;
@@ -629,6 +666,156 @@ static void test_gus_kick_order(void) {
   CHECK(guest_sees_tc(br), "upload limit: guest gets TC");
   CHECK(violations(s) == 0, "rule violations");
   isa8888_destroy(br);
+  free(s);
+}
+/* gus upload = pio: same DRAM as a DDMA upload, and nothing DMA-ish on the
+   hardware. */
+static void guest_w16(isa8888_bridge *br, uint8_t reg, uint16_t v) {
+  isa8888_io_write(br, 0x343, reg);
+  isa8888_io_write(br, 0x344, (uint8_t)v);
+  isa8888_io_write(br, 0x345, (uint8_t)(v >> 8));
+}
+
+static uint8_t *upload_once(sim *s, int pio, uint8_t kick, uint32_t phys,
+                            uint32_t n, uint32_t dram, unsigned *writes) {
+  isa8888_bridge *br;
+  isa8888_stats a, b;
+  uint32_t i;
+  uint8_t *copy = (uint8_t *)malloc(0x100000);
+  make_pio = pio;
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  make_pio = 0;
+  for (i = 0; i < 0x40000; ++i)
+    s->ram[0x30000 + (i & 0xFFFF)] = (uint8_t)(i * 7 + 3);
+  guest_w16(br, 0x43, 0x1234); /* the guest's own DRAM address */
+  guest_w16(br, 0x44, 0x0500);
+  guest_w16(br, 0x42, (uint16_t)(dram >> 4));
+  program_8237(s, phys, n, 0);
+  s->dma.masked = 1;
+  isa8888_get_stats(br, &a);
+  gus_kick(br, kick);
+  isa8888_io_write(br, 0x343, 0x4B); /* guest moves on, then unmasks */
+  s->dma.masked = 0;
+  isa8888_dma_mask_event(br, 1, 0);
+  isa8888_get_stats(br, &b);
+  *writes = (unsigned)(b.port_writes - a.port_writes);
+  if (pio) {
+    CHECK(s->arms == 0 && s->finishes == 0 && s->g_kicks == 0,
+          "pio %02X: no arm/finish/kick bit (%u/%u/%u)", kick, s->arms, s->finishes, s->g_kicks);
+    CHECK(s->g_r43 == 0x1234 && s->g_r44 == 0x0500 && s->g_reg == 0x4B,
+          "pio %02X: guest DRAM address and register selection restored", kick);
+    CHECK((s->g_ctrl & 0x01) == 0 && s->g_ctrl == (uint8_t)(kick & ~1),
+          "pio %02X: card's 41h is the guest value minus bit 0 (%02X)", kick, s->g_ctrl);
+  }
+  CHECK(guest_sees_tc(br), "%s %02X: guest gets TC", pio ? "pio" : "ddma", kick);
+  CHECK(s->dma.tc && s->dma.cur_count == 0xFFFF, "%s %02X: 8237 at TC", pio ? "pio" : "ddma", kick);
+  memcpy(copy, s->gdram, 0x100000);
+  isa8888_destroy(br);
+  return copy;
+}
+
+static void test_gus_pio(void) {
+  static const uint8_t kicks[] = { 0x01, 0x21, 0xA9, 0x41, 0xC1 };
+  sim *s = (sim *)malloc(sizeof(sim));
+  unsigned k, wd, wp;
+  printf("GUS PIO upload\n");
+  for (k = 0; k < sizeof(kicks); ++k) {
+    /* 512 bytes, as Doom does; then a wrap inside the 64 KB page crossing
+       a DRAM bank */
+    uint8_t *d = upload_once(s, 0, kicks[k], 0x3C000, 512, 0x10100, &wd);
+    uint8_t *p = upload_once(s, 1, kicks[k], 0x3C000, 512, 0x10100, &wp);
+    CHECK(memcmp(d, p, 0x100000) == 0, "kick %02X: pio DRAM == ddma DRAM", kicks[k]);
+    if (kicks[k] == 0xA9)
+      printf("  512-byte upload: %u port writes by pio, %u around ddma\n", wp, wd);
+    free(d);
+    free(p);
+    d = upload_once(s, 0, kicks[k], 0x3FF00, 512, 0x1FF00, &wd);
+    p = upload_once(s, 1, kicks[k], 0x3FF00, 512, 0x1FF00, &wp);
+    CHECK(memcmp(d, p, 0x100000) == 0, "kick %02X: page wrap + bank cross match", kicks[k]);
+    CHECK(p[0x1FF00] == (uint8_t)(s->ram[0x3FF00] ^ ((kicks[k] & 0x80) && !(kicks[k] & 0x40) ? 0x80 : 0)) &&
+          p[0x20000] == (uint8_t)(s->ram[0x30000] ^ ((kicks[k] & 0x80) && !(kicks[k] & 0x40) ? 0x80 : 0)),
+          "kick %02X: wrapped bytes in place", kicks[k]);
+    free(d);
+    free(p);
+  }
+  CHECK(violations(s) == 0, "rule violations");
+  free(s);
+}
+/* PIO speedups: skip unchanged DRAM bytes, invalidate on guest pokes and
+   reset, 3 (or 2 with word writes) port writes per changed byte; quiet card
+   on destroy. */
+static unsigned pio_upload(isa8888_bridge *br, sim *s, uint32_t phys, uint32_t n,
+                           uint8_t kick, unsigned *written) {
+  isa8888_stats a, b;
+  isa8888_get_stats(br, &a);
+  program_8237(s, phys, n, 0);
+  gus_kick(br, kick);
+  isa8888_get_stats(br, &b);
+  *written = (unsigned)(b.pio_written - a.pio_written);
+  return (unsigned)(b.port_writes - a.port_writes);
+}
+
+static int dram_matches(const sim *s, uint32_t phys, uint32_t n, uint32_t dram, uint8_t kick) {
+  uint32_t i;
+  for (i = 0; i < n; ++i) {
+    uint8_t v = s->ram[phys + i];
+    if ((kick & 0x80) && (!(kick & 0x40) || (i & 1)))
+      v ^= 0x80;
+    if (s->gdram[dram + i] != v)
+      return 0;
+  }
+  return 1;
+}
+
+static void test_gus_pio_fast(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  unsigned w, written, word;
+  uint32_t i, phys = 0x50000, dram = 0x00420;
+  printf("GUS PIO skip/invalidate\n");
+  for (word = 0; word < 2; ++word) {
+    make_pio = 1;
+    make_pio_word = (int)word;
+    br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+    make_pio = 0;
+    make_pio_word = 0;
+    for (i = 0; i < 512; ++i)
+      s->ram[phys + i] = (uint8_t)(i * 13 + 1);
+    guest_w16(br, 0x42, (uint16_t)(dram >> 4));
+    w = pio_upload(br, s, phys, 512, 0xA9, &written);
+    CHECK(written == 512 && w <= 512u * (word ? 2u : 3u) + 16u,
+          "word=%u: fresh 512 bytes: %u written, %u port writes", word, written, w);
+    printf("  word=%u: fresh 512-byte upload %u port writes (%u word writes)", word, w, s->word_writes);
+    w = pio_upload(br, s, phys, 512, 0xA9, &written);
+    printf(", same data again %u\n", w);
+    CHECK(written == 0 && w <= 4, "word=%u: unchanged upload: %u written, %u port writes", word, written, w);
+    for (i = 0; i < 512; i += 4)
+      s->ram[phys + i] ^= 0x55; /* a quarter changes */
+    w = pio_upload(br, s, phys, 512, 0xA9, &written);
+    CHECK(written == 128 && dram_matches(s, phys, 512, dram, 0xA9),
+          "word=%u: partial change: %u written, DRAM correct", word, written);
+    /* the guest pokes one byte itself: that byte is written again */
+    guest_w16(br, 0x43, (uint16_t)(dram + 10));
+    guest_w16(br, 0x44, 0x0000);
+    isa8888_io_write(br, 0x347, 0x00);
+    guest_w16(br, 0x42, (uint16_t)(dram >> 4));
+    w = pio_upload(br, s, phys, 512, 0xA9, &written);
+    CHECK(written == 1 && dram_matches(s, phys, 512, dram, 0xA9),
+          "word=%u: guest poke invalidates that byte (%u written)", word, written);
+    /* GF1 reset: everything is the guest's again */
+    isa8888_io_write(br, 0x343, 0x4C);
+    isa8888_io_write(br, 0x345, 0x00);
+    isa8888_io_write(br, 0x345, 0x07);
+    w = pio_upload(br, s, phys, 512, 0xA9, &written);
+    CHECK(written == 512, "word=%u: reset invalidates all (%u written)", word, written);
+    CHECK(s->arms == 0 && s->g_kicks == 0, "word=%u: still no DMA on the card", word);
+    s->g_resets = 0;
+    s->g_stops = 0;
+    isa8888_destroy(br);
+    CHECK(s->g_stops == 32 && s->g_resets == 1 && s->g_reg == 0x4C,
+          "word=%u: destroy stops 32 voices and resets the GF1 (%u/%u)", word, s->g_stops, s->g_resets);
+  }
+  CHECK(violations(s) == 0, "rule violations");
   free(s);
 }
 static void test_sb_single(void) {
@@ -808,6 +995,8 @@ int main(void) {
   test_port_syntax();
   test_gus();
   test_gus_kick_order();
+  test_gus_pio();
+  test_gus_pio_fast();
   test_sb_single();
   test_sb_autoinit();
   test_refuse_channel();

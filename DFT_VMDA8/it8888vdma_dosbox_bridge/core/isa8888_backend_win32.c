@@ -86,6 +86,17 @@ static int w_port_write(void *ctx, uint16_t port, uint8_t val) {
                                                                           : -1;
 }
 
+static int w_port_write16(void *ctx, uint16_t port, uint16_t val) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  IT8888_PORT_ACCESS in;
+  memset(&in, 0, sizeof(in));
+  in.Port = port;
+  in.Width = 2;
+  in.Value = val;
+  return dev_ioctl(c, IOCTL_IT8888_PORT_WRITE, &in, sizeof(in), NULL, 0) ? 0
+                                                                          : -1;
+}
+
 /* The IT8888 can only reach the first 16 MB (24-bit ISA DMA addresses). */
 static uint32_t w_dma_buf_size(void *ctx) {
   win32_ctx *c = (win32_ctx *)ctx;
@@ -244,6 +255,7 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   be->ctx = c;
   be->port_read = w_port_read;
   be->port_write = w_port_write;
+  be->port_write16 = w_port_write16;
   be->dma_buf_size = w_dma_buf_size;
   be->dma_write = w_dma_write;
   be->ddma_arm_start = w_ddma_arm_start;

@@ -98,19 +98,22 @@ static double wall_ms(void) {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-static void trace_line(const char *msg) {
+static void trace_line(const char *msg, bool commit = true) {
     if (!isa.trace) return;
     /* real ms since the bridge started, then emulated ms */
     fprintf(isa.trace, "%11.3f [emu %10.3f] %s\n", wall_ms() - isa.trace_t0,
             (double)PIC_FullIndex(), msg);
     fflush(isa.trace);
 #ifdef _WIN32
-    _commit(_fileno(isa.trace));
+    if (commit) _commit(_fileno(isa.trace));
 #endif
 }
 
 static void host_log(void *, int level, const char *msg) {
-    trace_line(msg);
+    /* Per-upload numbers come thousands of times a run and carry no hardware
+       risk: into the trace, but without the ~6 ms disk commit. */
+    trace_line(msg, level != ISA8888_LOG_STATS);
+    if (level == ISA8888_LOG_STATS) return;
     if (level == ISA8888_LOG_DEBUG)
         LOG(LOG_MISC, LOG_DEBUG)("ISA8888: %s", msg);
     else
@@ -176,6 +179,10 @@ static void isa8888_stop(void) {
                 (unsigned long long)st.port_reads, (unsigned long long)st.port_writes,
                 (unsigned)st.ddma_arms, (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts,
                 (unsigned)st.irqs_raised, (unsigned)isa8888_win32_watchdog_count(&isa.be));
+        if (st.pio_uploads)
+            LOG_MSG("ISA8888: %u GUS uploads by PIO (%llu bytes, %llu changed and written)",
+                    (unsigned)st.pio_uploads, (unsigned long long)st.pio_bytes,
+                    (unsigned long long)st.pio_written);
         {
             const unsigned long long n = st.port_reads + st.port_writes;
             LOG_MSG("ISA8888: port access time: %llu us total, %llu us average, %u us slowest",
@@ -216,7 +223,10 @@ static void isa8888_start(Section *sec) {
         const int poll = section->Get_int("status poll ms");
         isa.cfg.status_poll_ticks = poll > 0 ? (uint32_t)poll : 0;
     }
-    isa.cfg.gus_real_irq = section->Get_bool("gus real irq") ? 1 : 0;
+    isa.cfg.gus_pass_latches = section->Get_bool("gus pass latches") ? 1 : 0;
+    isa.cfg.gus_raw_kick = section->Get_bool("gus raw kick") ? 1 : 0;
+    isa.cfg.gus_pio_word = section->Get_bool("gus pio word") ? 1 : 0;
+    isa.cfg.gus_upload_ddma = std::string(section->Get_string("gus upload")) == "ddma" ? 1 : 0;
     {
         const int pm = section->Get_int("gus dma poll ms");
         const int gm = section->Get_int("gus min dma gap ms");
@@ -295,7 +305,8 @@ static void isa8888_start(Section *sec) {
     isa8888_hook_dma();
     TIMER_AddTickHandler(isa8888_tick_handler);
     isa.tick_added = true;
-    LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma);
+    LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
+            kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa.cfg.gus_upload_ddma ? ", uploads by DDMA" : ", uploads by PIO") : "");
 }
 
 static void ISA8888_ShutDown(Section * /*sec*/) { isa8888_stop(); }
@@ -353,7 +364,7 @@ void ISA8888_AddConfigSection(void) {
     Phex->Set_help("Added to a guest port to get the real port (the high alias window the\n"
                    "bridges forward to the IT8888; 8000 with the standard it8888ctl setup).");
 
-    Pint = secprop->Add_int("ddma rate", Property::Changeable::OnlyAtStart, 130000);
+    Pint = secprop->Add_int("ddma rate", Property::Changeable::OnlyAtStart, 120000);
     Pint->Set_help("DDMA throughput in bytes per second used to time GUS uploads. The bridge stays\n"
                    "off the ISA bus until an upload would end at this rate, then polls for TC every\n"
                    "10 ms. Keep it at or above the real rate (110-120 KB/s measured).");
@@ -368,10 +379,27 @@ void ISA8888_AddConfigSection(void) {
     Pint->Set_help("GUS: stop arming DDMA after this many uploads (0 = no limit). Later kicks get a fake TC\n"
                    "and no data, so a test can be bounded.");
 
-    Pbool = secprop->Add_bool("gus real irq", Property::Changeable::OnlyAtStart, false);
-    Pbool->Set_help("GUS: pass the game's IRQ selection (base+0Bh) to the card. Off (default): the\n"
-                    "card is told to use no IRQ line and the bridge polls its status port instead.");
+    {
+        const char *uploads[] = { "pio", "ddma", 0 };
+        Pstring = secprop->Add_string("gus upload", Property::Changeable::OnlyAtStart, "pio");
+        Pstring->Set_values(uploads);
+        Pstring->Set_help("How a GUS DMA upload reaches the card's DRAM:\n"
+                          "  pio   the CPU writes it byte by byte, no DDMA (default; slower, but never arms DMA)\n"
+                          "  ddma  real IT8888 DDMA (locked the PC at Doom's upload rate on 2026-12-11)");
+    }
 
+    Pbool = secprop->Add_bool("gus pio word", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("GUS PIO: set the DRAM address with one 16-bit write instead of two byte writes\n"
+                    "(2 instead of 3 driver calls per changed byte). Relies on the IT8888 splitting a\n"
+                    "16-bit I/O write for the 8-bit card; not yet tried on hardware.");
+
+    Pbool = secprop->Add_bool("gus pass latches", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("GUS: send the game's IRQ/DMA latch writes (base+0Bh) to the card. Off (default): the\n"
+                    "card keeps its own IRQ/DMA setup, as in the proven it8888ctl tests.");
+
+    Pbool = secprop->Add_bool("gus raw kick", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("GUS: send the game's DMA start value unchanged. Off (default): the DMA rate bits and\n"
+                    "DMA IRQ enable are cleared on the card (fastest rate, like the proven 01h kick).");
     Pstring = secprop->Add_string("trace file", Property::Changeable::OnlyAtStart, "");
     Pstring->Set_help("Write every bridge message and each DMA step to this file, flushed to disk\n"
                       "line by line, so it survives a hard freeze. Empty = off.");

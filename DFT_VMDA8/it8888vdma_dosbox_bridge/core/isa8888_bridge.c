@@ -73,6 +73,10 @@ struct isa8888_bridge {
   uint32_t gus_poll_phase; /* ticks since the last status-port read */
   uint64_t t_last_finish;  /* host us when the last DDMA finish returned (0 = none) */
   uint32_t gus_uploads;    /* GUS uploads armed so far */
+  uint16_t gus_r42, gus_r43, gus_r44; /* guest's DMA start / DRAM address regs */
+  uint8_t card41;           /* what the card's reg 41h holds, as far as we know */
+  uint8_t *dram_shadow;     /* PIO mode: GUS DRAM bytes the bridge wrote */
+  uint8_t *dram_valid;      /* bit per DRAM byte: shadow is current */
 
   /* SB */
   uint8_t dsp_cmd;
@@ -313,7 +317,12 @@ static void stream_read(isa8888_bridge *br, const stream_map *m, uint32_t s,
 #define GUS_IRQSTAT 0x006
 #define GUS_IRQDMA 0x00B /* IRQ latch if mixctl bit 6, else DMA latch */
 #define GUS_REGSEL 0x103
+#define GUS_DATALO 0x104
 #define GUS_DATAHI 0x105
+#define GUS_DRAM 0x107
+#define GUS_REG_DMAADDR 0x42
+#define GUS_REG_DRAMLO 0x43
+#define GUS_REG_DRAMHI 0x44
 #define GUS_REG_DMACTRL 0x41
 #define GUS_REG_RESET 0x4C
 
@@ -333,10 +342,20 @@ static void gus_update_irq(isa8888_bridge *br, uint8_t status) {
  * family.  Every other path sends the value with bit 0 cleared and hands the
  * guest a terminal count from the latches so it does not wait forever.
  */
+/* Write GF1 reg 41h without disturbing the guest's register selection. */
+static void gus_write_41(isa8888_bridge *br, uint8_t v) {
+  uint16_t sel = (uint16_t)(br->cfg.base + GUS_REGSEL);
+  if (br->gus_reg != GUS_REG_DMACTRL)
+    raw_write(br, sel, GUS_REG_DMACTRL);
+  raw_write(br, (uint16_t)(br->cfg.base + GUS_DATAHI), v);
+  br->card41 = v;
+  if (br->gus_reg != GUS_REG_DMACTRL)
+    raw_write(br, sel, br->gus_reg);
+}
+
 static void gus_skip(isa8888_bridge *br, uint8_t val, const char *why) {
-  uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
   br->gus_kick_pending = 0;
-  raw_write(br, data_port, (uint8_t)(val & ~0x01));
+  gus_write_41(br, (uint8_t)(val & ~0x01));
   br->stats.ddma_timeouts++;
   logf_(br, ISA8888_LOG_WARN,
         "GUS DMA %02X not started (%s): sent %02X, guest gets TC without data",
@@ -348,6 +367,107 @@ static void gus_skip(isa8888_bridge *br, uint8_t val, const char *why) {
   }
 }
 
+/*
+ * gus upload = pio: the DMA upload is done by the CPU, one byte at a time,
+ * the way gus-known-good-selftest-safe writes DRAM (address per byte: the
+ * set-once-and-stream path gave ramp garbage over this bridge).  No DDMA arm,
+ * and bit 0 of reg 41h never reaches the card.  The GF1's DMA data transforms
+ * are applied here: bit 7 inverts the MSB of every byte, or with bit 6
+ * (16-bit data) of every high (odd) byte.
+ */
+static void dram_invalidate(isa8888_bridge *br, uint32_t a) {
+  if (br->dram_valid)
+    br->dram_valid[(a & 0xFFFFFu) >> 3] &= (uint8_t)~(1u << (a & 7));
+}
+
+static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
+                           uint32_t guest_phys) {
+  uint16_t base = br->cfg.base;
+  uint16_t sel = (uint16_t)(base + GUS_REGSEL);
+  uint16_t lo = (uint16_t)(base + GUS_DATALO), hi = (uint16_t)(base + GUS_DATAHI);
+  uint32_t addr = ((uint32_t)br->gus_r42 << 4) & 0xFFFFFu, i, written = 0;
+  uint64_t t0 = br->be.now_us(br->be.ctx), w0 = br->stats.port_writes;
+  int cur_bank = -1, sel43 = 0, word = br->cfg.gus_pio_word && br->be.port_write16;
+  uint8_t want41 = (uint8_t)(kick & ~0x01);
+
+  for (i = 0; i < n; ++i) {
+    uint8_t v = br->scratch[i];
+    uint32_t a = (addr + i) & 0xFFFFFu;
+    if (kick & 0x80) {
+      if (!(kick & 0x40) || (i & 1))
+        v ^= 0x80;
+    }
+    /* Skip what the card already holds: our own earlier writes, never
+       invalidated by a guest poke or a GF1 reset since. */
+    if ((br->dram_valid[a >> 3] & (1u << (a & 7))) && br->dram_shadow[a] == v)
+      continue;
+    if ((int)(a >> 16) != cur_bank) {
+      raw_write(br, sel, GUS_REG_DRAMHI);
+      raw_write(br, lo, 0x00);
+      raw_write(br, hi, (uint8_t)(a >> 16));
+      cur_bank = (int)(a >> 16);
+      sel43 = 0;
+    }
+    if (!sel43) {
+      raw_write(br, sel, GUS_REG_DRAMLO);
+      sel43 = 1;
+    }
+    /* The GF1 (and PicoGUS, which follows DOSBox's GUS) only executes a
+       16-bit register write on the high byte (base+105h) or on a word write
+       to base+104h; a byte write to 104h alone just latches.  So: one word
+       write when the backend has it and `gus pio word` is on, else 104h+105h. */
+    if (word) {
+      uint16_t hp;
+      if (!br->dead && map_port(br, lo, &hp) &&
+          br->be.port_write16(br->be.ctx, hp, (uint16_t)(a & 0xFFFFu)) == 0)
+        br->stats.port_writes++;
+    } else {
+      raw_write(br, lo, (uint8_t)a);
+      raw_write(br, hi, (uint8_t)(a >> 8));
+    }
+    raw_write(br, (uint16_t)(base + GUS_DRAM), v);
+    br->dram_shadow[a] = v;
+    br->dram_valid[a >> 3] |= (uint8_t)(1u << (a & 7));
+    written++;
+    if (br->dead)
+      return;
+  }
+  /* Give the guest back what it had: 43h/44h address (only if we moved it),
+     41h minus the start bit (only if the card holds something else), then
+     its own register selection. */
+  if (cur_bank >= 0) {
+    raw_write(br, sel, GUS_REG_DRAMLO);
+    raw_write(br, lo, (uint8_t)br->gus_r43);
+    raw_write(br, hi, (uint8_t)(br->gus_r43 >> 8));
+    raw_write(br, sel, GUS_REG_DRAMHI);
+    raw_write(br, lo, (uint8_t)br->gus_r44);
+    raw_write(br, hi, (uint8_t)(br->gus_r44 >> 8));
+  }
+  if (br->card41 != want41) {
+    raw_write(br, sel, GUS_REG_DMACTRL);
+    raw_write(br, hi, want41);
+    br->card41 = want41;
+    cur_bank = 0;
+  }
+  if (cur_bank >= 0)
+    raw_write(br, sel, br->gus_reg);
+
+  br->stats.pio_uploads++;
+  br->stats.pio_bytes += n;
+  br->stats.pio_written += written;
+  logf_(br, ISA8888_LOG_STATS,
+        "GUS PIO #%u: %u bytes from guest %05X to DRAM %05X, kick %02X: %u changed, "
+        "%u port writes, %u us",
+        (unsigned)br->gus_uploads, (unsigned)n, (unsigned)guest_phys, (unsigned)addr,
+        kick, (unsigned)written, (unsigned)(br->stats.port_writes - w0),
+        (unsigned)(br->be.now_us(br->be.ctx) - t0));
+  dma_advance(br, n);
+  br->gus_tc_latch = 1;
+  if (kick & 0x20) {
+    br->gus_irq_latch = 1;
+    gus_update_irq(br, (uint8_t)(br->gus_irq_level | 0x80));
+  }
+}
 /*
  * The proven sequence from it8888ctl gus-ddma-wav-stream, run to completion on
  * the emulator thread so nothing else reaches the bridge while the transfer
@@ -362,6 +482,7 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   uint64_t now, t_kick, t_tc = 0, t_fin;
   uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
   int tc = 0, polls = 0;
+  uint8_t hw_kick;
 
   br->gus_kick_pending = 0;
   if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0) {
@@ -382,6 +503,11 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   map_from_state(&map, &st);
   map.autoinit = 0;
   stream_read(br, &map, 0, br->scratch, n);
+  if (!br->cfg.gus_upload_ddma) {
+    br->gus_uploads++;
+    gus_pio_upload(br, kick, n, st.page_base + st.cur_addr);
+    return;
+  }
 
   rate = br->cfg.ddma_rate;
   expect_ms = (uint32_t)(((uint64_t)n * 1000u) / rate);
@@ -410,12 +536,20 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
       gus_skip(br, kick, "DDMA arm failed");
     return;
   }
-  logf_(br, ISA8888_LOG_DEBUG, "GUS DMA: armed, kicking");
+  logf_(br, ISA8888_LOG_DEBUG, "GUS DMA: armed, kicking (card gets %02X)",
+        br->cfg.gus_raw_kick ? kick : (unsigned)(kick & ~0x38));
   /* A held kick runs at unmask, and the guest may have selected another GF1
      register since: point the card at 41h for the kick and the polls. */
   if (br->gus_reg != GUS_REG_DMACTRL)
     raw_write(br, (uint16_t)(br->cfg.base + GUS_REGSEL), GUS_REG_DMACTRL);
-  raw_write(br, data_port, kick); /* the only place bit 0 goes to the card */
+  /* The proven kick was 01h: fastest DMA rate, no DMA IRQ.  Send the card
+     the guest's value with the rate bits (3-4) and IRQ enable (5) cleared:
+     the rate only slows the upload (and makes its end harder to predict),
+     and the guest's IRQ comes from our latch.  Bit 7 (invert MSB) and the
+     data-size bit stay, they change what lands in DRAM. */
+  hw_kick = br->cfg.gus_raw_kick ? kick : (uint8_t)(kick & ~0x38);
+  raw_write(br, data_port, hw_kick); /* the only place bit 0 goes to the card */
+  br->card41 = hw_kick;
   t_kick = br->be.now_us(br->be.ctx);
 
   /* Two hazards pull against each other (DDMA_PROVEN_2026-12-01.md):
@@ -423,9 +557,10 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
        into its retry-overflow / FF state, so keep off the bus while it runs;
      - the channel left unmasked after TC: a 30 ms gap froze the machine.
      So, like gus-ddma-wav-stream: stay off the bus until the transfer would
-     end at ddma_rate, which defaults to 130 KB/s, faster than anything
-     measured (110-120 KB/s), so the first look is always at or a little
-     before the real end; then read reg 41h every dma_poll_ms (1) and finish the
+     end at ddma_rate, which defaults to 120 KB/s, the top of what was
+     measured at the fastest GF1 rate (110-120 KB/s, which is why the kick
+     is sent with the rate bits cleared), so the first look is at or a
+     little before the real end; then read reg 41h every dma_poll_ms (1) and finish the
      moment TC shows.  All on the host clock: the backend's sleep is exact.  Reg 41h is selected (above) and the guest does not
      run until we return. */
   first_ms = expect_ms > br->cfg.dma_settle_ms ? expect_ms : br->cfg.dma_settle_ms;
@@ -464,7 +599,8 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   }
   if (br->dead)
     return;  if (!tc)
-    raw_write(br, data_port, (uint8_t)(kick & ~0x01)); /* drop DREQ too */
+    raw_write(br, data_port, (uint8_t)(hw_kick & ~0x01)); /* drop DREQ too */
+    br->card41 = (uint8_t)(hw_kick & ~0x01);
   if (br->gus_reg != GUS_REG_DMACTRL) /* give the guest its selection back */
     raw_write(br, (uint16_t)(br->cfg.base + GUS_REGSEL), br->gus_reg);
 
@@ -495,6 +631,7 @@ static void gus_dma_control(isa8888_bridge *br, uint8_t val) {
   br->gus_kick_pending = 0; /* any new 41h write replaces a waiting kick */
   if (!(val & 0x01)) {
     raw_write(br, data_port, val);
+    br->card41 = val;
     return;
   }
   if (br->cfg.dma < 0 || !br->dma_ok) {
@@ -522,6 +659,7 @@ static void gus_dma_control(isa8888_bridge *br, uint8_t val) {
           "GUS DMA: kick %02X while ch%d is masked, held until unmask",
           val, br->cfg.dma);
     raw_write(br, data_port, (uint8_t)(val & ~0x01));
+    br->card41 = (uint8_t)(val & ~0x01);
     br->gus_kick_pending = 1;
     br->gus_kick_val = val;
     return;
@@ -538,30 +676,43 @@ static void gus_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
     br->gus_reg = val;
     break;
   case GUS_IRQDMA:
-    if ((br->gus_mixctl & 0x40) && !br->cfg.gus_real_irq) {
-      /* IRQ latch.  The bridge takes the card's interrupts by polling the
-         status port, so the real card never needs to drive an ISA IRQ line.
-         Where the IT8888 sends that line is unknown (its INTx has never
-         fired, the driver's ISR claims it unconditionally), so select 'no
-         IRQ' on the card and keep only the combine bit. */
-      logf_(br, ISA8888_LOG_DEBUG, "GUS IRQ latch %02X from the guest, sent as %02X",
-            val, (unsigned)(val & 0x40));
-      val &= 0x40;
-    } else {
-      logf_(br, ISA8888_LOG_DEBUG, "GUS %s latch %02X",
+    /* IRQ / DMA latches.  The proven it8888ctl tests never wrote them: the
+       PicoGUS keeps the IRQ/DMA it was configured with.  The card's IRQ
+       cannot reach the host on the ISA8888 anyway (SERIRQ only has a
+       pull-up; INTA#-D# are not connected), and the bridge polls instead.
+       So by default the write stays in the bridge. */
+    if (!br->cfg.gus_pass_latches) {
+      logf_(br, ISA8888_LOG_DEBUG, "GUS %s latch %02X from the guest, not sent to the card",
             (br->gus_mixctl & 0x40) ? "IRQ" : "DMA", val);
+      return;
     }
-    break;
-  case GUS_DATAHI:
+    logf_(br, ISA8888_LOG_DEBUG, "GUS %s latch %02X",
+          (br->gus_mixctl & 0x40) ? "IRQ" : "DMA", val);
+    break;  case GUS_DATALO:
+  case GUS_DATAHI: {
+    uint16_t *r = br->gus_reg == GUS_REG_DMAADDR ? &br->gus_r42
+                : br->gus_reg == GUS_REG_DRAMLO  ? &br->gus_r43
+                : br->gus_reg == GUS_REG_DRAMHI  ? &br->gus_r44 : NULL;
+    if (r)
+      *r = off == GUS_DATALO ? (uint16_t)((*r & 0xFF00u) | val)
+                             : (uint16_t)((*r & 0x00FFu) | ((uint16_t)val << 8));
+    if (off == GUS_DATALO)
+      break;
+  }
     if (br->gus_reg == GUS_REG_DMACTRL) {
       gus_dma_control(br, val);
       return;
     }
     if (br->gus_reg == GUS_REG_RESET && !(val & 0x01)) {
+      if (br->dram_valid) /* the card's DRAM state is the guest's again */
+        memset(br->dram_valid, 0, 0x100000u / 8u);
       br->gus_tc_latch = 0;
       br->gus_irq_latch = 0;
       br->gus_kick_pending = 0;
     }
+    break;
+  case GUS_DRAM: /* the guest pokes DRAM itself: forget what we know there */
+    dram_invalidate(br, ((uint32_t)(br->gus_r44 >> 8) << 16) | br->gus_r43);
     break;
   default:
     break;
@@ -1114,7 +1265,7 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
     }
   }
 
-  if (!br->cfg.ddma_rate) br->cfg.ddma_rate = 130000;
+  if (!br->cfg.ddma_rate) br->cfg.ddma_rate = 120000;
   if (!br->cfg.dma_settle_ms) br->cfg.dma_settle_ms = 1;
   if (!br->cfg.dma_poll_ms) br->cfg.dma_poll_ms = 1;
   if (!br->cfg.dma_min_gap_ms) br->cfg.dma_min_gap_ms = 2;
@@ -1133,6 +1284,20 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
             "DMA channel %d refused: only 8-bit channels 1 and 3 are "
             "supported. DMA disabled.", br->cfg.dma);
       br->cfg.dma = -1;
+    } else if (br->cfg.card == ISA8888_CARD_GUS && !br->cfg.gus_upload_ddma) {
+      /* PIO uploads: no host DMA buffer, no DDMA, nothing allocated in the
+         driver.  Only the emulated 8237 and guest memory are needed. */
+      if (!host->dma_get || !host->dma_set || !host->mem_read)
+        br->cfg.dma = -1;
+      else {
+        br->buf_size = ISA8888_DMA_MAX;
+        br->dram_shadow = (uint8_t *)malloc(0x100000u);
+        br->dram_valid = (uint8_t *)calloc(1, 0x100000u / 8u);
+        if (!br->dram_shadow || !br->dram_valid) {
+          isa8888_destroy(br);
+          return NULL;
+        }
+      }
     } else if (!be->dma_buf_size || !be->dma_write || !be->ddma_arm_start ||
                !be->ddma_finish || !host->dma_get || !host->dma_set ||
                !host->mem_read) {
@@ -1173,12 +1338,43 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
   return br;
 }
 
+/* Leave the card quiet when the emulator lets go of it (exit, reset): a
+   running GF1 keeps looping whatever voice was active.  Same writes as
+   it8888ctl gus-voice-stop (voice select base+102h, reg 00h = 03h stop,
+   reg 0Dh = 03h volume ramp stop) for all 32 voices, then the master reset
+   (reg 4Ch = 00h) that gus_enable_dac_sequence starts with; the card stays
+   in reset, DAC off, until the next program initialises it.  Only ports in
+   base+102h..105h (real 8342-8345). */
+static void gus_silence(isa8888_bridge *br) {
+  uint16_t base = br->cfg.base;
+  uint16_t sel = (uint16_t)(base + GUS_REGSEL), hi = (uint16_t)(base + GUS_DATAHI);
+  unsigned v;
+  if (br->dead || !map_port(br, (uint16_t)(base + 0x102), NULL) || !map_port(br, hi, NULL))
+    return;
+  logf_(br, ISA8888_LOG_DEBUG, "GUS: stopping all voices and putting the GF1 in reset");
+  for (v = 0; v < 32; ++v) {
+    raw_write(br, (uint16_t)(base + 0x102), (uint8_t)v);
+    raw_write(br, sel, 0x00);
+    raw_write(br, hi, 0x03);
+    raw_write(br, sel, 0x0D);
+    raw_write(br, hi, 0x03);
+  }
+  raw_write(br, sel, GUS_REG_RESET);
+  raw_write(br, hi, 0x00);
+  br->be.sleep_ms(br->be.ctx, 1);
+  if (br->dram_valid)
+    memset(br->dram_valid, 0, 0x100000u / 8u);
+}
 void isa8888_destroy(isa8888_bridge *br) {
   if (!br)
     return;
   isa8888_quiesce(br);
+  if (br->cfg.card == ISA8888_CARD_GUS)
+    gus_silence(br);
   free(br->shadow);
   free(br->scratch);
+  free(br->dram_shadow);
+  free(br->dram_valid);
   free(br);
 }
 

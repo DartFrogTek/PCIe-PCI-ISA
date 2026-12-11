@@ -119,7 +119,9 @@ If the script cannot make its edits on a newer DOSBox-X, do them by hand:
 
 ## Run
 
-**Quick GUS Doom test:** double-click `dev_gus_doom.bat`. It elevates, runs the card setup only on the first run after each boot, starts DOSBox-X with `gus-doom.conf`, a crash-safe trace and Doom (8 GUS uploads by default, `-MaxUploads 0` for no limit), keeps old traces/logs, and copies a report to the clipboard (also `isa8888-test\last-report.txt`). `-DryRun` prints the commands only.
+**GUS uploads default to PIO (`gus upload = pio`).** Real DDMA for GUS uploads (`gus upload = ddma`) hard-locked the PC at Doom's upload rate on 2026-12-11: 512-byte uploads every ~7 ms locked on the 17th cycle with a 10 ms TC poll, and on the 2nd cycle with a 1 ms poll and a clean finish (driver: cfg04=02800007, no retries, no overflow bits); the lock is inside the next arm. Traces: `isa8888-test\trace-lock1.txt`, `trace-lock2.txt`. In PIO mode the bridge writes the guest's buffer into GUS DRAM itself (address per byte, as gus-known-good-selftest-safe does; 1552 port writes per 512-byte upload, so ~30 ms at the measured 20 us per access) and never arms DDMA or sets reg 41h bit 0 on the card. The game's IRQ/DMA latch writes (base+0Bh) stay in the bridge (`gus pass latches`), and in ddma mode the card's kick has the rate bits and DMA IRQ enable cleared (`gus raw kick`).
+
+**Quick GUS Doom test:** double-click `dev_gus_doom.bat`. It elevates, runs the card setup only on the first run after each boot, starts DOSBox-X with `gus-doom.conf`, a crash-safe trace and Doom (PIO uploads by default; `-Upload ddma` stops after 8 uploads unless `-MaxUploads` says otherwise), keeps old traces/logs, and copies a report to the clipboard (also `isa8888-test\last-report.txt`). `-DryRun` prints the commands only.
 
 
 1. Bind the IT8888 to the `it8888vdma` driver. The floppy driver

@@ -1,8 +1,9 @@
 # One-click GUS Doom test: card setup (once per boot) -> DOSBox-X -> report.
 # GUS mode only.  Double-click dev_gus_doom.bat (it elevates and runs this).
 #
-#   .\dev_gus_doom.ps1                   # Doom, stop arming after 8 uploads
-#   .\dev_gus_doom.ps1 -MaxUploads 0     # no upload limit
+#   .\dev_gus_doom.ps1                   # Doom, GUS uploads by PIO, no limit
+#   .\dev_gus_doom.ps1 -Upload ddma      # uploads by DDMA, stops after 8
+#   .\dev_gus_doom.ps1 -MaxUploads 20    # stop uploading after 20
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -DryRun           # print what would run, touch nothing
@@ -11,13 +12,15 @@
 # same boot froze the PC on 2026-12-11.  The boot is recognised by its start
 # time, kept in %TEMP%\isa8888-setup-boot.txt, written after setup succeeds.
 param(
-    [int]$MaxUploads = 8,
+    [ValidateSet("pio", "ddma")][string]$Upload = "pio",
+    [int]$MaxUploads = -1,   # -1: 0 (no limit) for pio, 8 for ddma
     [int]$Cycles = 60000,
     [switch]$NoDoom,
     [switch]$SkipSetup,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
+if ($MaxUploads -lt 0) { $MaxUploads = if ($Upload -eq "ddma") { 8 } else { 0 } }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ctl    = Join-Path $here "..\it8888vdma_win10_predosbox\dist\Debug_x64\it8888ctl.exe"
@@ -105,13 +108,14 @@ foreach ($f in @($trace, $log)) {
 $dbArgs = @("-conf", $conf,
             "-set", "log logfile=$log",
             "-set", "cpu cycles=fixed $Cycles",
-            "-set", "isa8888 trace file=$trace")
+            "-set", "isa8888 trace file=$trace",
+            "-set", "isa8888 gus upload=$Upload")
 if ($MaxUploads -gt 0) { $dbArgs += @("-set", "isa8888 gus dma max uploads=$MaxUploads") }
 if (-not $NoDoom) { $dbArgs += @("-c", "doom -config doomgus.cfg") }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
 Say "> dosbox-x $($quoted -join ' ')"
-Say "Upload limit: $(if ($MaxUploads -gt 0) { $MaxUploads } else { 'none' }). Quit Doom, then close the DOSBox-X window."
+Say "GUS uploads by $Upload. Upload limit: $(if ($MaxUploads -gt 0) { $MaxUploads } else { 'none' }). Quit Doom, then close the DOSBox-X window."
 if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()
@@ -124,7 +128,7 @@ if (Test-Path $log) { Select-String $log -Pattern "ISA8888" | ForEach-Object { S
 if (Test-Path $trace) {
     $tr = @(Get-Content $trace)
     Say ""
-    Say "--- trace.txt: $($tr.Count) lines, $(@($tr | Select-String 'arming ch').Count) uploads armed. Warnings:"
+    Say "--- trace.txt: $($tr.Count) lines, $(@($tr | Select-String 'arming ch|GUS PIO #').Count) uploads. Warnings:"
     $tr | Select-String "WARN|not started|slow to answer|no TC|NOT RESPONDING|retries=[1-9]" |
         Select-Object -First 15 | ForEach-Object { Say $_.Line }
     Say "--- trace.txt, last 40 lines:"

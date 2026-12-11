@@ -39,7 +39,8 @@ enum isa8888_log_level {
   ISA8888_LOG_ERROR = 0,
   ISA8888_LOG_WARN = 1,
   ISA8888_LOG_INFO = 2,
-  ISA8888_LOG_DEBUG = 3
+  ISA8888_LOG_DEBUG = 3,
+  ISA8888_LOG_STATS = 4  /* frequent per-transfer numbers: trace only, no disk commit */
 };
 
 /* One guest port range and the host port its first port maps to. */
@@ -62,7 +63,7 @@ typedef struct isa8888_config {
      completion inside the kick write with no other bridge access. */
   uint32_t ddma_rate;        /* DDMA bytes/s; the first TC poll waits for the
                                 transfer to end at this rate, so keep it at or
-                                above the real rate (0 = 130000) */
+                                above the real rate (0 = 120000) */
   uint32_t dma_settle_ms;    /* least wait before the first TC poll (0 = 1) */
   uint32_t dma_poll_ms;      /* TC poll interval (0 = 1) */
   uint32_t dma_min_gap_ms;   /* least host time from a finish to the next arm (0 = 2) */
@@ -74,9 +75,19 @@ typedef struct isa8888_config {
      tick can eat the emulator's whole time slice (0 = 2). */
   uint32_t status_poll_ticks;
 
-  /* GUS: pass the guest's IRQ latch (base+0Bh) selection to the card.  Off:
-     the card is told 'no IRQ' and interrupts come only from polling. */
-  int gus_real_irq;
+  /* GUS: send the guest's IRQ/DMA latch writes (base+0Bh) to the card.  Off:
+     the card keeps its own IRQ/DMA setup, as in the proven tests. */
+  int gus_pass_latches;
+  /* GUS: send the guest's DMA kick unchanged.  Off: rate bits and DMA IRQ
+     enable are cleared on the card, as in the proven 01h kick. */
+  int gus_raw_kick;
+  /* GUS DMA uploads: 0 = PIO (the CPU writes DRAM byte by byte, no DDMA;
+     default), 1 = DDMA (locked the PC at Doom's upload rate on 2026-12-11). */
+  int gus_upload_ddma;
+  /* GUS PIO: set the DRAM address with one 16-bit write to base+104h (the
+     IT8888 splits it into 104h then 105h for the 8-bit card) instead of two
+     byte writes.  Needs backend port_write16. */
+  int gus_pio_word;
 
   /* SB streaming */
   uint32_t sb_run_max;       /* max bytes per DDMA arm in auto-init (0 = 32768) */
@@ -105,6 +116,8 @@ typedef struct isa8888_backend {
   void *ctx;
   int (*port_read)(void *ctx, uint16_t port, uint8_t *val);
   int (*port_write)(void *ctx, uint16_t port, uint8_t val);
+  /* Optional: one 16-bit I/O write (low byte to port, high to port+1). */
+  int (*port_write16)(void *ctx, uint16_t port, uint16_t val);
   /* Size of the <16 MB host DMA buffer (allocates it if needed), 0 = none. */
   uint32_t (*dma_buf_size)(void *ctx);
   int (*dma_write)(void *ctx, uint32_t off, const uint8_t *data, uint32_t n);
@@ -141,6 +154,9 @@ typedef struct isa8888_stats {
   uint32_t ddma_arms, ddma_finishes, ddma_timeouts;
   uint32_t irqs_raised;
   uint64_t dma_bytes;
+  uint32_t pio_uploads;   /* GUS uploads done by PIO */
+  uint64_t pio_bytes;     /* bytes the guest uploaded */
+  uint64_t pio_written;   /* of those, bytes actually written (changed) */
   uint64_t io_us_total;  /* wall time spent in backend port reads/writes */
   uint32_t io_us_max;    /* slowest single port access */
 } isa8888_stats;
