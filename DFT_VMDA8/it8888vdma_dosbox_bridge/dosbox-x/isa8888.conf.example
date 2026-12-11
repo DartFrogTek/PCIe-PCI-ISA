@@ -1,5 +1,7 @@
 # Add ONE of these blocks to your dosbox-x.conf.
 # Guest settings (SET BLASTER / SET ULTRASND) must match base, irq and dma here.
+# A port range maps to guest port + alias (8000), or to the real port after ':'.
+# Real ports 8380-83FF belong to the IT8888 and can never be mapped.
 
 # --- PicoGUS (or a real GUS) in GUS mode at 240h ------------------------------
 [isa8888]
@@ -21,7 +23,9 @@ gus = false
 # base    = 220
 # irq     = 5
 # dma     = 1
-# # ports default to 220-22f,388-38b
+# # ports default to 220-22f,388-38b:8788 (OPL at real 8788h: 8388h is inside
+# # the IT8888 DDMA registers 8380-83FF, which the bridge refuses to map)
+# # ports = 220-22f,388-38b:8788
 #
 # [sblaster]
 # sbtype  = none
@@ -31,7 +35,7 @@ gus = false
 # [isa8888]
 # enabled = true
 # card    = generic
-# ports   = 388-38b
+# ports   = 388-38b:8788
 #
 # [sblaster]
 # sbtype  = none

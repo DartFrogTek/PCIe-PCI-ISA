@@ -49,6 +49,14 @@ typedef struct sim {
   unsigned v_overrun;      /* card wanted a byte past the armed count */
   unsigned v_early_finish; /* finish cut a single-cycle block short */
   unsigned v_bad_port;
+  uint16_t last_port; /* last real port the bridge touched */
+  uint8_t last_wval;  /* last value written */
+  unsigned v_kick_unarmed; /* GF1 41h bit 0 written with no channel armed */
+  unsigned g_kicks;        /* GF1 41h writes with bit 0 set */
+  int arm_fail;            /* make the next arm fail */
+  uint64_t g_tc_at;   /* when the GF1 reached TC (0 = not yet) */
+  uint64_t max_tc_gap; /* longest TC -> finish time, us */
+  uint64_t last_finish_at, min_finish_to_arm; /* us */
 
   /* GF1 */
   uint8_t g_reg, g_ctrl, g_tc, g_irqstat;
@@ -82,6 +90,9 @@ static void sim_gus_advance(sim *s) {
     return;
   {
     uint32_t n = (uint32_t)((dt * DDMA_SIM_RATE) / 1000000u);
+    uint32_t rem = s->count - s->pos;
+    if (n >= rem && !s->g_tc_at) /* exact moment the last byte went over */
+      s->g_tc_at = s->now - dt + ((uint64_t)rem * 1000000u + DDMA_SIM_RATE - 1) / DDMA_SIM_RATE;
     while (n-- && s->pos < s->count)
       s->dram[s->dram_n++] = s->hbuf[s->pos++];
     if (s->pos >= s->count) {
@@ -139,8 +150,11 @@ static void sim_step(sim *s, uint64_t us) {
 }
 
 static void police_io(sim *s, uint16_t port) {
+  s->last_port = port;
   if (port < ALIAS || port > ALIAS + 0xFFF)
     s->v_bad_port++;
+  if (port >= ISA8888_DDMA_REG_FIRST && port <= ISA8888_DDMA_REG_LAST)
+    s->v_bad_port++; /* the IT8888's own DDMA registers */
   if (s->tc_seen_unfinished && s->armed)
     s->v_io_after_tc++;
 }
@@ -172,7 +186,7 @@ static int b_port_read(void *c, uint16_t port, uint8_t *val) {
       *val = 0;
     }
   } else {
-    *val = (uint8_t)(p ^ 0x5A);
+    *val = (uint8_t)(port ^ 0x5A); /* generic: echo of the real port */
   }
   return 0;
 }
@@ -200,11 +214,17 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
   sim *s = (sim *)c;
   uint16_t p = (uint16_t)(port - ALIAS);
   police_io(s, port);
+  s->last_wval = val;
   sim_advance(s);
   if (s->card == ISA8888_CARD_GUS) {
     if (p == 0x343)
       s->g_reg = val;
     else if (p == 0x345 && s->g_reg == 0x41) {
+      if (val & 1) {
+        s->g_kicks++;
+        if (!s->armed)
+          s->v_kick_unarmed++;
+      }
       s->g_ctrl = val;
       if (val & 1) {
         s->g_dma_active = 1;
@@ -245,6 +265,13 @@ static int b_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline) {
   sim *s = (sim *)c;
   (void)deadline;
   sim_advance(s);
+  if (s->arm_fail) {
+    s->arm_fail = 0;
+    return -1;
+  }
+  if (s->last_finish_at && (!s->min_finish_to_arm ||
+                            s->now - s->last_finish_at < s->min_finish_to_arm))
+    s->min_finish_to_arm = s->now - s->last_finish_at;
   s->armed = 1;
   s->arm_ch = ch;
   s->count = count;
@@ -259,6 +286,11 @@ static int b_finish(void *c, int *gone) {
   sim_advance(s);
   if (s->armed && s->card == ISA8888_CARD_SB && !s->s_auto && s->s_playing)
     s->v_early_finish++;
+  if (s->armed && s->g_tc_at && s->now - s->g_tc_at > s->max_tc_gap)
+    s->max_tc_gap = s->now - s->g_tc_at;
+  s->g_tc_at = 0;
+  if (s->armed)
+    s->last_finish_at = s->now;
   s->armed = 0;
   s->tc_seen_unfinished = 0;
   s->finishes++;
@@ -289,6 +321,8 @@ static void h_log(void *c, int level, const char *msg) {
     printf("    [log %d] %s\n", level, msg);
 }
 
+static uint32_t make_max_uploads; /* set before make() for one test */
+
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config cfg;
   isa8888_backend be;
@@ -299,6 +333,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config_defaults(&cfg, card);
   if (isa8888_config_parse_ports(&cfg, ports, ALIAS) != 0)
     return NULL;
+  cfg.dma_max_uploads = make_max_uploads;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
   be.port_read = b_port_read;
@@ -331,27 +366,69 @@ static void program_8237(sim *s, uint32_t phys, uint32_t bytes, int autoinit) {
 }
 
 static unsigned violations(const sim *s) {
-  return s->v_io_after_tc + s->v_overrun + s->v_early_finish + s->v_bad_port;
+  return s->v_io_after_tc + s->v_overrun + s->v_early_finish + s->v_bad_port +
+         s->v_kick_unarmed;
 }
 
 /* ------------------------------------------------------------------ tests */
 
 static void test_ports(void) {
   sim *s = (sim *)malloc(sizeof(sim));
-  isa8888_bridge *br = make(s, ISA8888_CARD_GENERIC, "388-38b, 1d0-1d2,330");
+  isa8888_bridge *br = make(s, ISA8888_CARD_GENERIC, "388-38b:8788, 1d0-1d2,330");
   isa8888_stats st;
   printf("port passthrough\n");
   CHECK(br != NULL, "create");
   CHECK(isa8888_owns_port(br, 0x388) && isa8888_owns_port(br, 0x38B), "owns opl");
   CHECK(isa8888_owns_port(br, 0x330) && !isa8888_owns_port(br, 0x331), "single port");
   CHECK(!isa8888_owns_port(br, 0x220), "does not own sb");
-  CHECK(isa8888_io_read(br, 0x389) == (uint8_t)(0x389 ^ 0x5A), "read maps to alias");
+  CHECK(isa8888_io_read(br, 0x389) == (0x89 ^ 0x5A) &&
+            s->last_port == 0x8789,
+        "read maps to the explicit real port");
+  CHECK(isa8888_io_read(br, 0x1D1) == (0xD1 ^ 0x5A) &&
+            s->last_port == 0x81D1,
+        "read maps to alias");
   CHECK(isa8888_io_read(br, 0x220) == 0xFF, "unmapped reads FF");
   isa8888_io_write(br, 0x388, 0x20);
   isa8888_io_write(br, 0x220, 0x20);
   isa8888_get_stats(br, &st);
-  CHECK(st.port_reads == 1 && st.port_writes == 1, "only mapped ports reach hw");
+  CHECK(st.port_reads == 2 && st.port_writes == 1, "only mapped ports reach hw");
+  CHECK(s->last_port == 0x8788, "write maps to the explicit real port");
   CHECK(s->v_bad_port == 0, "host ports stay in the alias window");
+  isa8888_destroy(br);
+  free(s);
+}
+
+static void test_port_syntax(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_config cfg;
+  isa8888_bridge *br;
+  printf("port syntax and DDMA register guard\n");
+
+  isa8888_config_defaults(&cfg, ISA8888_CARD_GENERIC);
+  CHECK(isa8888_config_parse_ports(&cfg, "388-38b:8788,1d0", ALIAS) == 0 &&
+            cfg.n_ranges == 2 && cfg.ranges[0].guest_first == 0x388 &&
+            cfg.ranges[0].guest_last == 0x38B &&
+            cfg.ranges[0].host_first == 0x8788 &&
+            cfg.ranges[1].host_first == 0x81D0,
+        "explicit real port and alias parse");
+  isa8888_config_defaults(&cfg, ISA8888_CARD_GENERIC);
+  CHECK(isa8888_config_parse_ports(&cfg, "300-30f:fff8", ALIAS) != 0,
+        "real span past FFFF rejected");
+  isa8888_config_defaults(&cfg, ISA8888_CARD_GENERIC);
+  CHECK(isa8888_config_parse_ports(&cfg, "388-38b:", ALIAS) != 0 &&
+            isa8888_config_parse_ports(&cfg, "388x", ALIAS) != 0,
+        "malformed specs rejected");
+
+  /* 388h + 8000h is DDMA channel 0's register block: must refuse. */
+  br = make(s, ISA8888_CARD_GENERIC, "388-38b");
+  CHECK(br == NULL && s->log_errors == 1, "388-38b at alias 8000 is refused");
+  CHECK(s->last_port == 0 && s->v_bad_port == 0, "nothing touched hardware");
+  br = make(s, ISA8888_CARD_SB, "220-22f,3f0-3ff:8380");
+  CHECK(br == NULL && s->log_errors == 1, "explicit port in 8380-83FF refused");
+  br = make(s, ISA8888_CARD_GENERIC, "37c-383");
+  CHECK(br == NULL, "range ending inside 8380-83FF refused");
+  br = make(s, ISA8888_CARD_GENERIC, "37f:837f,400:8400");
+  CHECK(br != NULL && s->log_errors == 0, "ports either side of the block allowed");
   isa8888_destroy(br);
   free(s);
 }
@@ -379,6 +456,10 @@ static void test_gus(void) {
   CHECK(s->dram_n == n && memcmp(s->dram, s->ram + phys, n) == 0, "DRAM got the guest bytes");
   CHECK(s->dma.tc && s->dma.cur_count == 0xFFFF && s->dma.masked, "8237 shadow shows TC");
   CHECK(s->irq_raised == 1, "DMA TC IRQ delivered (%u)", s->irq_raised);
+  /* 2026-12-01: 30 ms between TC and finish froze the machine.  The proven
+     tool polled every 10 ms; never leave the channel armed longer. */
+  CHECK(s->max_tc_gap <= 1000u, "finish within one 1 ms poll of TC (%u us)",
+        (unsigned)s->max_tc_gap);
   CHECK(isa8888_io_read(br, 0x246) & 0x80, "IRQ status shows DMA TC");
   isa8888_io_write(br, 0x343, 0x41);
   v = isa8888_io_read(br, 0x345);
@@ -403,6 +484,14 @@ static void test_gus(void) {
   isa8888_io_write(br, 0x343, 0x41);
   CHECK(isa8888_io_read(br, 0x345) & 0x40, "polled TC visible");
 
+  /* IRQ latch: the card is told 'no IRQ line'; the DMA latch passes */
+  isa8888_io_write(br, 0x240, 0x4B); /* mixctl: select IRQ latch */
+  isa8888_io_write(br, 0x24B, 0x45); /* IRQ 5 (code 5) + combine */
+  CHECK(s->last_port == 0x824B && s->last_wval == 0x40, "IRQ latch sent as 40 (%02X)", s->last_wval);
+  isa8888_io_write(br, 0x240, 0x0B); /* mixctl: select DMA latch */
+  isa8888_io_write(br, 0x24B, 0x01);
+  CHECK(s->last_wval == 0x01, "DMA latch passed through (%02X)", s->last_wval);
+
   /* 3. status-port IRQs (voices, timers) come from the tick */
   s->g_irqstat = 0x04;
   isa8888_tick(br);
@@ -412,6 +501,17 @@ static void test_gus(void) {
   s->g_irqstat = 0;
   isa8888_tick(br);
   CHECK(!s->irq_line, "line dropped when status clears");
+  {
+    isa8888_stats a, b;
+    int k;
+    isa8888_get_stats(br, &a);
+    for (k = 0; k < 10; ++k)
+      isa8888_tick(br);
+    isa8888_get_stats(br, &b);
+    CHECK(b.port_reads - a.port_reads == 5,
+          "status port read every 2nd tick by default (%u reads in 10 ticks)",
+          (unsigned)(b.port_reads - a.port_reads));
+  }
 
   /* 4. unsupported directions are forwarded but never armed */
   program_8237(s, phys, n, 0);
@@ -443,9 +543,97 @@ static void dsp(isa8888_bridge *br, uint8_t b) { isa8888_io_write(br, 0x22C, b);
 /* Byte i of an endless test tone the "game" streams. */
 static uint8_t tone(uint32_t i) { return (uint8_t)((i * 13u) ^ (i >> 7)); }
 
+/* Bit 0 of GF1 reg 41h may reach the card only while a DDMA channel is armed;
+   a kicked GF1 with nothing armed drives DREQ into an idle IT8888. */
+static int guest_sees_tc(isa8888_bridge *br) {
+  isa8888_io_write(br, 0x343, 0x41);
+  return (isa8888_io_read(br, 0x345) & 0x40) != 0;
+}
+
+static void test_gus_kick_order(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  uint32_t phys = 0x20000;
+  unsigned arms, i;
+  printf("GUS kick only after arm\n");
+  CHECK(br != NULL, "create");
+
+  /* masked, then the guest selects another register, then unmasks */
+  program_8237(s, phys, 1024, 0);
+  s->dma.masked = 1;
+  gus_kick(br, 0x21);
+  CHECK(s->g_kicks == 0 && s->last_wval == 0x20, "held kick sent as 20 (%02X)", s->last_wval);
+  isa8888_io_write(br, 0x343, 0x44);
+  s->dma.masked = 0;
+  isa8888_dma_mask_event(br, 1, 0);
+  CHECK(s->arms == 1 && s->g_kicks == 1 && s->dram_n == 1024, "armed and kicked at unmask");
+  CHECK(s->last_port == 0x8343 && s->last_wval == 0x44, "guest register selection restored");
+  CHECK(guest_sees_tc(br), "TC after the held transfer");
+
+  /* a 41h write without bit 0 cancels a held kick; so does a GF1 reset */
+  s->dma.masked = 1;
+  gus_kick(br, 0x01);
+  gus_kick(br, 0x00);
+  s->dma.masked = 0;
+  isa8888_dma_mask_event(br, 1, 0);
+  CHECK(s->arms == 1, "cancelled kick is not armed");
+  s->dma.masked = 1;
+  gus_kick(br, 0x01);
+  isa8888_io_write(br, 0x343, 0x4C);
+  isa8888_io_write(br, 0x345, 0x00);
+  s->dma.masked = 0;
+  isa8888_dma_mask_event(br, 1, 0);
+  CHECK(s->arms == 1, "reset cancels a held kick");
+
+  /* failures: never kicked, guest still gets TC */
+  arms = s->arms;
+  program_8237(s, phys, 1024, 0);
+  s->dma.dir = 1; /* card -> memory */
+  gus_kick(br, 0x21);
+  CHECK(s->arms == arms && s->g_kicks == 1 && s->last_wval == 0x20, "bad 8237 state: not kicked");
+  CHECK(guest_sees_tc(br), "bad 8237 state: guest gets TC");
+
+  program_8237(s, phys, 1024, 0);
+  s->arm_fail = 1;
+  gus_kick(br, 0x01);
+  CHECK(s->g_kicks == 1 && !s->armed, "arm failure: not kicked");
+  CHECK(guest_sees_tc(br), "arm failure: guest gets TC");
+
+  gus_kick(br, 0x03);
+  CHECK(s->g_kicks == 1 && s->last_wval == 0x02, "readback: sent without bit 0 (%02X)", s->last_wval);
+  CHECK(guest_sees_tc(br), "readback: guest gets TC");
+  gus_kick(br, 0x05);
+  CHECK(s->g_kicks == 1 && s->last_wval == 0x04, "16-bit: sent without bit 0 (%02X)", s->last_wval);
+
+  CHECK(s->v_kick_unarmed == 0, "card never kicked without an armed channel (%u)", s->v_kick_unarmed);
+  /* back-to-back uploads, as Doom does (512 bytes every few ms) */
+  arms = s->arms;
+  for (i = 0; i < 3; ++i) {
+    program_8237(s, phys, 512, 0);
+    gus_kick(br, 0x01);
+  }
+  CHECK(s->arms == arms + 3 && s->v_kick_unarmed == 0, "three back-to-back uploads");
+  CHECK(s->min_finish_to_arm >= 2000u, "at least 2 ms from a finish to the next arm (%u us)",
+        (unsigned)s->min_finish_to_arm);
+  isa8888_destroy(br);
+
+  /* bounded test: after N uploads the bridge stops arming */
+  make_max_uploads = 2;
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  make_max_uploads = 0;
+  for (i = 0; i < 3; ++i) {
+    program_8237(s, phys, 256, 0);
+    gus_kick(br, 0x01);
+  }
+  CHECK(s->arms == 2 && s->g_kicks == 2, "upload limit: 2 armed, third skipped (%u)", s->arms);
+  CHECK(guest_sees_tc(br), "upload limit: guest gets TC");
+  CHECK(violations(s) == 0, "rule violations");
+  isa8888_destroy(br);
+  free(s);
+}
 static void test_sb_single(void) {
   sim *s = (sim *)malloc(sizeof(sim));
-  isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b");
+  isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
   uint32_t i, n = 3000, phys = 0x52000, blk;
   printf("SB single-cycle playback\n");
   CHECK(br != NULL, "create");
@@ -504,7 +692,7 @@ static void test_sb_single(void) {
 
 static void test_sb_autoinit(void) {
   sim *s = (sim *)malloc(sizeof(sim));
-  isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b");
+  isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
   const uint32_t ring = 4096, blk = 2048, phys = 0x6A000;
   uint32_t i, ms, filled, e, glitches = 0, irqs_seen = 0;
   printf("SB auto-init streaming\n");
@@ -617,7 +805,9 @@ static void test_refuse_channel(void) {
 
 int main(void) {
   test_ports();
+  test_port_syntax();
   test_gus();
+  test_gus_kick_order();
   test_sb_single();
   test_sb_autoinit();
   test_refuse_channel();

@@ -10,8 +10,13 @@
  * Files: isa8888.cpp isa8888_bridge.[ch] isa8888_backend_win32.[ch]
  *        it8888_public.h   (all in src/hardware/)
  */
+#include <stdio.h>
 #include <string.h>
 #include <string>
+#ifdef _WIN32
+#include <io.h> /* _commit */
+#endif
+#include <chrono> /* steady_clock = QueryPerformanceCounter on Windows */
 
 #include "dosbox.h"
 #include "inout.h"
@@ -37,6 +42,8 @@ static struct {
     bool dma_hooked = false;
     bool tick_added = false;
     bool dead_reported = false;
+    FILE *trace = NULL;
+    double trace_t0 = 0.0;
     IO_ReadHandleObject rd[ISA8888_MAX_RANGES];
     IO_WriteHandleObject wr[ISA8888_MAX_RANGES];
 } isa;
@@ -83,7 +90,27 @@ static void host_mem_read(void *, uint32_t phys, uint8_t *dst, uint32_t n) {
     memcpy(dst, MemBase + phys, n);
 }
 
+/* Crash-safe trace: every bridge message, including the step-by-step DMA
+   debug lines, committed to disk before the bridge goes on to the hardware
+   access it describes.  After a hard freeze the last line says where it was. */
+static double wall_ms(void) {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static void trace_line(const char *msg) {
+    if (!isa.trace) return;
+    /* real ms since the bridge started, then emulated ms */
+    fprintf(isa.trace, "%11.3f [emu %10.3f] %s\n", wall_ms() - isa.trace_t0,
+            (double)PIC_FullIndex(), msg);
+    fflush(isa.trace);
+#ifdef _WIN32
+    _commit(_fileno(isa.trace));
+#endif
+}
+
 static void host_log(void *, int level, const char *msg) {
+    trace_line(msg);
     if (level == ISA8888_LOG_DEBUG)
         LOG(LOG_MISC, LOG_DEBUG)("ISA8888: %s", msg);
     else
@@ -149,12 +176,23 @@ static void isa8888_stop(void) {
                 (unsigned long long)st.port_reads, (unsigned long long)st.port_writes,
                 (unsigned)st.ddma_arms, (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts,
                 (unsigned)st.irqs_raised, (unsigned)isa8888_win32_watchdog_count(&isa.be));
+        {
+            const unsigned long long n = st.port_reads + st.port_writes;
+            LOG_MSG("ISA8888: port access time: %llu us total, %llu us average, %u us slowest",
+                    (unsigned long long)st.io_us_total, n ? (unsigned long long)(st.io_us_total / n) : 0ull,
+                    (unsigned)st.io_us_max);
+        }
         isa8888_destroy(isa.br); /* finishes any armed channel first */
         isa.br = NULL;
     }
     if (isa.backend_open) {
         isa8888_win32_close(&isa.be);
         isa.backend_open = false;
+    }
+    if (isa.trace) {
+        trace_line("bridge stopped");
+        fclose(isa.trace);
+        isa.trace = NULL;
     }
 }
 
@@ -174,7 +212,31 @@ static void isa8888_start(Section *sec) {
     isa.cfg.irq = section->Get_int("irq");
     isa.cfg.dma = section->Get_int("dma");
     isa.cfg.ddma_rate = (uint32_t)section->Get_int("ddma rate");
+    {
+        const int poll = section->Get_int("status poll ms");
+        isa.cfg.status_poll_ticks = poll > 0 ? (uint32_t)poll : 0;
+    }
+    isa.cfg.gus_real_irq = section->Get_bool("gus real irq") ? 1 : 0;
+    {
+        const int pm = section->Get_int("gus dma poll ms");
+        const int gm = section->Get_int("gus min dma gap ms");
+        const int mu = section->Get_int("gus dma max uploads");
+        isa.cfg.dma_poll_ms = pm > 0 ? (uint32_t)pm : 0;
+        isa.cfg.dma_min_gap_ms = gm > 0 ? (uint32_t)gm : 0;
+        isa.cfg.dma_max_uploads = mu > 0 ? (uint32_t)mu : 0;
+    }
     const uint16_t alias = (uint16_t)section->Get_hex("alias");
+    {
+        std::string tf = section->Get_string("trace file");
+        if (!tf.empty()) {
+            isa.trace = fopen(tf.c_str(), "w");
+            isa.trace_t0 = wall_ms();
+            if (isa.trace == NULL)
+                LOG_MSG("ISA8888: cannot open trace file '%s'", tf.c_str());
+            else
+                trace_line("bridge starting (first column: real ms since start)");
+        }
+    }
 
     std::string ports = section->Get_string("ports");
     if (ports.empty()) {
@@ -182,7 +244,9 @@ static void isa8888_start(Section *sec) {
         if (kind == ISA8888_CARD_GUS)
             sprintf(tmp, "%x-%x,%x-%x", isa.cfg.base, isa.cfg.base + 0xF, isa.cfg.base + 0x100, isa.cfg.base + 0x107);
         else if (kind == ISA8888_CARD_SB)
-            sprintf(tmp, "%x-%x,388-38b", isa.cfg.base, isa.cfg.base + 0xF);
+            /* OPL goes to 8788: 388 + 8000 would land on the IT8888's DDMA
+               channel 0 registers at 8380-838F. */
+            sprintf(tmp, "%x-%x,388-38b:8788", isa.cfg.base, isa.cfg.base + 0xF);
         else
             tmp[0] = 0;
         ports = tmp;
@@ -193,6 +257,7 @@ static void isa8888_start(Section *sec) {
     }
 
     char err[160];
+    trace_line("opening the it8888vdma driver");
     if (isa8888_win32_open(&isa.be, err, sizeof(err)) != 0) {
         LOG_MSG("ISA8888: %s. Bridge not started.", err);
         return;
@@ -208,6 +273,7 @@ static void isa8888_start(Section *sec) {
     host.mem_read = host_mem_read;
     host.log = host_log;
 
+    trace_line("creating the bridge (allocates the DMA buffer if DMA is on)");
     isa.br = isa8888_create(&isa.cfg, &isa.be, &host);
     if (isa.br == NULL) {
         LOG_MSG("ISA8888: could not create the bridge");
@@ -277,13 +343,40 @@ void ISA8888_AddConfigSection(void) {
                    "Only a channel the card really drives may be used.");
 
     Pstring = secprop->Add_string("ports", Property::Changeable::OnlyAtStart, "");
-    Pstring->Set_help("Guest ports to pass through, hex, e.g. 220-22f,388-38b,1d0-1d2.\n"
-                      "Empty = the usual ports for the card type.");
+    Pstring->Set_help("Guest ports to pass through, hex, e.g. 220-22f,388-38b:8788,1d0-1d2.\n"
+                      "Each range goes to guest port + alias, or to the real port given after ':'\n"
+                      "(388-38b:8788 sends 388h to real 8788h). Real ports 8380-83FF are reserved\n"
+                      "for the IT8888's own DDMA registers; a range that lands there is refused.\n"
+                      "Empty = the usual ports for the card type (sb: base-base+f,388-38b:8788).");
 
     Phex = secprop->Add_hex("alias", Property::Changeable::OnlyAtStart, 0x8000);
     Phex->Set_help("Added to a guest port to get the real port (the high alias window the\n"
                    "bridges forward to the IT8888; 8000 with the standard it8888ctl setup).");
 
-    Pint = secprop->Add_int("ddma rate", Property::Changeable::OnlyAtStart, 100000);
-    Pint->Set_help("Expected DDMA throughput in bytes per second, used to time GUS uploads.");
+    Pint = secprop->Add_int("ddma rate", Property::Changeable::OnlyAtStart, 130000);
+    Pint->Set_help("DDMA throughput in bytes per second used to time GUS uploads. The bridge stays\n"
+                   "off the ISA bus until an upload would end at this rate, then polls for TC every\n"
+                   "10 ms. Keep it at or above the real rate (110-120 KB/s measured).");
+
+    Pint = secprop->Add_int("gus dma poll ms", Property::Changeable::OnlyAtStart, 1);
+    Pint->Set_help("GUS upload: after the expected transfer time, read reg 41h for TC every this many ms.");
+
+    Pint = secprop->Add_int("gus min dma gap ms", Property::Changeable::OnlyAtStart, 2);
+    Pint->Set_help("GUS upload: least real time between finishing one DDMA transfer and arming the next.");
+
+    Pint = secprop->Add_int("gus dma max uploads", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("GUS: stop arming DDMA after this many uploads (0 = no limit). Later kicks get a fake TC\n"
+                   "and no data, so a test can be bounded.");
+
+    Pbool = secprop->Add_bool("gus real irq", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("GUS: pass the game's IRQ selection (base+0Bh) to the card. Off (default): the\n"
+                    "card is told to use no IRQ line and the bridge polls its status port instead.");
+
+    Pstring = secprop->Add_string("trace file", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("Write every bridge message and each DMA step to this file, flushed to disk\n"
+                      "line by line, so it survives a hard freeze. Empty = off.");
+
+    Pint = secprop->Add_int("status poll ms", Property::Changeable::OnlyAtStart, 2);
+    Pint->Set_help("GUS: read the card's IRQ status port every this many ms of emulated time.\n"
+                   "Each read is a round trip through the driver; 1 can starve the emulator.");
 }

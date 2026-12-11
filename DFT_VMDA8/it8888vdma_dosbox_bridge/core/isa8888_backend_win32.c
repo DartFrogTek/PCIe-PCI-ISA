@@ -33,6 +33,7 @@ typedef struct win32_ctx {
   LARGE_INTEGER qpf;
   uint32_t buf_size;
   IT8888_DMA_WRITE *wr;
+  IT8888_DDMA_FINISH_RESULT last_finish; /* what the driver saw at the last finish */
 } win32_ctx;
 
 static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
@@ -50,9 +51,15 @@ static uint64_t w_now_us(void *ctx) {
                         c->qpf.QuadPart);
 }
 
+/* Exact sleep: Sleep() alone can overshoot by a whole scheduler tick, and the
+   GUS upload timing (time from TC to finish) depends on it.  Sleep most of
+   it, spin the rest on the performance counter. */
 static void w_sleep_ms(void *ctx, uint32_t ms) {
-  (void)ctx;
-  Sleep(ms);
+  uint64_t end = w_now_us(ctx) + (uint64_t)ms * 1000u;
+  if (ms >= 3)
+    Sleep(ms - 2);
+  while (w_now_us(ctx) < end)
+    YieldProcessor();
 }
 
 static int w_port_read(void *ctx, uint16_t port, uint8_t *val) {
@@ -130,6 +137,7 @@ static int finish_locked(win32_ctx *c, int *gone) {
       *gone = 1;
     return -1;
   }
+  c->last_finish = res;
   if (gone)
     *gone = (res.CfgCmdStatus == 0xFFFFFFFFu);
   return 0;
@@ -173,6 +181,14 @@ static int w_ddma_finish(void *ctx, int *gone) {
   rc = finish_locked(c, gone);
   LeaveCriticalSection(&c->lock);
   return rc;
+}
+
+static void w_finish_info(void *ctx, uint32_t *retries, uint32_t *cfg54,
+                          uint32_t *cmdstat) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  *retries = c->last_finish.ReadRetries;
+  *cfg54 = c->last_finish.Cfg54Before;
+  *cmdstat = c->last_finish.CfgCmdStatus;
 }
 
 static DWORD WINAPI watchdog_main(LPVOID arg) {
@@ -232,6 +248,7 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   be->dma_write = w_dma_write;
   be->ddma_arm_start = w_ddma_arm_start;
   be->ddma_finish = w_ddma_finish;
+  be->finish_info = w_finish_info;
   be->now_us = w_now_us;
   be->sleep_ms = w_sleep_ms;
   return 0;

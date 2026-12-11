@@ -34,8 +34,11 @@ music, MPU-401 output, and card setup tools such as `pgusinit`.
   the measured 110 KB/s), so nothing else reaches the bridge meanwhile.
   The bridge's poll consumes the card's TC flag, so TC (reg 41h bit 6) and the
   DMA IRQ (status bit 7) are handed to the game from latches.
-- **IRQ**: the status port (base+6) is polled once per emulated millisecond and
-  the guest IRQ follows it. No INTx is needed.
+- **IRQ**: the status port (base+6) is polled every `status poll ms` (default 2)
+  of emulated time and the guest IRQ follows it. No INTx is needed, so the game's
+  IRQ latch write (base+0Bh) reaches the card as 'no IRQ' unless `gus real irq`
+  is on: where the IT8888 sends an ISA IRQ is unknown and the driver's ISR
+  claims its INTx unconditionally, a storm risk.
 
 `card = sb` (PicoGUS in SB mode, or a real Sound Blaster):
 
@@ -116,26 +119,50 @@ If the script cannot make its edits on a newer DOSBox-X, do them by hand:
 
 ## Run
 
-1. Install and start the `it8888vdma` driver as before.
-2. Put the card in the mode you want (`pgusinit`, or the PicoGUS control port).
-3. Elevated PowerShell: `.\start_isa8888.ps1 -Card gus` (or `sb`). Close
-   `it8888ctl` afterwards.
-4. Add a block from `dosbox-x/isa8888.conf.example` to `dosbox-x.conf` and turn
+**Quick GUS Doom test:** double-click `dev_gus_doom.bat`. It elevates, runs the card setup only on the first run after each boot, starts DOSBox-X with `gus-doom.conf`, a crash-safe trace and Doom (8 GUS uploads by default, `-MaxUploads 0` for no limit), keeps old traces/logs, and copies a report to the clipboard (also `isa8888-test\last-report.txt`). `-DryRun` prints the commands only.
+
+
+1. Bind the IT8888 to the `it8888vdma` driver. The floppy driver
+   (`dftfdc`) matches the same hardware ID and has a newer date, so pick
+   "IT8888 PCI-to-ISA VDMA/DDMA Diagnostic Driver" by hand in Device Manager
+   (Update driver > Browse > Let me pick).
+2. **Once per boot**, elevated, from `..\it8888vdma_win10_predosbox`:
+   `it8888ctl init`, `it8888ctl bridge-iowin 0 28 3 0x8000 0x8fff`,
+   `it8888ctl bridge-iowin 3 0 0 0x8000 0x8fff`. **Never twice in one boot**
+   (see Open hardware questions).
+3. Put the card in the mode you want (`pgusinit`, or the PicoGUS control port
+   mapped with `cfgwrite 0x60 4 0xe20081d0`).
+4. Elevated PowerShell: `.\start_isa8888.ps1 -Card gus` (or `sb`). It does not
+   run init or bridge-iowin; it checks `info` (stops if cmd/status reads
+   FFFFFFFF) and writes the decode windows only. Close `it8888ctl` afterwards.
+5. Add a block from `dosbox-x/isa8888.conf.example` to `dosbox-x.conf` and turn
    off the emulated device on the same ports.
-5. Start DOSBox-X. The log shows the port mapping, for example
-   `ISA8888: guest ports 240-24F -> real 8240-824F`, and on exit a line of
+6. Start DOSBox-X. The log shows the port mapping, for example
+   `ISA8888: guest ports 388-38B -> real 8788-878B`, and on exit a line of
    counters (port reads/writes, DDMA transfers, IRQs, watchdog finishes).
-6. In the guest set `ULTRASND=240,1,1,5,5` or `BLASTER=A220 I5 D1 T3` to match.
+7. In the guest set `ULTRASND=240,1,1,5,5` or `BLASTER=A220 I5 D1 T3` to match.
 
 `[isa8888]` settings: `enabled`, `card` (`generic`/`gus`/`sb`), `base`, `irq`,
-`dma`, `ports` (hex list, default per card), `alias` (default `8000`),
-`ddma rate` (bytes/s, default 100000).
+`dma`, `ports`, `alias` (default `8000`), `ddma rate` (bytes/s, default
+130000: a GUS upload is left alone until it would end at this rate, then reg 41h
+is polled every 10 ms, so keep it above the real 110-120 KB/s), `status poll ms`
+(default 2; 1 starved DOSBox-X with `cycles=max`), `gus real irq` (default off),
+`trace file` (every bridge message and DMA step, committed to disk line by line so
+it survives a hard freeze). On exit the log also shows port access time; 20 us
+average was measured on 2026-12-11.
+
+`ports` is a hex list of guest ranges. Each range goes to guest port + `alias`,
+or to an explicit real port after `:`: `388-38b:8788` sends 388h-38Bh to real
+8788h-878Bh. Defaults: gus `240-24f,340-347`; sb `220-22f,388-38b:8788`.
+**Real ports 8380h-83FFh are the IT8888's own DDMA registers** (the driver's
+init puts channel 0 at 8380h), so the bridge refuses to start if any range
+lands there; that is why OPL cannot use the plain 8000h alias.
 
 ## Bring-up order
 
 Each step only adds one unproven thing. Stop at the first surprise.
 
-1. **OPL only** (`card = generic`, `ports = 388-38b`, PicoGUS in SB/AdLib
+1. **OPL only** (`card = generic`, `ports = 388-38b:8788`, PicoGUS in SB/AdLib
    mode). Any game with AdLib music. Proves the backend, the port mapping and
    the IOCTL rate. No DMA, no IRQ.
 2. **GUS PIO** (`card = gus`, `dma = -1`). `ULTRINIT`, then a player that pokes
@@ -167,8 +194,24 @@ Each step only adds one unproven thing. Stop at the first surprise.
 - **Driver cleanup on close.** If DOSBox-X crashes with a channel armed, the
   watchdog dies with it. The driver should finish the channel when its handle
   closes.
-- **OPL window value** in `start_isa8888.ps1` for SB mode is by analogy with
-  the proven 240h window.
+- **OPL window value** in `start_isa8888.ps1` for SB mode (`cfg5C =
+  e2008788`) and the SB window (`cfg58 = e4008220`) are not confirmed on
+  hardware.
+- **Second init in one boot froze the machine (2026-12-11).** The old
+  `start_isa8888.ps1` re-ran `init` and both `bridge-iowin` commands on a
+  bridge that was already set up that boot, and the PC hard-froze. The script
+  no longer does either; do them once per boot by hand.
+- **58h/60h read back as FFFFFFFF (2026-12-11).** After
+  `cfgwrite 0x58 4 0xe4008220`, `cfgread` of 58h and of 60h both returned
+  0xFFFFFFFF. The window written to 60h just before had worked (PicoGUS
+  firmware string read through it). Cause not known: the registers may not
+  read back through this path, or the IT8888 had stopped answering config
+  space. `start_isa8888.ps1` now checks `info` first.
+- **Window size code.** The low bits of the top byte of a decode window look
+  like a size code: `e2` = 4 ports, `e3` = 8, `e4` = 16, judging by
+  `applydefs.ps1` (220h `e4`, 330h `e3`, 388h `e2`). Then the proven GUS
+  value `e2008240` covers only 240h-243h, and the GUS profile, which polls
+  base+6, probably needs `e4008240`. Unverified.
 
 ## Tests
 
@@ -180,4 +223,5 @@ Simulates the clock, the DDMA channel, a GF1 and an SB DSP, plus a guest with
 an 8237 and RAM. It checks data integrity end to end (GUS upload including a
 wrap inside the 64 KB page; SB single cycle; 8 seconds of SB auto-init with a
 game-style refill after every IRQ), IRQ counts and timing, the 8237 shadow,
-and the safety rules above.
+the `ports` syntax including `:realport`, the refusal of ranges that land on
+8380h-83FFh, and the safety rules above.

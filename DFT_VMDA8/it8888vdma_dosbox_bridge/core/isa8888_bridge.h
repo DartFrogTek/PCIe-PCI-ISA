@@ -25,6 +25,9 @@ extern "C" {
 
 #define ISA8888_MAX_RANGES 16
 #define ISA8888_DMA_MAX 65536u
+/* Real ports of the IT8888's DDMA slave registers after the driver's init. */
+#define ISA8888_DDMA_REG_FIRST 0x8380u
+#define ISA8888_DDMA_REG_LAST 0x83FFu
 
 enum isa8888_card {
   ISA8888_CARD_GENERIC = 0, /* port passthrough only */
@@ -57,10 +60,23 @@ typedef struct isa8888_config {
 
   /* GUS upload: the proven "arm, kick, wait, finish" sequence, run to
      completion inside the kick write with no other bridge access. */
-  uint32_t ddma_rate;        /* expected DDMA bytes/s (0 = 100000) */
-  uint32_t dma_settle_ms;    /* extra wait before the first TC poll (0 = 10) */
-  uint32_t dma_poll_ms;      /* TC poll interval (0 = 10) */
+  uint32_t ddma_rate;        /* DDMA bytes/s; the first TC poll waits for the
+                                transfer to end at this rate, so keep it at or
+                                above the real rate (0 = 130000) */
+  uint32_t dma_settle_ms;    /* least wait before the first TC poll (0 = 1) */
+  uint32_t dma_poll_ms;      /* TC poll interval (0 = 1) */
+  uint32_t dma_min_gap_ms;   /* least host time from a finish to the next arm (0 = 2) */
+  uint32_t dma_max_uploads;  /* GUS: stop arming after this many uploads (0 = no limit) */
   uint32_t dma_timeout_ms;   /* give up waiting for TC (0 = 3000) */
+
+  /* GUS: read the IRQ status port once every this many ticks (1 tick = 1 ms
+     of emulated time).  Every read is a driver round trip, so polling every
+     tick can eat the emulator's whole time slice (0 = 2). */
+  uint32_t status_poll_ticks;
+
+  /* GUS: pass the guest's IRQ latch (base+0Bh) selection to the card.  Off:
+     the card is told 'no IRQ' and interrupts come only from polling. */
+  int gus_real_irq;
 
   /* SB streaming */
   uint32_t sb_run_max;       /* max bytes per DDMA arm in auto-init (0 = 32768) */
@@ -100,6 +116,10 @@ typedef struct isa8888_backend {
   /* Mask + master clear (posted writes only).  *gone = 1 if the IT8888 did
      not answer afterwards; the bridge must then stop touching it. */
   int (*ddma_finish)(void *ctx, int *gone);
+  /* Optional: what the driver reported at the last finish (config-read
+     retries, cfg 54h retry/discard overflow bits, cfg 04h). */
+  void (*finish_info)(void *ctx, uint32_t *retries, uint32_t *cfg54,
+                      uint32_t *cmdstat);
   uint64_t (*now_us)(void *ctx);
   void (*sleep_ms)(void *ctx, uint32_t ms);
 } isa8888_backend;
@@ -121,6 +141,8 @@ typedef struct isa8888_stats {
   uint32_t ddma_arms, ddma_finishes, ddma_timeouts;
   uint32_t irqs_raised;
   uint64_t dma_bytes;
+  uint64_t io_us_total;  /* wall time spent in backend port reads/writes */
+  uint32_t io_us_max;    /* slowest single port access */
 } isa8888_stats;
 
 typedef struct isa8888_bridge isa8888_bridge;
@@ -130,7 +152,11 @@ void isa8888_config_defaults(isa8888_config *cfg, int card);
 /* Add guest ports [first,last] mapped to host ports starting at host_first. */
 int isa8888_config_add_range(isa8888_config *cfg, uint16_t first, uint16_t last,
                              uint16_t host_first);
-/* Parse "220-22f,388-38b,1d0" (hex) and add each range at guest+alias. */
+/* Parse "220-22f,388-38b:8788,1d0" (hex) and add each range.  A range is
+   placed at guest+alias, or at an explicit real port given after ':' (the
+   first guest port of the range maps to it).  Real ports 8380-83FF are the
+   IT8888's own DDMA registers; isa8888_create refuses any range that lands
+   there. */
 int isa8888_config_parse_ports(isa8888_config *cfg, const char *spec,
                                uint16_t alias);
 
