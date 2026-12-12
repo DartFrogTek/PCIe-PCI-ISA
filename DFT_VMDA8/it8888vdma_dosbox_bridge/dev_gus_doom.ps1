@@ -211,7 +211,7 @@ if ($Music) {
     }
     Say ""
     Say "Music on the GUS: $($pats.Count) patches in $ultra\MIDI, ULTRADIR=C:\ULTRASND."
-    Say "Doom loads the instruments into the card at startup (by PIO: expect a few seconds with the window frozen)."
+    Say "Doom loads the instruments into the card at startup (by $(if ($Upload -eq 'ddma') { 'DDMA, about 8 ms per KB' } else { 'PIO' }): expect a few seconds with the window frozen)."
     $orig = Join-Path $doomDir "DEFAULT.ORG"
     $cfgPath = Join-Path $doomDir "DOOMGUSM.CFG"
     if (-not $DryRun) {
