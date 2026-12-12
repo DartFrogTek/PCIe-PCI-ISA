@@ -1,39 +1,40 @@
 # pgus_set_sb_mode_safe.ps1
-# Set the PicoGUS boot mode to Sound Blaster (5) and save it, then restore the
-# bridges.  The smallest variation of pgus_set_gus_mode_safe.ps1 (2026-12-12):
+# Set the PicoGUS boot mode to Sound Blaster (5) and save it (2026-12-12).
 #
-#   same as the GUS script : bridge-iowin x2, cfgwrite 0x60 4 0xe20081d0,
-#                            pgus-write8 0x03 <mode>, pgus-write8 0xE1 0xFF,
-#                            no CMD_REBOOT, restore_8888_8893_min.ps1 at the end
-#   different              : the reads before any write are it8888ctl_dev.exe
-#                            pgus-check (timed; stops at 20 ms or more or FF),
-#                            and the script stops WITHOUT WRITING unless the
-#                            firmware is v4.1.1 in the expected mode and the SB
-#                            settings are 220h / IRQ 5 / DMA 1 (it never writes
-#                            port, IRQ or DMA); every step is logged to disk
-#                            before it runs; the shared boot marker is checked
-#                            and written; 2 s of quiet after the save (the card
-#                            erases a flash sector then and stalls the bus).
+# Bridge side: the one sequence recorded working on this machine (2026-12-11
+# 08:37-08:44 and 08:52; transcript of that session).  On a fresh boot:
 #
-# Run elevated on a FRESH BOOT, before any other card setup (no dev_gus_doom,
-# no dev_sb_setup, no it8888ctl init this boot), with DOSBox-X closed:
+#   it8888ctl init
+#   it8888ctl bridge-iowin 0 28 3 0x8000 0x8fff
+#   it8888ctl bridge-iowin 3 0 0 0x8000 0x8fff
+#   it8888ctl cfgwrite 0x60 4 0xe20081d0          (PicoGUS control 1D0h at 81D0h)
+#   it8888ctl pgus-fwstring 32  -> "picogus-gus v4.1.1"
+#   it8888ctl pgus-write8 0x03 0x05; pgus-write8 0xE1 0xFF
+#   (pgus-read8 0x03 -> 05; a cold power cycle -> "picogus-sb-dbopl3 v4.1.1")
 #
-#   cd C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_win10_predosbox
+# Differences from that record: the reads are it8888ctl_dev.exe pgus-check
+# (timed, stops at 20 ms or more or all-FF); no CMD_REBOOT (E2h was sent on
+# 12-11 and did not switch the firmware anyway); every step is logged to disk
+# before it runs; 2 s of quiet after the save.  No restore_8888_8893_min.ps1:
+# the boot ends in a power-off.
+#
+# init, bridge-iowin and cfg60 run at most once per boot (shared boot marker,
+# %TEMP%\isa8888-setup-boot.txt, "<boot> pgus-mode").  Use, on a FRESH boot
+# with no other card setup and DOSBox-X closed, from it8888vdma_win10_predosbox:
+#
 #   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -WhatIf
-#   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1
+#   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -CheckOnly
+#       (window setup + read-only check; nothing written to the card)
+#   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -WriteOnly
+#       (same boot: no window setup again; checks again, then the two writes)
 #
-# Then shut down, switch the power off at the wall or PSU switch for 30 s,
-# and boot.  Back to GUS mode later, the same way:
-#
-#   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -BackToGus
-#
-# Protocol checked against polpo/picogus tag v4.1.1 (commit 74f57e5):
-# control port 1D0h, knock CCh, select, value on 1D2h (1D1h low byte);
-# CMD_BOOTMODE 03h (GUS_MODE 1, SB_MODE 5), CMD_SAVE E1h, CMD_REBOOT E2h;
-# the boot loader picks the firmware from the saved startupMode at power-on.
+# Then shut down and power off at the wall or PSU switch for 30 s.  A run with
+# neither switch does all of it at once.  -BackToGus does the same towards GUS.
 
 param(
     [switch]$BackToGus,
+    [switch]$CheckOnly,
+    [switch]$WriteOnly,
     [switch]$WhatIf,
     [string]$CheckLogForTest = ""   # dry runs only: parse this pgus-check log instead of running it
 )
@@ -48,8 +49,12 @@ $logf   = Join-Path $here "pgus-mode-$stamp.log"
 $chkLog = Join-Path $here "pgus-check-$stamp.log"
 $dry    = $WhatIf -or $CheckLogForTest
 
-if ($BackToGus) { $toMode = 1; $toName = "GUS"; $fromMode = 5; $fromFw = "picogus-sb v4.1.1"; $toFw = "picogus-gus v4.1.1" }
-else            { $toMode = 5; $toName = "SB";  $fromMode = 1; $fromFw = "picogus-gus v4.1.1"; $toFw = "picogus-sb v4.1.1" }
+# Firmware strings: "picogus-gus v4.1.1" read on 12-11 08:37; "picogus-sb-dbopl3
+# v4.1.1" read on 12-11 08:44 after the switch (this card's SB firmware is the
+# DBOPL3 build of the multifw bundle).
+$gusFw = "picogus-gus v4.1.1"; $sbFw = "picogus-sb-dbopl3 v4.1.1"
+if ($BackToGus) { $toMode = 1; $toName = "GUS"; $fromMode = 5; $fromFw = $sbFw;  $toFw = $gusFw }
+else            { $toMode = 5; $toName = "SB";  $fromMode = 1; $fromFw = $gusFw; $toFw = $sbFw }
 
 # Every line goes to the log file before the step it names runs (Add-Content
 # opens, writes and closes the file each time, so it is on disk).
@@ -60,8 +65,7 @@ function Log([string]$s) {
 }
 function Stop-Here([string]$why) {
     Log "STOP: $why"
-    Log "end: nothing more was sent to the card. $(if ($script:opened) { 'Bridges restored.' })"
-    if ($script:opened -and -not $dry) { & powershell -ExecutionPolicy Bypass -File (Join-Path $here "restore_8888_8893_min.ps1") }
+    Log "end: nothing more was sent to the card."
     exit 1
 }
 function Ctl([string]$exe, [string[]]$a) {
@@ -76,37 +80,42 @@ function Ctl([string]$exe, [string[]]$a) {
     return $r
 }
 
-$script:opened = $false
-Log "pgus_set_sb_mode_safe: set the PicoGUS boot mode to $toName ($toMode) and save$(if ($WhatIf) { ' (-WhatIf: nothing is run)' })$(if ($CheckLogForTest) { ' (test: parsing ' + $CheckLogForTest + ')' })"
+if ($CheckOnly -and $WriteOnly) { Write-Host "Use -CheckOnly or -WriteOnly, not both."; exit 2 }
+$what = $(if ($CheckOnly) { "check only, nothing written" } elseif ($WriteOnly) { "write step" } else { "check and write" })
+Log "pgus_set_sb_mode_safe: boot mode $toName ($toMode), $what$(if ($WhatIf) { ' (-WhatIf: nothing is run)' })$(if ($CheckLogForTest) { ' (test: parsing ' + $CheckLogForTest + ')' })"
 if (-not $dry) { Log "log: $logf" }
 
 # --- checks before anything touches the hardware ---------------------------
-foreach ($p in @($Ctl, $CtlDev, (Join-Path $here "restore_8888_8893_min.ps1"))) {
-    if (-not (Test-Path $p)) { Stop-Here "missing $p" }
-}
+foreach ($p in @($Ctl, $CtlDev)) { if (-not (Test-Path $p)) { Stop-Here "missing $p" } }
 if (-not $dry -and (Get-Process dosbox-x, it8888ctl, it8888ctl_dev -ErrorAction SilentlyContinue)) {
     Stop-Here "close DOSBox-X and it8888ctl first (the driver allows one user at a time)"
 }
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")
+$markWhat = ""
 if (Test-Path $mark) {
     $mw = (Get-Content $mark -Raw).Trim() -split '\s+'
-    if ($mw[0] -eq $boot) {
-        Stop-Here "card setup already ran this boot ($(if ($mw.Count -gt 1) { $mw[1] } else { 'gus' })). Opening the bridge windows a second time in one boot froze the PC on 2026-12-11. Shut down, power off, boot, and run this script first."
-    }
+    if ($mw[0] -eq $boot) { $markWhat = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" }) }
 }
-Log "boot ${boot}: no card setup has run this boot (marker $mark)"
+if ($markWhat -and $markWhat -ne "pgus-mode") {
+    Stop-Here "this boot was already set up for '$markWhat'. The mode switch needs a fresh boot (a second init + bridge-iowin in one boot froze the PC on 2026-12-11). Shut down, power off, boot, and run this first."
+}
+$opened = ($markWhat -eq "pgus-mode")
+if ($WriteOnly -and -not $opened) { Stop-Here "-WriteOnly needs the -CheckOnly run of this same boot first (it opens the windows); none ran this boot." }
 
-# --- 1. windows: as pgus_set_gus_mode_safe.ps1 ------------------------------
-# From here on, the marker says this boot belongs to the mode switch, so
-# neither dev_gus_doom.ps1 nor dev_sb_setup.ps1 opens the windows again.
-if (-not $dry) { "$boot pgus-mode" | Set-Content $mark }
-Log "marker: $boot pgus-mode"
-$script:opened = $true
-Log "step 1: open the high bridge window only (as the GUS script)"
-Ctl $Ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null
-Ctl $Ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
-Log "step 2: map the PicoGUS control port 1D0h at 81D0h (cfg60; replaces the GUS 240h window for this boot)"
-Ctl $Ctl @("cfgwrite", "0x60", "4", "0xe20081d0") | Out-Null
+# --- 1. bridge side, once per boot: as recorded on 12-11 ---------------------
+if ($opened) {
+    Log "step 1-2: skipped: init, bridge-iowin and cfg60 already ran this boot (marker $boot pgus-mode)"
+} else {
+    Log "boot ${boot}: no card setup has run this boot"
+    if (-not $dry) { "$boot pgus-mode" | Set-Content $mark }
+    Log "marker: $boot pgus-mode (from here on no other setup runs this boot, and this script will not repeat steps 1-2)"
+    Log "step 1: init and the high bridge window, as on 12-11"
+    Ctl $Ctl @("init") | Out-Null
+    Ctl $Ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null
+    Ctl $Ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
+    Log "step 2: map the PicoGUS control port 1D0h at 81D0h (cfg60; nothing else uses cfg60 this boot)"
+    Ctl $Ctl @("cfgwrite", "0x60", "4", "0xe20081d0") | Out-Null
+}
 
 # --- 2. read-only check -----------------------------------------------------
 Log "step 3: read-only check (timed; stops at the first access of 20 ms or more): protocol, firmware string, boot mode, SB settings"
@@ -133,6 +142,7 @@ if (-not $WhatIf) {
     Log ("card: protocol {0}, firmware '{1}', boot mode {2}, SB port {3}h type {4} IRQ {5} DMA {6}" -f $v.protocol, $v.fwstring, $v.bootmode, $v.sbport, $v.sbtype, $v.sbirq, $v.sbdma)
     if ($v.protocol -ne "4") { Stop-Here "protocol $($v.protocol), expected 4 (PicoGUS v4.1.1)" }
     if ($v.fwstring -eq $toFw -and $v.bootmode -eq "$toMode") { Stop-Here "the card already runs '$toFw' in mode ${toMode}: nothing to do" }
+    if ($v.fwstring -eq $fromFw -and $v.bootmode -eq "$toMode") { Stop-Here "boot mode $toMode is already saved (it takes effect at power-on): nothing to write. Shut down and power off at the wall or PSU switch for 30 s." }
     if ($v.fwstring -ne $fromFw) { Stop-Here "firmware string '$($v.fwstring)', expected '$fromFw'" }
     if ($v.bootmode -ne "$fromMode") { Stop-Here "boot mode $($v.bootmode), expected $fromMode" }
     if (-not $BackToGus -and ($v.sbport -ne "220" -or $v.sbirq -ne "5" -or $v.sbdma -ne "1")) {
@@ -140,17 +150,16 @@ if (-not $WhatIf) {
     }
     Log "check OK"
 }
+if ($CheckOnly) {
+    Log "end: check done, nothing written to the card, no freeze. The windows stay open for this boot: paste this output, then (same boot) run with -WriteOnly, or shut down."
+    exit 0
+}
 
-# --- 3. the two writes: as pgus_set_gus_mode_safe.ps1 -----------------------
+# --- 3. the two writes: as on 12-11 ------------------------------------------
 Log "step 4: WRITE CMD_BOOTMODE (03h) = $toMode ($toName): knock CCh and select 03h at 81D0h, then $toMode at 81D2h"
 Ctl $Ctl @("pgus-write8", "0x03", ("0x{0:X2}" -f $toMode)) | Out-Null
 Log "step 5: WRITE CMD_SAVE (E1h) = FFh: the card stores its settings in flash"
 Ctl $Ctl @("pgus-write8", "0xE1", "0xFF") | Out-Null
-Log "step 6: 2 s with nothing on the bus (flash erase and write on the card); no CMD_REBOOT, no reads of the card after the save"
+Log "step 6: 2 s with nothing on the bus (flash erase and write on the card); no CMD_REBOOT, no more card access"
 if (-not $dry) { Start-Sleep -Seconds 2 }
-
-# --- 4. restore: as pgus_set_gus_mode_safe.ps1 ------------------------------
-Log "step 7: restore the bridge windows (write-only, restore_8888_8893_min.ps1)"
-if (-not $dry) { & powershell -ExecutionPolicy Bypass -File (Join-Path $here "restore_8888_8893_min.ps1") }
-$script:opened = $false
 Log "end: boot mode $toName saved, no freeze. Now shut down Windows, switch the power off at the wall or PSU switch for 30 s, then boot."

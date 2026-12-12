@@ -1,6 +1,6 @@
 # SB step test and PicoGUS SB mode: for the coordinator's review
 
-Status 2026-12-12 07:45, second revision (after the coordinator's review):
+Status 2026-12-12 07:55, third revision (-CheckOnly/-WriteOnly, init added, restore dropped):
 - Code and a write-up only. No it8888ctl run, no card access, nothing
   committed.
 - Nothing has been sent to the person yet.
@@ -79,57 +79,146 @@ port. It is in
 
 ## 2. Mode switch: `pgus_set_sb_mode_safe.ps1`
 
-The script is in `DFT_VMDA8\it8888vdma_win10_predosbox`, next to
-`pgus_set_gus_mode_safe.ps1`.
+The script is in `DFT_VMDA8\it8888vdma_win10_predosbox`. Third revision:
+`init` added, `-CheckOnly` and `-WriteOnly` added, restore script dropped.
 
-### Same as the GUS script
-- the `dist\Debug_x64\it8888ctl.exe` it uses
-- `bridge-iowin 0 28 3 0x8000 0x8fff` and `bridge-iowin 3 0 0 0x8000 0x8fff`
-- `cfgwrite 0x60 4 0xe20081d0`
-- `pgus-write8 0x03 <mode>` and `pgus-write8 0xE1 0xFF`
-- no CMD_REBOOT
-- `restore_8888_8893_min.ps1` at the end
-- no `init`: the GUS script does not run init either
+### What happened on 2026-12-11 (from the session transcript)
+These are the person's own pasted outputs, all with
+`.\dist\Debug_x64\it8888ctl.exe`.
 
-### Different from the GUS script
-- **Reads first.** Before any write, `it8888ctl_dev.exe pgus-check` replaces
-  `pgus-protocol` and `pgus-fwstring`. It stops at a slow, refused or
-  all-ones read.
-- **Stops without writing unless all of these hold:**
+| Time | Commands | Result |
+|---|---|---|
+| 08:36 | `info` | Fresh boot. Driver started, cfg40-54 at power-on values (cfg40=00000000), so init had not run yet |
+| 08:36 | (my instruction for step A) | init, both bridge-iowin, cfgwrite 0x60 4 0xe20081d0, pgus-write8 0x03 0x05, pgus-write8 0xE1 0xFF |
+| 08:37 | bridge-iowin 3 0 0 ..., cfgwrite 0x60 4 0xe20081d0, pgus-fwstring 32 | `picogus-gus v4.1.1`. The paste starts at the second bridge-iowin; the init and first bridge-iowin lines are off the top. Guess: run as instructed |
+| 08:38 | pgus-write8 0x03 0x05, pgus-write8 0xE1 0xFF, **pgus-write8 0xE2 0xFF** (reboot, not instructed), 2 s, pgus-fwstring | Still `picogus-gus v4.1.1`: the live reboot did not switch the firmware. No freeze |
+| 08:39 | pgus-read8 0x03 | `05`: the mode write and the save worked |
+| (cold power cycle) | | |
+| 08:44 | init, bridge-iowin x2, cfgwrite 0x60 4 0xe20081d0, pgus-fwstring 32 | `picogus-sb-dbopl3 v4.1.1`: SB mode after the cold boot |
+| 08:52 | (new boot) info, init, bridge-iowin x2, cfg60 = e20081d0, pgus-fwstring | `picogus-sb-dbopl3 v4.1.1` again |
+| 08:52 | **cfgwrite 0x58 4 0xe4008220, then cfgwrite 0x60 4 0xe2008388**, cfgread 0x58 | 58h read **FFFFFFFF** |
+| 08:53 | (my next instruction) | step B writes, then `start_isa8888.ps1 -Card sb`, then DOSBox-X |
+| (gap) | the four SB lock-ups | the person's later messages are mostly not pasted |
+| 09:47 | `.\pgus_set_gus_mode_safe.ps1` | refused by the execution policy, nothing ran |
+| 10:35 | (after a driver reinstall) init, bridge-iowin x2, GUS windows, gus-known-good-selftest | **PASSED**: the card was in GUS mode again |
+
+**How the card got back to GUS mode is not recorded.**
+- The card was back in GUS mode by 10:35, and there was no time for a cold
+  boot between 10:33 and 10:35. So the switch happened before 10:33.
+- The only attempt on record in that window is `pgus_set_gus_mode_safe.ps1`
+  at 09:47, which was refused. My hint about `-ExecutionPolicy Bypass` came
+  only at 10:33.
+- Guess: the person ran it another way (or used pgusinit) without pasting it,
+  and the lock-up reboots supplied the power cycle.
+- So that script stays unproven, as you said. What is proven is the manual
+  sequence from 08:37-08:44: init, bridge-iowin x2, cfg60, then the reads,
+  the mode write and the save.
+
+**What this means for the freeze (flagged):**
+- At 08:52 the person wrote **cfg60 = E2008388**: OPL at real port 8388h.
+- `init` places the IT8888's own DDMA registers at 8380h-83FFh. That window
+  therefore claimed four of the bridge's own register ports.
+- Right after that, the config reads returned FFFFFFFF. The next instructed
+  step was `start_isa8888.ps1 -Card sb`, which matches the person's memory of
+  where it froze.
+- This overlap was found later that day: the OPL window was moved to 8788h,
+  and the bridge now refuses 8380-83FF.
+- Guess: the overlap, not cfg58 = E4008220, is the likelier cause.
+- cfg58 was written and then read back as FFFFFFFF only after the cfg60
+  write, so this record cannot clear or blame cfg58 by itself.
+- None of the new scripts write 8388 anywhere. dev_sb_setup writes cfg58 only.
+
+### Bridge-side operations in the script, and where each comes from
+| Step | Operation | Device | Provenance |
+|---|---|---|---|
+| 1 | `it8888ctl init` | IT8888 config 40h-54h, as the driver's init sets them | 08:44 and 08:52 (12-11), and every dev_gus_doom boot |
+| 1 | `bridge-iowin 0 28 3 0x8000 0x8fff` | root port 0:28.3: I/O decode on, I/O window 8000-8FFF | the same |
+| 1 | `bridge-iowin 3 0 0 0x8000 0x8fff` | IT8893 bridge 3:0.0: I/O window 8000-8FFF | the same |
+| 2 | `cfgwrite 0x60 4 0xe20081d0` | IT8888 I/O space 2: 1D0h-1D3h at real 81D0h | 08:37, 08:44, 08:52 (12-11) |
+| 3 | `it8888ctl_dev pgus-check` | port I/O to 81D0 (writes CCh and the select), 81D1 and 81D2 (reads) | new tool. Same accesses as pgus-protocol, pgus-fwstring and pgus-read8, recorded 08:37-08:52; adds timing |
+| 4 | `pgus-write8 0x03 0x05` | 81D0 = CC, 81D0 = 03, 81D2 = 05 | 08:38 (12-11), read back as 05 at 08:39 |
+| 5 | `pgus-write8 0xE1 0xFF` | 81D0 = CC, 81D0 = E1, 81D2 = FF | 08:38 (12-11) |
+
+- **init runs first, as in every recorded success.** Port I/O to 81D0-81D2
+  without init has never been recorded working. Even the 08:37 paste was
+  meant to follow init (it is cut off at the top).
+- **init still runs once per boot.** The marker makes the script refuse if
+  any setup ran this boot. `-WriteOnly`, or a plain run after `-CheckOnly`,
+  skips steps 1-2.
+- **CMD_REBOOT is left out.** It was sent at 08:38 on 12-11 and did nothing
+  visible. The firmware switch happened at the cold boot.
+
+### `restore_8888_8893_min.ps1`: dropped
+Line by line, it makes these config writes:
+
+| Device | Register | Value | Meaning |
+|---|---|---|---|
+| root port 0:28.3 | 04h command (16-bit) | 0404 | I/O decode off (the value bridge-iowin found before it switched it on: "command old=0x0404") |
+| | 1Ch I/O base | F0 | |
+| | 1Dh I/O limit | 00 | base > limit: no I/O window (bridge-iowin found F0/00 before) |
+| | 30h I/O base upper | 0000 | |
+| | 32h I/O limit upper | 0000 | |
+| IT8893 3:0.0 | 04h command | 0407 | |
+| | 1Ch I/O base | F1 | |
+| | 1Dh I/O limit | 01 | no I/O window. Before bridge-iowin these read 00/00, so this is not the exact old value |
+| | 30h / 32h upper | 0000 / 0000 | |
+
+- **No recorded run:** there is no output from it anywhere in the transcript
+  or the repo. It is only called from `pgus_set_gus_mode_safe.ps1`, which
+  was refused at 09:47.
+- **Why drop it:** the boot ends in a power-off, and a cold boot resets all
+  of these registers anyway (the 08:36 and 08:52 `info` outputs show
+  power-on values).
+- It would add 10 config writes, unrecorded, and not quite the original
+  values. So I dropped it.
+
+### cfg60 in that boot and the next
+- **This boot:** after the script, the only things that run are another
+  pgus-check and the writes. Both use 81D0. dev_gus_doom refuses to touch
+  the real card on a "pgus-mode" boot, and dev_sb_setup refuses to run.
+  Nothing else in the flow needs the GUS 240h window.
+- **The next boot:** the cold boot resets cfg60. dev_sb_setup never writes or
+  reads cfg60; init leaves it alone.
+- **sb-step-test:** the preflight reads cfg5C and cfg60 only to print them;
+  only cfg58 = E4008220 is required.
+- So nothing depends on cfg60's GUS value.
+
+### `-CheckOnly` and `-WriteOnly`
+- **`-CheckOnly`:**
+  1. On a fresh boot, marks the boot "pgus-mode".
+  2. Runs steps 1-2.
+  3. Runs pgus-check and prints protocol, firmware string, boot mode and SB
+     settings.
+  4. Applies the same stop rules. Writes nothing to the card.
+  5. Ends with "end: check done, nothing written to the card, no freeze".
+- **`-WriteOnly`:**
+  - Only on a boot that `-CheckOnly` already set up; otherwise it stops.
+  - Skips steps 1-2.
+  - Runs pgus-check again, with the same stop rules, then the two writes, then
+    2 s of quiet.
+- **A plain run:** on a fresh boot it does everything. After `-CheckOnly` in
+  the same boot it acts like `-WriteOnly`.
+- **Stop rules (no write unless all hold):**
   - protocol 4
   - firmware string exactly `picogus-gus v4.1.1`
   - boot mode 1
-  - SB port 220h, IRQ 5 and DMA 1
-- **Never writes port, IRQ or DMA.** If they differ, it stops and prints them.
-- **"Nothing to do".** If the card already runs `picogus-sb v4.1.1` in mode 5,
-  it stops and says so.
-- **Logging.** Every step goes to `pgus-mode-<date>.log` before it runs, and
-  the check has its own `pgus-check-<date>.log`.
-- **Boot marker.** The script refuses if any card setup ran this boot. Before
-  opening the windows it writes "<boot> pgus-mode" to the shared marker, so
-  neither setup can open them again in the same boot.
-- **Quiet after the save.** It waits 2 s after CMD_SAVE with nothing on the
-  bus, and never reads the card after the save. In v4.1.1 the save erases and
-  writes a flash sector with interrupts off, right after the write that asked
-  for it. A card access during that time would stall (guess: tens to a few
-  hundred ms).
-- **Return path.** `-BackToGus` does the same in reverse: it expects
-  `picogus-sb v4.1.1` in mode 5, then writes mode 1 and saves.
-- **Dry runs.** `-WhatIf` prints the exact commands and runs nothing.
-  `-CheckLogForTest <log>` is for dry runs only.
+  - SB 220h / IRQ 5 / DMA 1
+  - Port, IRQ and DMA are never written.
+- **Other stops:**
+  - Already in SB mode (`picogus-sb-dbopl3 v4.1.1` in mode 5): "nothing to
+    do".
+  - SB mode already saved but not yet power-cycled (GUS firmware, mode 5):
+    "power off now".
+- **`-BackToGus`:** the same, expecting `picogus-sb-dbopl3 v4.1.1` in mode 5,
+  and it writes mode 1.
 
 ### Writes to the card through the bridge (flagged)
-The only writes from Windows are these:
-- **IT8888 and bridge config writes:** the two `bridge-iowin` calls, and
-  `cfgwrite 0x60 4 0xe20081d0`.
-- **Card port writes for the check:** 9 knocks plus 9 selects, all read-only
-  in effect. These are 18 of pgus-check's 40 port accesses; the other 22 are
-  reads.
-- **The real writes:** `pgus-write8 0x03 0x05`, which writes CCh and 03h to
-  81D0 and 05h to 81D2. Then `pgus-write8 0xE1 0xFF`, which writes CCh and
-  E1h to 81D0 and FFh to 81D2.
-- **The restore:** `restore_8888_8893_min.ps1`, 10 config writes to the root
-  port and the IT8893.
+- **IT8888 and bridge config, once per boot:** init (cfg40-54), the two
+  bridge-iowin calls, cfg60 = E20081D0.
+- **The check (each pgus-check run):** 9 knocks and 9 selects to 81D0; the
+  rest are reads.
+- **The real writes:** 81D0 = CC, 03, then 81D2 = 05. Then 81D0 = CC, E1,
+  then 81D2 = FF.
 
 ### Checked against the PicoGUS v4.1.1 tag
 I fetched the tag source: tag v4.1.1, commit
@@ -169,50 +258,15 @@ What the source says:
   - So "write mode, save, cold power cycle" is enough, and needs no reboot
     command.
 - **Firmware string:** `PICO_PROGRAM_NAME " v" PICO_PROGRAM_VERSION_STRING`.
-  The program names are "picogus-gus" and "picogus-sb", and the version is
-  4.1.1. So the expected strings are `picogus-gus v4.1.1` now and
-  `picogus-sb v4.1.1` after the switch.
-  - Guess: the card prints exactly this. The person's earlier pgus-fwstring
-    output is not in the repo to compare against.
+  Recorded on this card on 12-11: `picogus-gus v4.1.1` in GUS mode and
+  `picogus-sb-dbopl3 v4.1.1` in SB mode (the DBOPL3 SB build of the bundle).
+  The script expects exactly these two.
 - **SB settings:** the SB settings are readable from the GUS firmware: the
   read handlers have no `#ifdef` around them. The defaults are port 220h,
   IRQ 5, DMA 1.
 - **pgusinit `/mode`:** it does knock, 03h, value, delay, then optionally
   save, then **CMD_REBOOT**, a live card reboot. That is one more reason not
   to use it through the bridge.
-
-### Was `pgus_set_gus_mode_safe.ps1` ever run successfully on this hardware?
-I can't confirm it.
-- **Git history:** the script came in commit c07f77c (2026-05-19,
-  "ignore"), together with `test_sb.ps1` and `picogus_sb_dma_test.ps1`.
-  Nothing has changed it since.
-- **No run record:** the script writes no log. No log, txt or md file in the
-  repo mentions running it, and I found no `pgus-fwstring` output anywhere.
-- **Indirect evidence only:**
-  - The card was in SB mode on 2026-12-11, when the SB runs locked the PC
-    four times. It has been in GUS mode since.
-  - Something switched it back to GUS. That could be this script,
-    `test_sb.ps1`-style commands, pgusinit, or a re-flash.
-  - The repo does not say which.
-- **What we do know works:** the cfg60 = E20081D0 control window. The README
-  notes that the firmware string was read through it on 2026-12-11.
-- **Ask the person:** how did the card get back to GUS mode after 2026-12-11?
-
-### Was it start_isa8888.ps1 that froze? (facts plus one guess)
-- **Fact (README, Open hardware questions):** the *old* `start_isa8888.ps1`
-  re-ran `init` and both `bridge-iowin` on a bridge already set up that boot,
-  and the PC hard-froze.
-- **Guess:** that matches the person's memory. The freeze may have been the
-  second init, not the SB windows.
-- **Fact:** after `cfgwrite 0x58 4 0xe4008220` (2026-12-11), reads of 58h and
-  60h returned FFFFFFFF. Cause unknown.
-- **So, flagged:** the cfg58 = E4008220 write is the one SB-specific config
-  write left in the procedure. dev_sb_setup does it once, right after
-  bridge-iowin, in the slot where the GUS setup writes cfg5C and cfg60.
-- **Option for you to decide (not in the run sheet):** in a GUS-mode boot,
-  write cfg58 = E4008220 once as the last setup step, with nothing then
-  answering at 220h. That would test the write by itself before the mode
-  switch.
 
 ## 3. Per-boot setup: `dev_sb_setup.ps1`
 
@@ -259,7 +313,7 @@ Line by line against the card setup in dev_gus_doom.ps1:
 All in `C:\Users\Neptune\AppData\Local\Temp\claude\s\789617826309\scratchpad\`:
 - `dev_gus_doom-before-marker.ps1`
 - `start_isa8888-before-guard.ps1`
-- `SB_STEP_TEST_REVIEW-0731.md`
+- `SB_STEP_TEST_REVIEW-0731.md` and `SB_STEP_TEST_REVIEW-0745.md`
 
 ### Script dry runs
 These used a test marker file (TEMP pointed at a scratch folder) and no
@@ -269,15 +323,17 @@ hardware.
 
 | Case | Result |
 |---|---|
-| mode switch -WhatIf, fresh boot | prints the commands in order, ends "boot mode SB saved" |
-| mode switch, GUS setup ran this boot | refused before anything ran |
-| mode switch, fake GUS-mode card | check OK, then the two writes |
-| mode switch, card absent | "pgus-check did not end OK: NO CARD ANSWERING", bridges restored, nothing written |
-| mode switch, slow access | "STOPPED on an error", nothing written |
-| mode switch, SB IRQ 7 | "SB settings are port 220h IRQ 7 DMA 1 ... Not changed: decide first" |
-| mode switch, firmware 4.2.0 | "firmware string 'picogus-gus v4.2.0', expected 'picogus-gus v4.1.1'" |
-| -BackToGus, card already GUS | "nothing to do" |
-| -BackToGus, card in SB mode | check OK, writes mode 1 and saves |
+| switch -WhatIf / -CheckOnly -WhatIf, fresh boot | init, 2x bridge-iowin, cfg60, pgus-check (and, without -CheckOnly, the two writes) |
+| -CheckOnly, fake GUS card | "check OK", "end: check done, nothing written" |
+| -WriteOnly after -CheckOnly in the same boot | "step 1-2: skipped", check OK, the two writes |
+| plain run after -CheckOnly in the same boot | the same as -WriteOnly |
+| -WriteOnly with no -CheckOnly this boot | refused |
+| any switch run, GUS setup ran this boot | refused |
+| -WriteOnly again after the save (GUS firmware, mode 5) | "boot mode 5 is already saved ... power off" |
+| card absent / slow access / SB IRQ 7 / firmware 4.2.0 | stops with the reason, nothing written |
+| card already SB (picogus-sb-dbopl3, mode 5) | "nothing to do" |
+| -BackToGus with the SB card | check OK, writes mode 1 and saves |
+| -CheckOnly and -WriteOnly together | refused |
 | dev_sb_setup -DryRun: fresh boot / GUS this boot / switch this boot / SB already / old marker | runs / refuses / refuses / "already ran" / runs |
 | dev_gus_doom -DryRun: SB this boot / SB this boot with -Emulated / old-format marker / fresh boot | refuses / runs / skips setup / full setup |
 
@@ -297,13 +353,19 @@ wall or PSU switch for 30 s. Boot, and send the newest log named in that step
 or an end line other than the pass line. Send the log and go no further.
 
 ### Boot A: the card is in GUS mode now
-Start from a fresh boot. Do not run dev_gus_doom first.
+Start from a fresh boot: no dev_gus_doom, no it8888ctl, nothing else first.
 
 | # | Folder | Command | Pass line | On a stop |
 |---|---|---|---|---|
-| A1 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -WhatIf` | prints steps 1-7, ends "boot mode SB saved" (nothing is run) | send the output |
-| A2 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1` | "check OK", then "end: boot mode SB saved, no freeze" | send `pgus-mode-*.log` and `pgus-check-*.log`. Nothing was written to the card if the stop came before step 4 |
-| A3 | | Shut down Windows. Switch off at the wall or PSU switch, wait 30 s, then boot. | | |
+| A1 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -CheckOnly -WhatIf` | lists init, 2x bridge-iowin, cfgwrite 0x60, pgus-check, then "end: check done" (nothing is run) | send the output |
+| A2 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -CheckOnly` | "card: protocol 4, firmware 'picogus-gus v4.1.1', boot mode 1, SB port 220h ... IRQ 5 DMA 1", "check OK", "end: check done, nothing written to the card, no freeze" | send `pgus-mode-*.log` and `pgus-check-*.log`; nothing was written to the card. Then shut down (no write this boot) |
+| A3 | | **Paste the A2 output and wait for the go-ahead.** Leave the PC on, in the same boot, with no other card commands. | | |
+| A4 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -WriteOnly` | "step 1-2: skipped", "check OK", the two pgus-write8 lines, "end: boot mode SB saved, no freeze" | send both logs. A stop before step 4 means nothing was written |
+| A5 | | Shut down Windows. Switch off at the wall or PSU switch, wait 30 s, then boot. | | |
+
+If the PC was rebooted between A2 and A4, A4 refuses ("needs the -CheckOnly
+run of this same boot first"). In that case start again at A2 on the fresh
+boot.
 
 ### Boot B: the card should now be in SB mode
 | # | Folder | Command | Pass line | On a stop |
@@ -327,9 +389,11 @@ I would change the code.
 ### Back to GUS mode (any later fresh boot, before dev_gus_doom)
 | # | Folder | Command | Pass line | On a stop |
 |---|---|---|---|---|
-| G1 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -BackToGus` | "check OK", "end: boot mode GUS saved, no freeze" | send both logs |
-| G2 | | Shut down, power off at the wall or PSU switch for 30 s, then boot. | | |
-| G3 | B | `.\dev_gus_doom.ps1 -NoDoom` (or the usual GUS run) | the usual setup; GUS status port not FF | as usual |
+| G1 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -BackToGus -CheckOnly` | "firmware 'picogus-sb-dbopl3 v4.1.1', boot mode 5", "check OK", "end: check done" | send both logs |
+| G2 | | paste the output and wait for the go-ahead (same boot) | | |
+| G3 | P | `powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -BackToGus -WriteOnly` | "end: boot mode GUS saved, no freeze" | send both logs |
+| G4 | | Shut down, power off at the wall or PSU switch for 30 s, then boot. | | |
+| G5 | B | `.\dev_gus_doom.ps1 -NoDoom` (or the usual GUS run) | the usual setup; GUS status port not FF | as usual |
 
-`pgus_set_gus_mode_safe.ps1` still works as the plain old return path. It has
-no checks and no marker.
+`pgus_set_gus_mode_safe.ps1` is unproven (section 2) and is not part of
+this sheet.
