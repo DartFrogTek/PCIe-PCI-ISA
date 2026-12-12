@@ -69,7 +69,9 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
       GET_IN(IT8888_CFG_ACCESS, in);
       GET_OUT(IT8888_CFG_ACCESS, out);
       *out = *in;
-      status = It8888PciRead(ctx, in->Offset, in->Width, &out->Value);
+      status = (in->Reserved & IT8888_CFG_FLAG_RAW)
+                   ? It8888PciReadRaw(ctx, in->Offset, in->Width, &out->Value)
+                   : It8888PciRead(ctx, in->Offset, in->Width, &out->Value);
       if (NT_SUCCESS(status))
         COMPLETE(sizeof(*out));
       break;
@@ -77,7 +79,9 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
     case IOCTL_IT8888_CFG_WRITE:
     {
       GET_IN(IT8888_CFG_ACCESS, in);
-      status = It8888PciWrite(ctx, in->Offset, in->Width, in->Value);
+      status = (in->Reserved & IT8888_CFG_FLAG_RAW)
+                   ? It8888PciWriteRaw(ctx, in->Offset, in->Width, in->Value)
+                   : It8888PciWrite(ctx, in->Offset, in->Width, in->Value);
       break;
     }
     case IOCTL_IT8888_PORT_READ:

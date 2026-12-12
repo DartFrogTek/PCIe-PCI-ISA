@@ -16,11 +16,19 @@
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
 #   .\dev_gus_doom.ps1 -Silence          # only quiet the card (stop voices, GF1 reset)
+#   .\dev_gus_doom.ps1 -KeepAspm         # leave the root port's link power management (ASPM) as it is
 #   .\dev_gus_doom.ps1 -DryRun           # print what would run, touch nothing
 #
 # The card setup runs only once per boot: a second init/bridge-iowin in the
 # same boot froze the PC on 2026-12-11.  The boot is recognised by its start
 # time, kept in %TEMP%\isa8888-setup-boot.txt, written after setup succeeds.
+#
+# ASPM: every real-card run turns off L0s/L1 on the card's PCIe root port
+# (0:28.3, Link Control bits 1:0 only; `it8888ctl aspm off`).  Windows' power
+# setting does not reach this link: the BIOS leaves ASPM on.  Measured
+# 2026-12-12: every port access about twice as fast (8-bit 7.0 -> 3.5 us,
+# 32-bit upload write 9.5 -> 6.1 us).  It lasts until reboot; the step is
+# idempotent, so it runs every time.  -KeepAspm skips it.
 param(
     [ValidateSet("pio", "ddma")][string]$Upload = "pio",
     [int]$MaxUploads = -1,   # -1: 0 (no limit) for pio, 8 for ddma
@@ -39,6 +47,7 @@ param(
     [switch]$Silence,
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
     [switch]$NoPioWord,     # gus pio word=false: two byte writes per DRAM address
+    [switch]$KeepAspm,      # do not turn the root port's ASPM off
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -49,6 +58,8 @@ if ($MaxUploads -lt 0) { $MaxUploads = if ($Upload -eq "ddma") { 8 } else { 0 } 
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ctl    = Join-Path $here "..\it8888vdma_win10_predosbox\dist\Debug_x64\it8888ctl.exe"
+# `aspm` is newer than the dist build: use dist if it has it, else the dev build.
+$ctlDev = Join-Path $here "..\it8888vdma_win10_predosbox\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe"
 $dosbox = "C:\Users\Neptune\Documents\GitHub\dosbox-x\bin\x64\Release SDL2\dosbox-x.exe"
 $t      = "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test"
 $conf   = Join-Path $t "gus-doom.conf"
@@ -138,6 +149,27 @@ if ($Emulated) {
             Say "GUS status port reads 0xFF: the card is not answering. Stopping."; Finish
         }
         $boot | Set-Content $mark
+    }
+}
+
+# Root port ASPM off (see the header).  Reads, then writes Link Control bits
+# 1:0 only if they are not 0 already.
+if (-not $Emulated -and -not $KeepAspm) {
+    $aspmExe = $null
+    if (Select-String -Path $ctl -SimpleMatch -Quiet "aspm show|off|restore") { $aspmExe = $ctl }
+    elseif (Test-Path $ctlDev) { $aspmExe = $ctlDev }
+    Say ""
+    if (-not $aspmExe) {
+        Say "ASPM: skipped, no it8888ctl with the aspm command (build tools\it8888ctl\x64\Debug\it8888ctl_dev.exe)."
+    } else {
+        Say "> $(Split-Path -Leaf $aspmExe) aspm off"
+        if (-not $DryRun) {
+            Push-Location $t
+            $r = (& $aspmExe aspm off 2>&1 | Out-String).TrimEnd()
+            Pop-Location
+            $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot' } |
+                ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
+        }
     }
 }
 

@@ -1,0 +1,15 @@
+     0.005 ms  ddma-step-test stage 9: quiet: 1 x 8 KB, all prep before the unmask, one kick write, then nothing on bus 3 until well after the end
+    10.450 ms  settings: count=1 bytes=8192 gap=1000 ms first poll at 0 ms then every 1 ms, prereads=0, kick=01, ch=1, dram=00100, base=8240; DMA buffer 65536 bytes at 0xff0000; driver IRQ count 0
+    19.559 ms  log: ddma-step-9-20261212-032437.log (flushed before every step; after a freeze the last line is the step that hung)
+    29.680 ms  preflight: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 02:05:11
+    34.504 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg5C=E3008340 cfg60=E4008240 ddma ch1 base=8390 started=1
+    38.970 ms  preflight: OK
+    43.583 ms  setup: GF1 reg 4Ch = 01 (out of reset, DAC and IRQs off), 41h = 00, read 41h
+    67.663 ms  setup: 41h read 00
+    72.128 ms  #1 DMA_WRITE 8192 bytes into the host buffer
+    76.703 ms  #1 PIO: zero DRAM 00100..+15 and the last 16 bytes
+    82.893 ms  #1 quiet: GF1 reg 42h = 0010 (DMA address)
+    87.377 ms  #1 quiet: read 41h (card DMA must be off: bit 0 clear)
+    91.832 ms  #1 quiet:   41h=00
+    96.402 ms  #1 quiet: select GF1 reg 41h (8343 = 41), the last card access before the unmask
+   100.918 ms  #1 quiet: DDMA_ARM ch1 count 8192 (master clear, address/count/command/mode; channel stays masked)

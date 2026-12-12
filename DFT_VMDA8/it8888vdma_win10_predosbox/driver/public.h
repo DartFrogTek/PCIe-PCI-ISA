@@ -237,6 +237,11 @@ typedef struct IT8888_INFO
   uint32_t LastPciStatus;
 } IT8888_INFO, *PIT8888_INFO;
 
+/* IT8888_CFG_ACCESS.Reserved / IT8888_PCI_CFG_RW.Reserved[0]: do not do the
+   throw-away config read first (drivers from 2026-12-12 do one before every
+   config access, because the first config cycle after I/O is lost; older
+   drivers ignore this byte).  For diagnostics only. */
+#define IT8888_CFG_FLAG_RAW 0x01u
 typedef struct IT8888_CFG_ACCESS
 {
   uint16_t Offset;

@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include "public.h"
 #include <stdarg.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,15 @@ static BOOL ioctl(HANDLE h, DWORD code, void *in, DWORD inb, void *out,
     fprintf(stderr, "ioctl 0x%08lx failed: %lu\n", code, GetLastError());
   return ok;
 }
+/* The first config cycle to the IT8888 after any I/O cycle to it returns
+   all-ones (writes: see ddma-precheck first-read2), the next one works
+   (first-read, 2026-12-12).  One throw-away driver-path read of 00h before
+   config reads or writes that matter. */
+static void cfg_settle(HANDLE h) {
+  IT8888_CFG_ACCESS a = {0x00, 4, 0, 0};
+  DWORD r = 0;
+  (void)DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r, NULL);
+}
 static void print_info(IT8888_INFO *i) {
   printf("IT8888 info\n vendor:device %04x:%04x rev %02x started %u\n",
          i->VendorId, i->DeviceId, i->RevisionId, i->Started);
@@ -44,12 +54,14 @@ static void print_info(IT8888_INFO *i) {
 static int cmd_info(HANDLE h) {
   IT8888_INFO i;
   DWORD r;
+  cfg_settle(h);
   if (!ioctl(h, IOCTL_IT8888_GET_INFO, NULL, 0, &i, sizeof(i), &r))
     return 1;
   print_info(&i);
   return 0;
 }
 static int cmd_dumpcfg(HANDLE h) {
+  cfg_settle(h);
   for (int off = 0; off < 256; off += 16) {
     printf("%02x: ", off);
     for (int j = 0; j < 16; j += 4) {
@@ -70,6 +82,7 @@ static int cmd_cfgread(HANDLE h, int ac, char **av) {
   }
   IT8888_CFG_ACCESS a = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0, 0};
   DWORD r;
+  cfg_settle(h);
   if (!ioctl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r))
     return 1;
   printf("cfg[%x/%u]=0x%x\n", a.Offset, a.Width, a.Value);
@@ -83,6 +96,7 @@ static int cmd_cfgwrite(HANDLE h, int ac, char **av) {
   IT8888_CFG_ACCESS a = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0,
                          u32(av[4])};
   DWORD r;
+  cfg_settle(h);
   if (!ioctl(h, IOCTL_IT8888_CFG_WRITE, &a, sizeof(a), NULL, 0, &r))
     return 1;
   return 0;
@@ -113,6 +127,7 @@ static int cmd_out(HANDLE h, int ac, char **av) {
 }
 static int cmd_init(HANDLE h) {
   DWORD r;
+  cfg_settle(h);   /* init starts with a read-modify-write of the command register */
   return ioctl(h, IOCTL_IT8888_INIT_DEFAULT, NULL, 0, NULL, 0, &r) ? 0 : 1;
 }
 static int cmd_dma_alloc(HANDLE h, int ac, char **av) {
@@ -8240,7 +8255,9 @@ static const ddst_stage ddst_stages[] = {
   {"50 x 512 bytes, 10 ms apart, bridge-style polling (from 3 ms, every 1 ms)", 50, 512, 10, 3, 1, 1, 0x01},
   {"50 x 512, 10 ms apart, bridge polling, bridge kick 81 and no pre-kick reads", 50, 512, 10, 3, 1, 0, 0x81},
   {"200 x 512, 7 ms apart, exactly the bridge's cycle (the locked runs)", 200, 512, 7, 3, 1, 0, 0x81},
+  {"quiet: 1 x 8 KB, all prep before the unmask, one kick write, then nothing on bus 3 until well after the end", 1, 8192, 1000, 0, 0, 0, 0x01},
 };
+#define DDST_QUIET_STAGE 9u
 #define DDST_NSTAGES (sizeof(ddst_stages) / sizeof(ddst_stages[0]))
 
 static HANDLE ddst_log = INVALID_HANDLE_VALUE;
@@ -8314,7 +8331,7 @@ static uint8_t ddst_expect(uint8_t v, uint8_t kick, uint32_t i) {
 }
 
 static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
-  unsigned stage = 1, cyc, bad_total = 0, ch = 1, force = 0, split = 1;
+  unsigned stage = 1, cyc, bad_total = 0, ch = 1, force = 0, split = 1, quiet = 0, wait_ms = 0;
   uint16_t base = 0x8240;
   uint32_t dram = 0x000100;
   char logpath[MAX_PATH] = "";
@@ -8327,6 +8344,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
   if (ac > 2 && (strcmp(av[2], "list") == 0 || strcmp(av[2], "help") == 0)) {
     puts("ddma-step-test [stage] [count=N] [bytes=N] [gap=ms] [first=ms] [poll=ms] [prereads=0|1]\n"
          "               [kick=0xNN] [dram=0xNNNNN] [ch=1|3] [base=0x8240] [log=path] [split=1|0] [force=0|1]\n"
+         "               [wait=ms]   (stage 9, quiet: the time nothing touches the card after the kick)\n"
          "Preflight (read-only) refuses if the driver was reinstalled this boot or the IT8888\n"
          "config differs from init + card setup. split=1 arms masked and unmasks in START.\n"
          "Needs this boot's card setup and `dma-alloc-low 65536`. Run with DOSBox-X closed.\n"
@@ -8355,6 +8373,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     else if (!strncmp(a, "force=", 6)) force = (unsigned)u32(v);
     else if (!strncmp(a, "split=", 6)) split = (unsigned)u32(v);
     else if (!strncmp(a, "log=", 4)) { strncpy(logpath, v, sizeof(logpath) - 1); }
+    else if (!strncmp(a, "wait=", 5)) wait_ms = (unsigned)u32(v);
     else { fprintf(stderr, "unknown option %s\n", a); return 2; }
   }
   /* Refuse what is known to freeze or makes no sense. */
@@ -8365,6 +8384,16 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
   if (!(s.kick & 0x01) || (s.kick & 0x02) || (s.kick & 0x20)) {
     fprintf(stderr, "kick must have bit 0 (start), and not bit 1 (card->host) or bit 5 (DMA IRQ)\n"); return 2; }
   if (s.poll_ms < 1) s.poll_ms = 1;
+  quiet = stage == DDST_QUIET_STAGE;
+  if (quiet) {
+    /* 3 x the transfer time at a pessimistic 50 KB/s (lock2: 512 bytes TC in
+       6 ms incl. polling = 85 KB/s; the tone test's 42h read-back moved 6.8 KB
+       in 50 ms), at least 300 ms. */
+    unsigned need = (unsigned)((3ull * s.bytes * 1000ull) / 50000ull);
+    if (!wait_ms) wait_ms = need < 300 ? 300 : need;
+    if (wait_ms < 50 || wait_ms > 10000) { fprintf(stderr, "wait must be 50..10000 ms\n"); return 2; }
+    split = 1;
+  }
   memset(&di, 0, sizeof(di));
   if (!ioctl(h, IOCTL_IT8888_DMA_INFO, NULL, 0, &di, sizeof(di), &r) || di.Size < s.bytes ||
       di.LogicalAddress == 0 || di.LogicalAddress + di.Size > 0x01000000ull) {
@@ -8408,6 +8437,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     if (re == 1 && !force) { ddst_say("preflight: FAIL - the driver was reinstalled after this boot started: reboot, run the card setup, then this test"); ok = 0; }
     if (re < 0 && !force) { ddst_say("preflight: FAIL - cannot tell when the driver was installed (force=1 to run anyway)"); ok = 0; }
     memset(&inf, 0, sizeof(inf));
+    cfg_settle(h);
     if (!ioctl(h, IOCTL_IT8888_GET_INFO, NULL, 0, &inf, sizeof(inf), &r) ||
         !ioctl(h, IOCTL_IT8888_CFG_READ, &c5c, sizeof(c5c), &c5c, sizeof(c5c), &r) ||
         !ioctl(h, IOCTL_IT8888_CFG_READ, &c60, sizeof(c60), &c60, sizeof(c60), &r)) {
@@ -8460,6 +8490,63 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     for (k = 0; k < 16 && !rc; ++k)
       if (gus_dram_write8_2(h, base, dram + k, 0) || gus_dram_write8_2(h, base, dram + n - 16 + k, 0)) rc = 1;
     if (rc) break;
+    if (quiet) {
+      /* Stage 9: does a transfer hang when NOTHING touches the IT8888 / bus 3
+         while it runs?  Every card access is done before the unmask; after
+         it, exactly one I/O write (41h data, register already selected) starts
+         the card, then nothing until well after the expected end. */
+      IT8888_DDMA_REQUEST q; IT8888_DDMA_STATUS st;
+      IT8888_IRQ_STATUS is0, is1;
+      IT8888_CFG_ACCESS ca;
+      uint8_t b41 = 0xFF;
+      ddst_say("#%u quiet: GF1 reg 42h = %04X (DMA address)", cyc, (unsigned)(dram >> 4));
+      if (gus_selected_reg_write16_value(h, base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
+      ddst_say("#%u quiet: read 41h (card DMA must be off: bit 0 clear)", cyc);
+      if (gus_selected_reg_read8_value(h, base, 0x41, &b41)) { rc = 1; break; }
+      ddst_say("#%u quiet:   41h=%02X", cyc, b41);
+      if (b41 & 0x01) {
+        ddst_say("#%u quiet: card DMA already enabled: writing 41h = 00 and stopping (nothing armed)", cyc);
+        gus_selected_reg_write8_value(h, base, 0x41, 0x00);
+        rc = 1; break;
+      }
+      ddst_say("#%u quiet: select GF1 reg 41h (8343 = 41), the last card access before the unmask", cyc);
+      if (port_out8(h, (uint16_t)(base + 0x103), 0x41)) { rc = 1; break; }
+      memset(&q, 0, sizeof(q));
+      q.Channel = (uint8_t)ch; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = 0; q.Count = n;
+      q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
+      ddst_say("#%u quiet: DDMA_ARM ch%u count %u (master clear, address/count/command/mode; channel stays masked)", cyc, ch, n);
+      if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &st, sizeof(st), &r)) { rc = 1; break; }
+      memset(&is0, 0, sizeof(is0));
+      ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &is0, sizeof(is0), &r);   /* driver counters only */
+      ddst_say("#%u quiet: DDMA_START (unmask; driver IRQ count %u)", cyc, is0.IrqCount);
+      if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &st, sizeof(st), &r)) {
+        ddst_say("#%u start failed: finishing", cyc); ddma_finish_once(h, NULL); rc = 1; break; }
+      ddst_say("#%u quiet: kick, one I/O write 8345 = %02X; then NOTHING for %u ms", cyc, s.kick, wait_ms);
+      if (port_out8(h, (uint16_t)(base + 0x105), s.kick)) { rc = 1; break; }
+      Sleep(wait_ms);
+      memset(&is1, 0, sizeof(is1));
+      ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &is1, sizeof(is1), &r);
+      ddst_say("#%u quiet: window over (driver IRQ count %u -> %u%s); throw-away IT8888 config read", cyc,
+               is0.IrqCount, is1.IrqCount, is1.IrqCount != is0.IrqCount ? ": AN INTERRUPT CAME, the DPC may have finished the channel" : "");
+      memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+      DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+      ddst_say("#%u quiet:   config 00h read %08X (all-ones expected: first config after I/O); DDMA_FINISH", cyc, ca.Value);
+      memset(&fr, 0, sizeof(fr));
+      ioctl(h, IOCTL_IT8888_DDMA_FINISH, NULL, 0, &fr, sizeof(fr), &r);
+      ddst_say("#%u   finish: cfg04=%08X retries=%u cfg54=%08X auto_finish=%u%s", cyc, fr.CfgCmdStatus,
+               fr.ReadRetries, fr.Cfg54Before, fr.AutoFinishCount,
+               fr.CfgCmdStatus == 0xFFFFFFFFu ? " - IT8888 NOT RESPONDING: stop, reboot" : "");
+      if (fr.CfgCmdStatus == 0xFFFFFFFFu) { rc = 1; break; }
+      ddst_say("#%u quiet: read 41h (TC = bit 6)", cyc);
+      if (port_in8(h, (uint16_t)(base + 0x105), &c41)) { rc = 1; break; }
+      ddst_say("#%u quiet:   41h=%02X: %s", cyc, c41, (c41 & 0x40) ? "TC" : "NO TC within the window");
+      if (!(c41 & 0x40)) {
+        ddst_say("#%u no TC: writing 41h = 00 to drop the card's DREQ, stopping", cyc);
+        gus_selected_reg_write8_value(h, base, 0x41, 0x00);
+        rc = 1; break;
+      }
+      t_tc = 0;
+    } else {
     {
       IT8888_DDMA_REQUEST q; IT8888_DDMA_STATUS st;
       memset(&q, 0, sizeof(q));
@@ -8519,6 +8606,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
       gus_selected_reg_write8_value(h, base, 0x41, 0x00);
       rc = 1; break;
     }
+    }   /* end of the normal (non-quiet) cycle */
     ddst_say("#%u PIO verify: first and last 16 bytes", cyc);
     for (k = 0; k < 32 && !rc; ++k) {
       uint32_t idx = k < 16 ? k : n - 32 + k;
@@ -8543,8 +8631,1209 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
   free(wr);
   return rc ? 1 : (bad_total ? 3 : 0);
 }
+/*
+ * ddma-precheck [label] [rp=B:D.F] (added 2026-12-12): READ-ONLY snapshot of
+ * the PCIe root port, the IT8893E PCIe-PCI bridge and the IT8888G before any
+ * DDMA attempt.
+ *
+ * Only PCI configuration reads:
+ *   - IOCTL_IT8888_PCI_DUMPCFG: HalGetBusDataByOffset, 256 bytes, HAL locked
+ *     (the same call as `pci-dumpcfg`, used on 0:28.3 and on the IT8888 by
+ *     applydefs.ps1 / restore_8888_8893.ps1);
+ *   - IOCTL_IT8888_PCI_CFGRW with Write=0: CF8/CFC dword reads (the same call
+ *     as `pci-cfgread`, used by ddma_diag.ps1), only for the bus-0 VGA scan.
+ * No I/O port access, no config writes, no DMA, no init, no GET_INFO.
+ *
+ * Read side effects (datasheets): none.  Status bits on all three are
+ * write-1-to-clear, a read does not clear them (IT8893E V0.7 p.21 abbreviations,
+ * IT8888G V0.9 p.25 "Reads to this register behave normally").  IT8893E 60h
+ * (port 80 debug) is write-only and reads 0.  Nothing on the secondary buses is
+ * probed except device 0: reading an empty PCI slot master-aborts and would set
+ * the IT8893's received-master-abort bit we want to inspect.
+ *
+ * Prints and appends to ddma-precheck[-label]-YYYYMMDD-HHMMSS.log in the
+ * current folder.
+ */
+#define PC_SAY ddst_say
+static int pc_flags;            /* count of FLAG lines */
+#define PC_FLAG(...) do { ++pc_flags; ddst_say("FLAG: " __VA_ARGS__); } while (0)
+
+static int pc_rd32(HANDLE h, uint8_t b, uint8_t d, uint8_t f, uint8_t off, uint32_t *v) {
+  IT8888_PCI_CFG_RW rw;
+  DWORD r = 0;
+  memset(&rw, 0, sizeof(rw));
+  rw.Bus = b; rw.Device = d; rw.Function = f; rw.Offset = off; rw.Width = 4; rw.Write = 0;
+  if (!DeviceIoControl(h, IOCTL_IT8888_PCI_CFGRW, &rw, sizeof(rw), &rw, sizeof(rw), &r, NULL))
+    return 0;
+  *v = rw.Value;
+  return 1;
+}
+
+static int pc_dump(HANDLE h, uint8_t b, uint8_t d, uint8_t f, uint8_t *out) {
+  IT8888_PCI_CFG_DUMP x;
+  DWORD r = 0;
+  memset(&x, 0, sizeof(x));
+  x.Bus = b; x.Device = d; x.Function = f;
+  if (!DeviceIoControl(h, IOCTL_IT8888_PCI_DUMPCFG, &x, sizeof(x), &x, sizeof(x), &r, NULL)) {
+    uint32_t v = 0;
+    DWORD e = GetLastError();
+    int ok = pc_rd32(h, b, d, f, 0x00, &v);
+    ddst_say("%u:%u.%u: HAL config read failed (error %lu); CF8 read of 00h: %s %08X", b, d, f, e, ok ? "ok" : "failed", v);
+    return 0;
+  }
+  if (x.BytesRead < 64 || rd16u(x.Data, 0) == 0xFFFF) {
+    uint32_t v = 0;
+    int ok = pc_rd32(h, b, d, f, 0x00, &v);
+    ddst_say("%u:%u.%u: HAL config read gave %u bytes, vendor/device %08X; CF8 read of 00h: %s %08X", b, d, f,
+             (unsigned)x.BytesRead, rd32u(x.Data, 0), ok ? "ok" : "failed", v);
+    return 0;
+  }
+  memcpy(out, x.Data, 256);
+  return 1;
+}
+
+static void pc_hex(const char *who, const uint8_t *p, unsigned from, unsigned to) {
+  unsigned off;
+  for (off = from; off < to; off += 16)
+    PC_SAY("%s %02X: %08X %08X %08X %08X", who, off, rd32u(p, off), rd32u(p, off + 4),
+           rd32u(p, off + 8), rd32u(p, off + 12));
+}
+
+/* command + status of any header; returns command */
+static uint16_t pc_cmdsts(const char *who, const uint8_t *p) {
+  uint16_t c = rd16u(p, 4), s = rd16u(p, 6);
+  PC_SAY("%s command %04X: I/O=%u memory=%u bus-master=%u parity-resp=%u SERR=%u INTx-off=%u",
+         who, c, c & 1, (c >> 1) & 1, (c >> 2) & 1, (c >> 6) & 1, (c >> 8) & 1, (c >> 10) & 1);
+  PC_SAY("%s status  %04X: parity-err=%u signaled-SERR=%u recv-master-abort=%u recv-target-abort=%u "
+         "signaled-target-abort=%u master-data-parity=%u cap-list=%u",
+         who, s, (s >> 15) & 1, (s >> 14) & 1, (s >> 13) & 1, (s >> 12) & 1, (s >> 11) & 1, (s >> 8) & 1, (s >> 4) & 1);
+  if (s & 0xF900) PC_FLAG("%s status has error bits set (%04X)", who, s & 0xF900);
+  return c;
+}
+
+typedef struct { uint32_t iob, iol, mb, ml, pb, pl; int io_on, mem_on, pf_on; uint16_t bc; } pc_win;
+
+/* type-1 header decode; fills windows */
+static void pc_type1(const char *who, const uint8_t *p, pc_win *w) {
+  uint8_t iob = p[0x1C], iol = p[0x1D];
+  uint16_t ss = rd16u(p, 0x1E), bc = rd16u(p, 0x3E);
+  uint16_t mbr = rd16u(p, 0x20), mlr = rd16u(p, 0x22), pbr = rd16u(p, 0x24), plr = rd16u(p, 0x26);
+  memset(w, 0, sizeof(*w));
+  w->iob = (uint32_t)(iob & 0xF0) << 8;
+  w->iol = ((uint32_t)(iol & 0xF0) << 8) | 0xFFF;
+  if ((iob & 0x0F) == 1) { w->iob |= (uint32_t)rd16u(p, 0x30) << 16; w->iol |= (uint32_t)rd16u(p, 0x32) << 16; }
+  w->io_on = w->iob <= w->iol;
+  w->mb = (uint32_t)(mbr & 0xFFF0) << 16;
+  w->ml = ((uint32_t)(mlr & 0xFFF0) << 16) | 0xFFFFF;
+  w->mem_on = w->mb <= w->ml;
+  w->pb = (uint32_t)(pbr & 0xFFF0) << 16;
+  w->pl = ((uint32_t)(plr & 0xFFF0) << 16) | 0xFFFFF;
+  w->pf_on = w->pb <= w->pl && rd32u(p, 0x28) == 0 && rd32u(p, 0x2C) == 0;
+  if ((pbr & 0xF) == 1 && (rd32u(p, 0x28) | rd32u(p, 0x2C)))
+    w->pf_on = 0;     /* above 4 GB: cannot contain 0x00FF0000 */
+  w->bc = bc;
+  PC_SAY("%s buses primary=%u secondary=%u subordinate=%u secondary-latency=%u",
+         who, p[0x18], p[0x19], p[0x1A], p[0x1B]);
+  PC_SAY("%s I/O window %s %08X-%08X (raw 1C=%02X 1D=%02X 30=%04X 32=%04X)", who,
+         w->io_on ? "open" : "closed", w->iob, w->iol, iob, iol, rd16u(p, 0x30), rd16u(p, 0x32));
+  PC_SAY("%s memory window %s %08X-%08X; prefetchable %s %08X%08X-%08X%08X", who,
+         w->mem_on ? "open" : "closed", w->mb, w->ml,
+         (w->pb <= w->pl) ? "open" : "closed", rd32u(p, 0x28), w->pb, rd32u(p, 0x2C), w->pl);
+  PC_SAY("%s secondary status %04X: parity-err=%u recv-SERR=%u recv-master-abort=%u recv-target-abort=%u "
+         "signaled-target-abort=%u master-data-parity=%u",
+         who, ss, (ss >> 15) & 1, (ss >> 14) & 1, (ss >> 13) & 1, (ss >> 12) & 1, (ss >> 11) & 1, (ss >> 8) & 1);
+  if (ss & 0xF900) PC_FLAG("%s secondary status has error bits set (%04X)", who, ss & 0xF900);
+  PC_SAY("%s bridge control %04X: parity-resp=%u SERR-fwd=%u ISA-enable=%u VGA-enable=%u VGA-16bit=%u "
+         "master-abort-mode=%u secondary-reset=%u primary-discard=%u secondary-discard=%s discard-status=%u discard-SERR=%u",
+         who, bc, bc & 1, (bc >> 1) & 1, (bc >> 2) & 1, (bc >> 3) & 1, (bc >> 4) & 1, (bc >> 5) & 1, (bc >> 6) & 1,
+         (bc >> 8) & 1, ((bc >> 9) & 1) ? "2^10 clocks" : "2^15 clocks", (bc >> 10) & 1, (bc >> 11) & 1);
+  if (bc & 0x40) PC_FLAG("%s secondary bus reset is asserted", who);
+  if (bc & 0x400) PC_FLAG("%s discard timer expired (a delayed transaction was discarded)", who);
+}
+
+static const char *pc_cto(unsigned v) {
+  switch (v & 0xF) {
+  case 0x0: return "default 50us-50ms";
+  case 0x1: return "50us-100us"; case 0x2: return "1ms-10ms";
+  case 0x5: return "16ms-55ms"; case 0x6: return "65ms-210ms";
+  case 0x9: return "260ms-900ms"; case 0xA: return "1s-3.5s";
+  case 0xD: return "4s-13s"; case 0xE: return "17s-64s";
+  default: return "reserved";
+  }
+}
+
+/* walk the capability list in 40h-FFh; decode the PCIe capability */
+static void pc_caps(const char *who, const uint8_t *p) {
+  uint8_t ptr, seen = 0;
+  char list[160];
+  size_t n = 0;
+  list[0] = 0;
+  if (!(rd16u(p, 6) & 0x10)) { PC_SAY("%s capability list: none", who); return; }
+  for (ptr = p[0x34] & 0xFC; ptr >= 0x40 && seen < 48; ptr = p[ptr + 1] & 0xFC, ++seen) {
+    uint8_t id = p[ptr];
+    n += (size_t)snprintf(list + n, sizeof(list) - n, " %02X@%02X", id, ptr);
+    if (n >= sizeof(list)) break;
+    if (id == 0x10 && ptr <= 0xD4) {
+      uint16_t cap = rd16u(p, ptr + 2), dctl = rd16u(p, ptr + 8), dsts = rd16u(p, ptr + 0xA);
+      uint16_t lctl = rd16u(p, ptr + 0x10), lsts = rd16u(p, ptr + 0x12);
+      uint32_t dcap = rd32u(p, ptr + 4), lcap = rd32u(p, ptr + 0xC);
+      unsigned type = (cap >> 4) & 0xF, ver = cap & 0xF;
+      PC_SAY("%s PCIe cap @%02X: version %u, port type %u (%s)", who, ptr, ver, type,
+             type == 4 ? "root port" : type == 7 ? "PCIe-to-PCI bridge" : type == 0 ? "endpoint" : "other");
+      PC_SAY("%s PCIe device cap %08X; control %04X: corr=%u nonfatal=%u fatal=%u UR=%u report-enables, "
+             "max-payload=%u max-read=%u", who, dcap, dctl, dctl & 1, (dctl >> 1) & 1, (dctl >> 2) & 1,
+             (dctl >> 3) & 1, 128u << ((dctl >> 5) & 7), 128u << ((dctl >> 12) & 7));
+      PC_SAY("%s PCIe device status %04X: corr-err=%u nonfatal-err=%u fatal-err=%u unsupported-req=%u transaction-pending=%u",
+             who, dsts, dsts & 1, (dsts >> 1) & 1, (dsts >> 2) & 1, (dsts >> 3) & 1, (dsts >> 5) & 1);
+      if (dsts & 0x0E) PC_FLAG("%s PCIe device status shows non-fatal/fatal/UR errors (%04X)", who, dsts & 0xF);
+      if (dsts & 0x20) PC_FLAG("%s has a non-posted request still pending (transaction pending)", who);
+      PC_SAY("%s PCIe link cap %08X (max x%u gen%u, ASPM support %u); control %04X: ASPM=%u common-clock=%u; "
+             "status %04X: x%u gen%u training=%u DLL-active=%u",
+             who, lcap, (lcap >> 4) & 0x3F, lcap & 0xF, (lcap >> 10) & 3, lctl, lctl & 3, (lctl >> 6) & 1,
+             lsts, (lsts >> 4) & 0x3F, lsts & 0xF, (lsts >> 11) & 1, (lsts >> 13) & 1);
+      if (type == 4) {
+        uint16_t rctl = rd16u(p, ptr + 0x1C);
+        uint32_t rsts = rd32u(p, ptr + 0x20);
+        PC_SAY("%s root control %04X: SERR-on-corr=%u SERR-on-nonfatal=%u SERR-on-fatal=%u PME-int=%u; root status %08X",
+               who, rctl, rctl & 1, (rctl >> 1) & 1, (rctl >> 2) & 1, (rctl >> 3) & 1, rsts);
+      }
+      if (ver >= 2) {
+        uint32_t dcap2 = rd32u(p, ptr + 0x24);
+        uint16_t dctl2 = rd16u(p, ptr + 0x28);
+        PC_SAY("%s device cap 2 %08X: completion-timeout ranges A(50us-10ms)=%u B(10-250ms)=%u C(250ms-4s)=%u "
+               "D(4-64s)=%u, disable supported=%u", who, dcap2, dcap2 & 1, (dcap2 >> 1) & 1, (dcap2 >> 2) & 1,
+               (dcap2 >> 3) & 1, (dcap2 >> 4) & 1);
+        PC_SAY("%s device control 2 %04X: completion timeout value %X (%s), timeout DISABLED=%u",
+               who, dctl2, dctl2 & 0xF, pc_cto(dctl2), (dctl2 >> 4) & 1);
+        if (dctl2 & 0x10) PC_FLAG("%s has completion timeout disabled: a stuck downstream request never times out", who);
+      } else {
+        PC_SAY("%s PCIe cap version 1: no device cap 2 / control 2 (completion timeout fixed by the device)", who);
+      }
+    }
+  }
+  PC_SAY("%s capability list (id@offset):%s", who, list[0] ? list : " empty");
+}
+
+static int pc_in(uint32_t a, uint32_t lo, uint32_t hi) { return a >= lo && a <= hi; }
+
+/* ISA Enable blocks downstream I/O whose A[9:8] != 0 (last 768 bytes of each 1 KB) */
+static void pc_isa_check(const char *who, const pc_win *w) {
+  static const uint16_t ports[] = {0x8240, 0x8340, 0x8390, 0x83B0};
+  unsigned i;
+  if (!(w->bc & 4)) { PC_SAY("%s ISA Enable is off: no 1 KB alias blocking", who); return; }
+  for (i = 0; i < sizeof(ports) / sizeof(ports[0]); ++i)
+    if (ports[i] & 0x300)
+      PC_FLAG("%s ISA Enable is ON: downstream I/O to %04X (A[9:8]=%u) is blocked when it is decoded by the I/O window",
+              who, ports[i], (ports[i] >> 8) & 3);
+}
+
+static void pc_upstream_check(const char *who, const pc_win *w, uint16_t cmd) {
+  const uint32_t a = 0x00FF0000u;
+  int blocked = 0;
+  if (w->mem_on && pc_in(a, w->mb, w->ml)) { PC_FLAG("%s memory window contains 00FF0000: DMA reads to the buffer would not go upstream", who); blocked = 1; }
+  if (w->pf_on && pc_in(a, w->pb, w->pl)) { PC_FLAG("%s prefetchable window contains 00FF0000: DMA reads to the buffer would not go upstream", who); blocked = 1; }
+  if (!(cmd & 4)) { PC_FLAG("%s bus master is OFF: upstream DMA through it is refused", who); blocked = 1; }
+  if (!blocked) PC_SAY("%s upstream DMA to 00FF0000: allowed (outside its windows, bus master on)", who);
+}
+
+static void pc_it8893(const uint8_t *p) {
+  uint32_t tlcr = rd32u(p, 0x50), pcicr = rd32u(p, 0x64), see = rd32u(p, 0x6C);
+  uint32_t t1 = rd32u(p, 0xE0), t2 = rd32u(p, 0xE4);
+  PC_SAY("IT8893 40-FF raw (datasheet IT8892E/IT8893E V0.7 sec. 6.2.32-6.2.66):");
+  pc_hex("IT8893", p, 0x40, 0x100);
+  PC_SAY("IT8893 flow-control credits 40h=%08X 44h=%08X 48h=%08X  link-layer 4Ch=%08X  PHY 58h=%08X",
+         rd32u(p, 0x40), rd32u(p, 0x44), rd32u(p, 0x48), rd32u(p, 0x4C), rd32u(p, 0x58));
+  PC_SAY("IT8893 TLCR 50h=%08X (default 01B9ABF2): completion timeout %u ms, legacy/subtractive mode=%u, "
+         "discard timer enable=%u, read prefetch=%u, MRdLk support=%u, completion cache=%u, port-80 forward=%u",
+         tlcr, tlcr & 0x3F, (tlcr >> 13) & 1, (tlcr >> 11) & 1, (tlcr >> 19) & 1, (tlcr >> 7) & 1, (tlcr >> 6) & 1,
+         (tlcr >> 14) & 1);
+  PC_SAY("IT8893 PCICR 64h=%08X (default 00001DAA): hide-device bits=%02X, arbiter timeout=%u, arbiter priority=%02X, "
+         "PCI pull-ups=%u", pcicr, (pcicr >> 26) & 0x3F, (pcicr >> 8) & 1, pcicr & 0xFF, (pcicr >> 11) & 1);
+  PC_SAY("IT8893 PAD skew 68h=%08X  SEEPROM 6Ch=%08X: EEPROM present=%u valid=%u", rd32u(p, 0x68), see,
+         (see >> 21) & 1, (see >> 20) & 1);
+  PC_SAY("IT8893 TLCR1 E0h=%08X (default 3FFE0059): split enable=%u, slave latency timer enable=%u; TLCR2 E4h=%08X (default AFFEE25F)",
+         t1, (t1 >> 8) & 1, (t1 >> 16) & 1, t2);
+  if (tlcr & 0x2000)
+    PC_SAY("IT8893 note: legacy mode hides the PCIe capability (70h-83h read 0) and forwards ALL downstream memory "
+           "and I/O, whatever its I/O window says (datasheet sec. 6.9 p.59)");
+  if (!(tlcr & 0x800)) PC_FLAG("IT8893 discard timer is disabled (TLCR bit 11 = 0)");
+  if (pcicr >> 26) PC_FLAG("IT8893 hides PCI devices behind it (PCICR bits 31:26 = %02X)", (pcicr >> 26) & 0x3F);
+  if (rd32u(p, 0x70) != 0) PC_SAY("IT8893 PCIe capability visible at 70h (legacy mode off)");
+}
+
+static void pc_it8888(const uint8_t *p) {
+  static const struct { uint8_t off; uint8_t ch; } dd[] = {
+    {0x40, 0}, {0x42, 1}, {0x44, 2}, {0x46, 3}, {0x4A, 5}, {0x4C, 6}, {0x4E, 7}};
+  static const uint32_t init[6] = {0x83918381, 0x83B183A1, 0x83D30000, 0x83F383E3, 0x01FFF023, 0x8C003F3F};
+  uint8_t c50 = p[0x50], c51 = p[0x51];
+  uint32_t c54 = rd32u(p, 0x54);
+  unsigned i;
+  PC_SAY("IT8888 40-7F raw:");
+  pc_hex("IT8888", p, 0x40, 0x80);
+  for (i = 0; i < 6; ++i)
+    if (rd32u(p, 0x40 + 4 * i) != init[i])
+      PC_FLAG("IT8888 cfg%02X=%08X differs from what init writes (%08X)", 0x40 + 4 * i, rd32u(p, 0x40 + 4 * i), init[i]);
+  for (i = 0; i < sizeof(dd) / sizeof(dd[0]); ++i) {
+    uint16_t v = rd16u(p, dd[i].off);
+    PC_SAY("IT8888 DDMA ch%u (%02Xh)=%04X: base %04X enable=%u extended-addr=%u width=%u-bit", dd[i].ch, dd[i].off, v,
+           v & 0xFFF0, v & 1, (v >> 3) & 1, 8u << ((v >> 1) & 3));
+  }
+  PC_SAY("IT8888 PPD 48h=%02X  Type-F timing 49h=%02X", p[0x48], p[0x49]);
+  PC_SAY("IT8888 50h=%02X: palette=%u port-80-snoop=%u F-seg-decode=%u delayed-transaction(PIO)=%u subtractive=%u; "
+         "51h=%02X: DMA/master memory top %u MB, 16-bit recovery %u, 8-bit recovery %u; 52h=%02X forward-to-PCI; 53h=%02X ROM",
+         c50, (c50 >> 6) & 3, (c50 >> 5) & 1, (c50 >> 3) & 1, (c50 >> 1) & 1, c50 & 1,
+         c51, ((c51 >> 4) & 0xF) + 1, (c51 >> 2) & 3, c51 & 3, p[0x52], p[0x53]);
+  PC_SAY("IT8888 54h=%08X: retry timer %u x8 (overflow=%u, to-SERR=%u), discard timer %u x256 clocks (overflow=%u, "
+         "to-SERR=%u), DDMA-concurrent=%u, dummy-FRAME=%u, fixed-SA=%u, PCICLK-forced=%u, refresh=%u, IOCHCK=%u, byte-lane-err=%u",
+         c54, c54 & 0x3F, (c54 >> 6) & 1, (c54 >> 7) & 1, (c54 >> 8) & 0x3F, (c54 >> 14) & 1, (c54 >> 15) & 1,
+         (c54 >> 31) & 1, (c54 >> 29) & 1, (c54 >> 28) & 1, (c54 >> 27) & 1, (c54 >> 26) & 1, (c54 >> 18) & 1, (c54 >> 16) & 1);
+  if (c54 & 0x40) PC_FLAG("IT8888 retry overflow: its PCI master gave up a retried transaction (54h bit 6)");
+  if (c54 & 0x4000) PC_FLAG("IT8888 discard overflow: a delayed PIO transaction was discarded (54h bit 14)");
+  if (c54 & 0x40000) PC_FLAG("IT8888 IOCHCK# was asserted on the ISA bus (54h bit 18)");
+  if (c54 & 0x10000) PC_FLAG("IT8888 PCI I/O byte-lane error (54h bit 16)");
+  for (i = 0; i < 6; ++i) {
+    uint32_t v = rd32u(p, 0x58 + 4 * i);
+    static const char *spd[4] = {"subtractive", "slow", "medium", "fast"};
+    PC_SAY("IT8888 I/O space %u (%02Xh)=%08X: enable=%u speed=%s alias(10-bit)=%u size=%u base %04X", i, 0x58 + 4 * i, v,
+           v >> 31, spd[(v >> 29) & 3], (v >> 28) & 1, 1u << ((v >> 24) & 7), v & 0xFFFF);
+  }
+  PC_SAY("IT8888 memory spaces 70h-7Ch: %08X %08X %08X %08X", rd32u(p, 0x70), rd32u(p, 0x74), rd32u(p, 0x78), rd32u(p, 0x7C));
+}
+
+/* bus 0 bridges with VGA Enable and 10-bit decode route the 3B0-3BB / 3C0-3DF
+   aliases, including 83B0-83BB and 83C0-83DF (DDMA ch3 at 83B0, ch5 at 83D0) */
+static void pc_vga_scan(HANDLE h) {
+  unsigned d, f;
+  int any = 0;
+  for (d = 0; d < 32; ++d) {
+    for (f = 0; f < 8; ++f) {
+      uint32_t id, hdr, bc;
+      if (!pc_rd32(h, 0, (uint8_t)d, (uint8_t)f, 0x00, &id) || (id & 0xFFFF) == 0xFFFF) { if (f == 0) break; continue; }
+      if (!pc_rd32(h, 0, (uint8_t)d, (uint8_t)f, 0x0C, &hdr)) continue;
+      if (((hdr >> 16) & 0x7F) == 1 && pc_rd32(h, 0, (uint8_t)d, (uint8_t)f, 0x3C, &bc)) {
+        uint16_t b = (uint16_t)(bc >> 16);
+        if (b & 8) {
+          any = 1;
+          PC_SAY("bus-0 bridge 0:%u.%u (%04X:%04X) has VGA Enable, 16-bit VGA decode=%u", d, f, id & 0xFFFF, id >> 16, (b >> 4) & 1);
+          if (!(b & 0x10))
+            PC_SAY("  -> 10-bit VGA decode: I/O 83B0-83BB and 83C0-83DF go to 0:%u.%u, not to the ISA card "
+                   "(DDMA ch3 base 83B0 and ch5 base 83D0 overlap; ch1 at 8390 and the GUS at 8240/8340 do not)", d, f);
+        }
+      }
+      if (f == 0 && !((hdr >> 16) & 0x80)) break;   /* not multi-function */
+    }
+  }
+  if (!any) PC_SAY("bus-0 scan: no bridge has VGA Enable set");
+}
+
+/*
+ * ddma-precheck first-read [reps] (added 2026-12-12): which access makes the
+ * next IT8888 config read fail once?  Each trial:
+ *   clean:    HAL identity read of the IT8888 until it answers (max 10, 100 ms apart)
+ *   stimulus: one of the accesses the bridge makes in normal runs (below)
+ *   probe:    one identity read, recorded ok / FFFF
+ * Round 1 probes with the HAL path (IOCTL_IT8888_PCI_DUMPCFG, vendor/device),
+ * round 2 with the driver's own-device path (IOCTL_IT8888_CFG_READ of 00h).
+ * Stimuli: 0 nothing; 1 read 8246; 2 write 8343=00; 3 16-bit write 8344 with
+ * reg 43 selected (8343=43, 8344=FFFF, 8343=00); 4 one 32-bit upload write at
+ * DRAM FFFFF writing 00 (8343=44, 8345=0F, 8343=43, 8344=0000FFFF dword,
+ * 8343=00); 5 one PORT_BATCH of 100 writes 8343=00; 6 the bridge's exit sequence
+ * (32 x voice select, reg 00=03, reg 0D=03, then reg 4Ch=00: GF1 reset), one
+ * call per write as the bridge does.  Config reads and normal PIO only.
+ * Log ddma-precheck-first-read-<time>.log, flushed before every step.
+ */
+#ifndef OPW
+#define OPW(p, w, v) { (uint16_t)(p), (uint8_t)(w), IT8888_BATCH_OP_WRITE, 0, 0, (uint32_t)(v) }
+#define OPR(p, w)    { (uint16_t)(p), (uint8_t)(w), 0, 0, 0, 0 }
+#endif
+static int fr_hal(HANDLE h, uint8_t bus, uint32_t *id) {
+  IT8888_PCI_CFG_DUMP x;
+  DWORD r = 0;
+  memset(&x, 0, sizeof(x));
+  x.Bus = bus;
+  *id = 0;
+  if (!DeviceIoControl(h, IOCTL_IT8888_PCI_DUMPCFG, &x, sizeof(x), &x, sizeof(x), &r, NULL)) return 0;
+  *id = (x.BytesRead >= 4) ? rd32u(x.Data, 0) : rd16u(x.Data, 0);
+  return x.BytesRead >= 64 && *id == 0x88881283u;
+}
+static int fr_own(HANDLE h, uint32_t *id) {
+  IT8888_CFG_ACCESS a;
+  DWORD r = 0;
+  memset(&a, 0, sizeof(a));
+  a.Offset = 0; a.Width = 4; a.Reserved = IT8888_CFG_FLAG_RAW;
+  *id = 0;
+  if (!DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r, NULL)) return 0;
+  *id = a.Value;
+  return a.Value == 0x88881283u;
+}
+static const char *fr_names[7] = {
+  "nothing (control)", "read 8246", "write 8343=00", "16-bit write 8344 (reg 43)",
+  "32-bit upload write at FFFFF", "PORT_BATCH 100 x 8343=00", "bridge exit sequence (GF1 reset)"};
+
+static int fr_stim(HANDLE h, int s) {
+  unsigned i;
+  ULONG v = 0;
+  switch (s) {
+  case 0: return 1;
+  case 1: { IT8888_PORT_BATCH_OP o = OPR(0x8246, 1); return iot_single(h, &o, &v); }
+  case 2: { IT8888_PORT_BATCH_OP o = OPW(0x8343, 1, 0x00); return iot_single(h, &o, NULL); }
+  case 3: {
+    const IT8888_PORT_BATCH_OP o[] = { OPW(0x8343, 1, 0x43), OPW(0x8344, 2, 0xFFFF), OPW(0x8343, 1, 0x00) };
+    for (i = 0; i < 3; ++i) if (!iot_single(h, &o[i], NULL)) return 0;
+    return 1; }
+  case 4: {
+    const IT8888_PORT_BATCH_OP o[] = { OPW(0x8343, 1, 0x44), OPW(0x8345, 1, 0x0F), OPW(0x8343, 1, 0x43),
+                                       OPW(0x8344, 4, 0x0000FFFFu), OPW(0x8343, 1, 0x00) };
+    for (i = 0; i < 5; ++i) if (!iot_single(h, &o[i], NULL)) return 0;
+    return 1; }
+  case 5: {
+    static iot_batch b;
+    static ULONG out[IT8888_BATCH_MAX_OPS];
+    DWORD r = 0;
+    memset(&b, 0, sizeof(b));
+    b.h.Version = IT8888_BATCH_VERSION; b.h.Count = 100;
+    for (i = 0; i < 100; ++i) { IT8888_PORT_BATCH_OP o = OPW(0x8343, 1, 0x00); b.op[i] = o; }
+    return DeviceIoControl(h, IOCTL_IT8888_PORT_BATCH, &b, (DWORD)(sizeof(b.h) + 100 * sizeof(b.op[0])),
+                           out, (DWORD)(100 * sizeof(ULONG)), &r, NULL); }
+  case 6: {
+    for (i = 0; i < 32; ++i) {
+      const IT8888_PORT_BATCH_OP o[] = { OPW(0x8342, 1, i), OPW(0x8343, 1, 0x00), OPW(0x8345, 1, 0x03),
+                                         OPW(0x8343, 1, 0x0D), OPW(0x8345, 1, 0x03) };
+      unsigned k;
+      for (k = 0; k < 5; ++k) if (!iot_single(h, &o[k], NULL)) return 0;
+    }
+    { IT8888_PORT_BATCH_OP a = OPW(0x8343, 1, 0x4C), b2 = OPW(0x8345, 1, 0x00);
+      if (!iot_single(h, &a, NULL) || !iot_single(h, &b2, NULL)) return 0; }
+    Sleep(1);
+    return 1; }
+  }
+  return 0;
+}
+
+static int pc_first_read(HANDLE h, unsigned reps, unsigned rb, unsigned rd, unsigned rf) {
+  uint8_t rp[256], br[256];
+  unsigned fail[2][7], round, s, k;
+  uint8_t bus;
+  memset(fail, 0, sizeof(fail));
+  if (!pc_dump(h, (uint8_t)rb, (uint8_t)rd, (uint8_t)rf, rp) || !pc_dump(h, rp[0x19], 0, 0, br)) {
+    PC_SAY("first-read: cannot find the root port / IT8893; stopping"); return 1; }
+  bus = br[0x19];
+  PC_SAY("first-read: IT8888 at %u:0.0, %u repetitions per stimulus, 2 probe paths", bus, reps);
+  for (round = 0; round < 2; ++round) {
+    for (s = 0; s < 7; ++s) {
+      for (k = 0; k < reps; ++k) {
+        uint32_t id = 0;
+        int ok = 0, tries = 0;
+        do { ok = fr_hal(h, bus, &id); if (!ok) Sleep(100); } while (!ok && ++tries < 10);
+        if (!ok) { PC_SAY("clean: the IT8888 does not answer HAL reads (last %08X); stopping", id); return 1; }
+        if (tries) PC_SAY("clean took %d extra HAL read(s)", tries);
+        PC_SAY("%s probe, stimulus %u (%s), rep %u", round ? "driver" : "HAL", s, fr_names[s], k + 1);
+        if (!fr_stim(h, (int)s)) { PC_SAY("stimulus %u failed (driver call error %lu); stopping", s, GetLastError()); return 1; }
+        ok = round ? fr_own(h, &id) : fr_hal(h, bus, &id);
+        if (!ok) { ++fail[round][s]; PC_SAY("  -> NO ANSWER (%08X)", id); }
+      }
+    }
+  }
+  PC_SAY("== first-read table: failures out of %u per cell", reps);
+  PC_SAY("  stimulus                               HAL probe  driver probe");
+  for (s = 0; s < 7; ++s)
+    PC_SAY("  %u %-36s %5u      %5u", s, fr_names[s], fail[0][s], fail[1][s]);
+  return 0;
+}
+
+/*
+ * ddma-precheck first-read2 [reps] (added 2026-12-12): follow-up to first-read,
+ * which showed the first IT8888 config read after any I/O cycle to it returns
+ * all-ones and the next one works.  Sections (default 3 reps per cell):
+ *   a  delay sweep: read 8246, wait 0/1/10/100/1000/5000 ms, probe
+ *   b  what clears it: read 8246, then [nothing | HAL read of the IT8893 |
+ *      HAL read of the root port | a second read 8246 | one IT8888 config read],
+ *      then probe
+ *   c  offsets and sizes: read 8246, then one driver-path read of 00/04/40/54h
+ *      at width 1, 2 or 4 (fails = all-ones for that width)
+ *   d  is a config write lost: IO_Space_3 (64h, must read 00000000: disabled):
+ *      [read 8246], write 64h = 00000100 (bit31 enable stays 0: no decode) as the
+ *      first config access, read 64h twice, restore 0 and verify.  Control
+ *      without the read 8246.
+ *   e  first I/O after a config cycle: values of read 8246 right after a config
+ *      read and right after another I/O
+ *   f  status before / after one failing probe: IT8888 04h and 54h, IT8893 04h,
+ *      1Ch (secondary status), 3Ch (bridge control), root port 04h, 1Ch, 3Ch
+ *      and PCIe device status; changes only, nothing cleared
+ *   g  data-line test (IDSEL coupling theory): an I/O write whose data has
+ *      AD16 = 1 vs 0: 8343 = 00 / 01 / FF (register select only), and the
+ *      32-bit upload write at DRAM FFFFF (byte 00) with filler byte 346h = 00
+ *      vs 01 (346h: the GF1 has no write register there)
+ * The probe is the HAL identity read of the IT8888 (as first-read round 1)
+ * unless said otherwise.  Config accesses to the root port, IT8893 and IT8888
+ * plus normal GUS PIO only; no DMA, no DDMA register.
+ */
+static uint8_t f2_bus, f2_brb, f2_rpb, f2_rpd, f2_rpf;
+
+static int f2_hal_quiet(HANDLE h, uint8_t b, uint8_t d, uint8_t f, uint8_t *out) {
+  IT8888_PCI_CFG_DUMP x;
+  DWORD r = 0;
+  memset(&x, 0, sizeof(x));
+  x.Bus = b; x.Device = d; x.Function = f;
+  if (!DeviceIoControl(h, IOCTL_IT8888_PCI_DUMPCFG, &x, sizeof(x), &x, sizeof(x), &r, NULL)) return 0;
+  if (x.BytesRead < 64 || rd16u(x.Data, 0) == 0xFFFF) return 0;
+  if (out) memcpy(out, x.Data, 256);
+  return 1;
+}
+static int f2_own(HANDLE h, uint16_t off, uint8_t w, uint32_t *v) {
+  IT8888_CFG_ACCESS a;
+  DWORD r = 0;
+  memset(&a, 0, sizeof(a));
+  a.Offset = off; a.Width = w; a.Reserved = IT8888_CFG_FLAG_RAW;
+  *v = 0xFFFFFFFFu;
+  if (!DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r, NULL)) return 0;
+  *v = a.Value;
+  return 1;
+}
+static int f2_ownw(HANDLE h, uint16_t off, uint32_t v) {
+  IT8888_CFG_ACCESS a;
+  DWORD r = 0;
+  memset(&a, 0, sizeof(a));
+  a.Offset = off; a.Width = 4; a.Value = v; a.Reserved = IT8888_CFG_FLAG_RAW;
+  return DeviceIoControl(h, IOCTL_IT8888_CFG_WRITE, &a, sizeof(a), NULL, 0, &r, NULL);
+}
+/* HAL identity read of the IT8888 until it answers (max 10, 100 ms apart) */
+static int f2_clean(HANDLE h) {
+  uint32_t id;
+  int tries = 0;
+  while (!fr_hal(h, f2_bus, &id)) {
+    if (++tries >= 10) { PC_SAY("clean: the IT8888 does not answer HAL reads (last %08X); stopping", id); return 0; }
+    Sleep(100);
+  }
+  return 1;
+}
+static int f2_rd8246(HANDLE h, ULONG *v) {
+  IT8888_PORT_BATCH_OP o = OPR(0x8246, 1);
+  ULONG t = 0;
+  if (!iot_single(h, &o, &t)) { PC_SAY("read 8246 failed (error %lu); stopping", GetLastError()); return 0; }
+  if (v) *v = t & 0xFF;
+  return 1;
+}
+static int f2_wr(HANDLE h, uint16_t port, uint8_t w, uint32_t v) {
+  IT8888_PORT_BATCH_OP o = OPW(port, w, v);
+  if (!iot_single(h, &o, NULL)) { PC_SAY("write %04X failed (error %lu); stopping", port, GetLastError()); return 0; }
+  return 1;
+}
+static int f2_probe(HANDLE h) { uint32_t id; return fr_hal(h, f2_bus, &id); }
+
+static unsigned f2_pcie_cap(const uint8_t *c) {
+  unsigned p = c[0x34] & 0xFC, n = 0;
+  while (p >= 0x40 && p < 0xFC && n++ < 48) {
+    if (c[p] == 0x10) return p;
+    p = c[p + 1] & 0xFC;
+  }
+  return 0;
+}
+
+typedef struct { uint32_t v[11]; int ok[11]; } f2_snap;
+static const char *f2_snap_names[11] = {
+  "IT8888 04h cmd/status", "IT8888 54h retry/discard", "IT8893 04h cmd/status", "IT8893 1Ch sec status/io",
+  "IT8893 3Ch bridge ctl", "root port 04h cmd/status", "root port 1Ch sec status/io", "root port 3Ch bridge ctl",
+  "root port PCIe dev ctl/status", "IT8893 PCIe dev ctl/status", "(unused)"};
+static void f2_take(HANDLE h, f2_snap *s, int it8888_too) {
+  uint8_t c[256];
+  unsigned cap;
+  memset(s, 0, sizeof(*s));
+  if (f2_hal_quiet(h, f2_brb, 0, 0, c)) {
+    s->v[2] = rd32u(c, 0x04); s->v[3] = rd32u(c, 0x1C); s->v[4] = rd32u(c, 0x3C);
+    s->ok[2] = s->ok[3] = s->ok[4] = 1;
+    if ((cap = f2_pcie_cap(c)) != 0) { s->v[9] = rd32u(c, cap + 8); s->ok[9] = 1; }
+  }
+  if (f2_hal_quiet(h, f2_rpb, f2_rpd, f2_rpf, c)) {
+    s->v[5] = rd32u(c, 0x04); s->v[6] = rd32u(c, 0x1C); s->v[7] = rd32u(c, 0x3C);
+    s->ok[5] = s->ok[6] = s->ok[7] = 1;
+    if ((cap = f2_pcie_cap(c)) != 0) { s->v[8] = rd32u(c, cap + 8); s->ok[8] = 1; }
+  }
+  if (it8888_too) {
+    s->ok[0] = f2_own(h, 0x04, 4, &s->v[0]) && s->v[0] != 0xFFFFFFFFu;
+    s->ok[1] = f2_own(h, 0x54, 4, &s->v[1]) && s->v[1] != 0xFFFFFFFFu;
+  }
+}
+
+static int pc_first_read2(HANDLE h, unsigned reps, unsigned rb, unsigned rd, unsigned rf) {
+  uint8_t rp[256], br[256];
+  unsigned k, i;
+  if (!pc_dump(h, (uint8_t)rb, (uint8_t)rd, (uint8_t)rf, rp) || !pc_dump(h, rp[0x19], 0, 0, br)) {
+    PC_SAY("first-read2: cannot find the root port / IT8893; stopping"); return 1; }
+  f2_rpb = (uint8_t)rb; f2_rpd = (uint8_t)rd; f2_rpf = (uint8_t)rf;
+  f2_brb = rp[0x19]; f2_bus = br[0x19];
+  PC_SAY("first-read2: root port %u:%u.%u, IT8893 %u:0.0, IT8888 %u:0.0, %u reps per cell",
+         rb, rd, rf, f2_brb, f2_bus, reps);
+  if (!f2_clean(h)) return 1;
+
+  /* a: delay sweep */
+  {
+    static const DWORD ms[6] = {0, 1, 10, 100, 1000, 5000};
+    unsigned fail[6] = {0};
+    PC_SAY("== a: delay between read 8246 and the probe");
+    for (i = 0; i < 6; ++i)
+      for (k = 0; k < reps; ++k) {
+        if (!f2_clean(h)) return 1;
+        PC_SAY("a: delay %lu ms, rep %u", ms[i], k + 1);
+        if (!f2_rd8246(h, NULL)) return 1;
+        if (ms[i]) Sleep(ms[i]);
+        if (!f2_probe(h)) ++fail[i];
+      }
+    PC_SAY("a: delay ms     0     1    10   100  1000  5000   (failures of %u)", reps);
+    PC_SAY("a: probe     %5u %5u %5u %5u %5u %5u", fail[0], fail[1], fail[2], fail[3], fail[4], fail[5]);
+  }
+
+  /* b: what clears it */
+  {
+    static const char *nm[5] = {"nothing", "HAL read IT8893", "HAL read root port", "second read 8246",
+                                "one IT8888 config read"};
+    unsigned fail[5] = {0}, first_fail4 = 0;
+    PC_SAY("== b: what between read 8246 and the probe clears it");
+    for (i = 0; i < 5; ++i)
+      for (k = 0; k < reps; ++k) {
+        if (!f2_clean(h)) return 1;
+        PC_SAY("b: %s, rep %u", nm[i], k + 1);
+        if (!f2_rd8246(h, NULL)) return 1;
+        if (i == 1) (void)f2_hal_quiet(h, f2_brb, 0, 0, NULL);
+        if (i == 2) (void)f2_hal_quiet(h, f2_rpb, f2_rpd, f2_rpf, NULL);
+        if (i == 3 && !f2_rd8246(h, NULL)) return 1;
+        if (i == 4 && !f2_probe(h)) ++first_fail4;
+        if (!f2_probe(h)) ++fail[i];
+      }
+    PC_SAY("b: in between                 probe failures (of %u)", reps);
+    for (i = 0; i < 5; ++i) PC_SAY("b:   %-26s %5u", nm[i], fail[i]);
+    PC_SAY("b:   (the in-between IT8888 read itself failed %u of %u)", first_fail4, reps);
+  }
+
+  /* c: offsets and sizes, driver path */
+  {
+    static const uint16_t offs[4] = {0x00, 0x04, 0x40, 0x54};
+    static const uint8_t ws[3] = {1, 2, 4};
+    unsigned fail[4][3], j;
+    uint32_t last[4][3];
+    memset(fail, 0, sizeof(fail));
+    memset(last, 0, sizeof(last));
+    PC_SAY("== c: driver-path read of offset/width as the first config access after read 8246");
+    for (i = 0; i < 4; ++i)
+      for (j = 0; j < 3; ++j)
+        for (k = 0; k < reps; ++k) {
+          uint32_t v, ones = ws[j] == 1 ? 0xFFu : ws[j] == 2 ? 0xFFFFu : 0xFFFFFFFFu;
+          if (!f2_clean(h)) return 1;
+          PC_SAY("c: %02Xh width %u, rep %u", offs[i], ws[j], k + 1);
+          if (!f2_rd8246(h, NULL)) return 1;
+          if (!f2_own(h, offs[i], ws[j], &v) || (v & ones) == ones) ++fail[i][j];
+          else last[i][j] = v;
+        }
+    PC_SAY("c: offset   width 1   width 2   width 4   failures of %u (last good value)", reps);
+    for (i = 0; i < 4; ++i)
+      PC_SAY("c:   %02Xh   %3u %02X    %3u %04X  %3u %08X", offs[i], fail[i][0], last[i][0] & 0xFF,
+             fail[i][1], last[i][1] & 0xFFFF, fail[i][2], last[i][2]);
+  }
+
+  /* d: is a config write lost */
+  {
+    uint32_t v0 = 0, r1, r2;
+    unsigned landed[2] = {0, 0}, restored = 1, pass;
+    PC_SAY("== d: config write to 64h (IO_Space_3, disabled) as the first config access");
+    if (!f2_clean(h) || !f2_own(h, 0x64, 4, &v0) || v0 != 0) {
+      PC_SAY("d: skipped: 64h reads %08X, not 00000000", v0);
+    } else {
+      for (pass = 0; pass < 2; ++pass)
+        for (k = 0; k < reps; ++k) {
+          if (!f2_clean(h)) return 1;
+          PC_SAY("d: %s, rep %u: write 64h = 00000100", pass ? "after read 8246" : "control (no I/O)", k + 1);
+          if (pass && !f2_rd8246(h, NULL)) return 1;
+          if (!f2_ownw(h, 0x64, 0x00000100u)) { PC_SAY("d: write call failed (error %lu)", GetLastError()); }
+          f2_own(h, 0x64, 4, &r1); f2_own(h, 0x64, 4, &r2);
+          PC_SAY("d:   64h reads %08X then %08X", r1, r2);
+          if (r2 == 0x00000100u) ++landed[pass];
+          /* restore: settle with one read first, then write 0 and verify */
+          f2_own(h, 0x00, 4, &r1);
+          f2_ownw(h, 0x64, 0);
+          f2_own(h, 0x64, 4, &r1);
+          if (r1 != 0) { PC_SAY("d:   RESTORE: 64h reads %08X after writing 0, retrying", r1);
+            f2_own(h, 0x00, 4, &r2); f2_ownw(h, 0x64, 0); f2_own(h, 0x64, 4, &r1);
+            if (r1 != 0) { PC_SAY("d:   RESTORE FAILED: 64h = %08X (bit31 is 0: space still disabled); stopping", r1); restored = 0; break; }
+          }
+        }
+      PC_SAY("d: write landed: control %u of %u, after read 8246 %u of %u; 64h restored to 0: %s",
+             landed[0], reps, landed[1], reps, restored ? "yes" : "NO");
+      if (!restored) return 1;
+    }
+  }
+
+  /* e: first I/O after a config cycle */
+  {
+    PC_SAY("== e: read 8246 right after a config read, then right after an I/O");
+    for (k = 0; k < reps; ++k) {
+      ULONG v1 = 0, v2 = 0;
+      if (!f2_clean(h)) return 1;
+      if (!f2_rd8246(h, &v1) || !f2_rd8246(h, &v2)) return 1;
+      PC_SAY("e: rep %u: after config %02lX, after I/O %02lX; probe %s", k + 1, v1, v2, f2_probe(h) ? "ok" : "NO ANSWER");
+    }
+  }
+
+  /* f: status before / after one failing probe */
+  {
+    f2_snap a, b;
+    int fp;
+    PC_SAY("== f: status before / after one failing probe (changes only; nothing cleared)");
+    if (!f2_clean(h)) return 1;
+    f2_take(h, &a, 1);
+    if (!f2_rd8246(h, NULL)) return 1;
+    fp = f2_probe(h);
+    f2_take(h, &b, 0);          /* bridges first, before any IT8888 access */
+    (void)f2_clean(h);
+    b.ok[0] = f2_own(h, 0x04, 4, &b.v[0]) && b.v[0] != 0xFFFFFFFFu;
+    b.ok[1] = f2_own(h, 0x54, 4, &b.v[1]) && b.v[1] != 0xFFFFFFFFu;
+    PC_SAY("f: the probe %s", fp ? "ANSWERED (no failure to look at)" : "failed as expected");
+    for (i = 0; i < 10; ++i) {
+      if (!a.ok[i] || !b.ok[i]) { PC_SAY("f:   %-30s not read (%d/%d)", f2_snap_names[i], a.ok[i], b.ok[i]); continue; }
+      PC_SAY("f:   %-30s %08X -> %08X%s", f2_snap_names[i], a.v[i], b.v[i], a.v[i] != b.v[i] ? "   CHANGED" : "");
+    }
+  }
+
+  /* g: data-line test */
+  {
+    static const char *nm[5] = {"write 8343=00", "write 8343=01", "write 8343=FF",
+                                "32-bit 8344=0000FFFF (346h=00)", "32-bit 8344=0001FFFF (346h=01)"};
+    unsigned fail[5] = {0};
+    PC_SAY("== g: I/O writes with AD16 low vs high in the data phase");
+    for (i = 0; i < 5; ++i)
+      for (k = 0; k < reps; ++k) {
+        int ok = 1;
+        if (!f2_clean(h)) return 1;
+        if (i >= 3) {   /* DRAM address FFFFF: 44h = 0F, select 43h; then settle before the test write */
+          if (!f2_wr(h, 0x8343, 1, 0x44) || !f2_wr(h, 0x8345, 1, 0x0F) || !f2_wr(h, 0x8343, 1, 0x43)) return 1;
+          if (!f2_clean(h)) return 1;
+        }
+        PC_SAY("g: %s, rep %u", nm[i], k + 1);
+        switch (i) {
+        case 0: ok = f2_wr(h, 0x8343, 1, 0x00); break;
+        case 1: ok = f2_wr(h, 0x8343, 1, 0x01); break;
+        case 2: ok = f2_wr(h, 0x8343, 1, 0xFF); break;
+        case 3: ok = f2_wr(h, 0x8344, 4, 0x0000FFFFu); break;
+        case 4: ok = f2_wr(h, 0x8344, 4, 0x0001FFFFu); break;
+        }
+        if (!ok) return 1;
+        if (!f2_probe(h)) ++fail[i];
+        if (i != 0 && !f2_wr(h, 0x8343, 1, 0x00)) return 1;   /* leave register select at 00 */
+      }
+    PC_SAY("g: stimulus                          probe failures (of %u)", reps);
+    for (i = 0; i < 5; ++i) PC_SAY("g:   %-32s %5u", nm[i], fail[i]);
+  }
+  (void)f2_clean(h);
+  PC_SAY("first-read2 done");
+  return 0;
+}
+
+/*
+ * ddma-precheck first-read3 [reps] (added 2026-12-12): is it the IT8888 or the
+ * bus-3 address lines?  first-read2: after any I/O to the IT8888 the first
+ * config cycle to it is lost (reads all-ones, writes dropped); only an IT8888
+ * config cycle clears that, time does not, I/O data values do not matter.
+ * Here: stimulus = read 8246, then one in-between config access by the raw CF8
+ * path (no throw-away read first), then the HAL probe of 3:0.0:
+ *   i   nothing
+ *   ii  read 3:0.1 00h   function 1 of device 0: same IDSEL line as the IT8888,
+ *                        which is single-function, so nobody claims it
+ *   iii read 3:1.0 00h   device 1: IDSEL on AD17 (if the IT8893 maps device N
+ *                        to AD16+N; its datasheet does not say), AD16 low
+ *   iv  read 3:15.0 00h  device 15: AD31
+ *   v   read 3:0.0 FCh   the IT8888 itself, another offset
+ *   vi  write 3:0.1 64h = 00000000 (no function there: lost either way)
+ * plus controls from a clean state (no I/O): ii, iii, iv then the probe (does
+ * an unclaimed bus-3 config cycle create the state?), and j: read 3:1.0, then
+ * read 8246, then the probe.  The empty-slot reads set the IT8893's received
+ * master-abort bit, which is already set.  Config accesses + read 8246 only.
+ */
+static int f3_raw(HANDLE h, uint8_t b, uint8_t d, uint8_t f, uint8_t off, int wr, uint32_t *v) {
+  IT8888_PCI_CFG_RW rw;
+  DWORD r = 0;
+  memset(&rw, 0, sizeof(rw));
+  rw.Bus = b; rw.Device = d; rw.Function = f; rw.Offset = off; rw.Width = 4;
+  rw.Write = (uint8_t)(wr ? 1 : 0); rw.Value = wr ? *v : 0;
+  rw.Reserved[0] = IT8888_CFG_FLAG_RAW;
+  if (!DeviceIoControl(h, IOCTL_IT8888_PCI_CFGRW, &rw, sizeof(rw), &rw, sizeof(rw), &r, NULL)) return 0;
+  if (!wr) *v = rw.Value;
+  return 1;
+}
+static int pc_first_read3(HANDLE h, unsigned reps, unsigned rb, unsigned rd, unsigned rf) {
+  static const char *nm[6] = {"nothing", "read 3:0.1 00h (same IDSEL)", "read 3:1.0 00h (AD17)",
+                              "read 3:15.0 00h (AD31)", "read 3:0.0 FCh (IT8888)", "write 3:0.1 64h=0"};
+  static const uint8_t dv[6] = {0, 0, 1, 15, 0, 0}, fn[6] = {0, 1, 0, 0, 0, 1}, of[6] = {0, 0, 0, 0, 0xFC, 0x64};
+  uint8_t rp[256], br[256];
+  unsigned fail[6] = {0}, cfail[6] = {0}, jfail = 0, i, k;
+  uint32_t got[6], cgot[6], v;
+  if (!pc_dump(h, (uint8_t)rb, (uint8_t)rd, (uint8_t)rf, rp) || !pc_dump(h, rp[0x19], 0, 0, br)) {
+    PC_SAY("first-read3: cannot find the root port / IT8893; stopping"); return 1; }
+  f2_rpb = (uint8_t)rb; f2_rpd = (uint8_t)rd; f2_rpf = (uint8_t)rf;
+  f2_brb = rp[0x19]; f2_bus = br[0x19];
+  PC_SAY("first-read3: IT8888 %u:0.0, %u reps per cell, in-between accesses by raw CF8", f2_bus, reps);
+  if (!f2_clean(h)) return 1;
+  v = 0; f3_raw(h, f2_bus, 0, 0, 0x0C, 0, &v);
+  PC_SAY("IT8888 0Ch = %08X: header type %02X (%s)", v, (v >> 16) & 0xFF,
+         ((v >> 16) & 0x80) ? "MULTI-function: 3:0.1 is not an empty function, ii/vi are not valid" : "single-function");
+  v = 0; f3_raw(h, f2_bus, 0, 1, 0x00, 0, &v);
+  PC_SAY("3:0.1 00h on a clean state = %08X (%s)", v, v == 0xFFFFFFFFu ? "nobody there, as expected"
+         : "something answers: the IT8888 claims function 1 (datasheet p.30 says function 0 only), so ii/vi are claimed cycles");
+  if (!f2_clean(h)) return 1;
+  for (i = 0; i < 6; ++i)
+    for (k = 0; k < reps; ++k) {
+      uint32_t x = 0;
+      if (!f2_clean(h)) return 1;
+      PC_SAY("after I/O, %s, rep %u", nm[i], k + 1);
+      if (!f2_rd8246(h, NULL)) return 1;
+      if (i) f3_raw(h, f2_bus, dv[i], fn[i], of[i], i == 5, &x);
+      got[i] = x;
+      if (!f2_probe(h)) ++fail[i];
+    }
+  for (i = 1; i <= 3; ++i)
+    for (k = 0; k < reps; ++k) {
+      uint32_t x = 0;
+      if (!f2_clean(h)) return 1;
+      PC_SAY("clean, %s, rep %u", nm[i], k + 1);
+      f3_raw(h, f2_bus, dv[i], fn[i], of[i], 0, &x);
+      cgot[i] = x;
+      if (!f2_probe(h)) ++cfail[i];
+    }
+  for (k = 0; k < reps; ++k) {
+    uint32_t x = 0;
+    if (!f2_clean(h)) return 1;
+    PC_SAY("j: read 3:1.0, read 8246, probe, rep %u", k + 1);
+    f3_raw(h, f2_bus, 1, 0, 0, 0, &x);
+    if (!f2_rd8246(h, NULL)) return 1;
+    if (!f2_probe(h)) ++jfail;
+  }
+  PC_SAY("== first-read3: probe failures of %u (value the in-between access returned, last rep)", reps);
+  PC_SAY("  in between                       after I/O        clean (no I/O)");
+  for (i = 0; i < 6; ++i) {
+    char c1[24] = "", c2[40] = "-";
+    if (i && i != 5) snprintf(c1, sizeof(c1), " (%08X)", got[i]);
+    if (i >= 1 && i <= 3) snprintf(c2, sizeof(c2), "%u (%08X)", cfail[i], cgot[i]);
+    PC_SAY("  %-32s %u%-12s %s", nm[i], fail[i], c1, c2);
+  }
+  PC_SAY("  j: read 3:1.0, then read 8246     %u", jfail);
+  if (fail[0] == reps) {
+    int ii = fail[1] == 0, iii = fail[2] == 0, iv = fail[3] == 0;
+    if (ii && !iii && !iv)
+      PC_SAY("reading: only the cycle with the IT8888's own IDSEL line clears it -> IDSEL/AD16 precharge (board/electrical)");
+    else if (!ii && !iii && !iv)
+      PC_SAY("reading: no unclaimed cycle clears it -> the IT8888 needs one cycle aimed at it (internal state)");
+    else if (ii && iii && iv)
+      PC_SAY("reading: any bus-3 config cycle clears it -> the IT8893's first type-0 conversion after I/O");
+    else
+      PC_SAY("reading: mixed result, see the table");
+    if (cfail[2] || cfail[3])
+      PC_SAY("reading: an unclaimed config cycle on a clean state CREATES the failure -> address-line (IDSEL) state, not I/O as such");
+  } else {
+    PC_SAY("reading: the control (nothing in between) did not fail every time; no reading");
+  }
+  (void)f2_clean(h);
+  return 0;
+}
+
+/*
+ * ddma-precheck first-read4 clear-rma [reps] (added 2026-12-12): does the lost
+ * first config cycle after I/O reach bus 3 and get master-aborted there?
+ * first-read3: any type-0 config cycle on bus 3 after the I/O clears the state,
+ * also to empty device numbers 1 and 15 (AD17/AD31), so the IT8888 need not
+ * be selected.  Left: the IT8893 drops/garbles its first downstream config
+ * after a downstream I/O, or the cycle runs and nobody claims it.
+ * Method: clear the "received master abort" status bit (bit 13 of the
+ * secondary status, W1C) of the IT8893 (1Eh) and of the root port (1Eh), then
+ * watch which accesses set it again.  Writes: only 2000h to those two status
+ * words (clears that one sticky bit; the I/O base/limit bytes in the same
+ * dword are written back unchanged).  Refuses without the word clear-rma.
+ *   A  clean IT8888 config read (raw CF8)        expect: no new bit
+ *   B  raw read of 3:1.0 (empty slot)            expect: IT8893 bit set
+ *   C  read 8246 alone                            (does I/O set anything?)
+ *   D  read 8246, then raw read of 3:0.0 00h (the lost one)
+ * Each step: clear, check both bits are 0, act, read both bits.
+ */
+static int f4_sec(HANDLE h, uint8_t b, uint8_t d, uint8_t f, uint32_t *v) {
+  IT8888_PCI_CFG_RW rw;
+  DWORD r = 0;
+  memset(&rw, 0, sizeof(rw));
+  rw.Bus = b; rw.Device = d; rw.Function = f; rw.Offset = 0x1C; rw.Width = 4;
+  if (!DeviceIoControl(h, IOCTL_IT8888_PCI_CFGRW, &rw, sizeof(rw), &rw, sizeof(rw), &r, NULL)) return 0;
+  *v = rw.Value;
+  return 1;
+}
+static int f4_clr(HANDLE h, uint8_t b, uint8_t d, uint8_t f) {
+  IT8888_PCI_CFG_RW rw;
+  DWORD r = 0;
+  memset(&rw, 0, sizeof(rw));
+  rw.Bus = b; rw.Device = d; rw.Function = f; rw.Offset = 0x1E; rw.Width = 2; rw.Write = 1; rw.Value = 0x2000;
+  return DeviceIoControl(h, IOCTL_IT8888_PCI_CFGRW, &rw, sizeof(rw), &rw, sizeof(rw), &r, NULL);
+}
+static int pc_first_read4(HANDLE h, unsigned reps, unsigned rb, unsigned rd, unsigned rf) {
+  static const char *nm[4] = {"A clean IT8888 config read", "B read empty slot 3:1.0", "C read 8246 alone",
+                              "D read 8246 + IT8888 config read"};
+  uint8_t rp[256], br[256];
+  unsigned i, k, setb[4] = {0}, setr[4] = {0}, lost = 0, other = 0;
+  uint32_t s0b, s0r, x;
+  if (!pc_dump(h, (uint8_t)rb, (uint8_t)rd, (uint8_t)rf, rp) || !pc_dump(h, rp[0x19], 0, 0, br)) {
+    PC_SAY("first-read4: cannot find the root port / IT8893; stopping"); return 1; }
+  f2_rpb = (uint8_t)rb; f2_rpd = (uint8_t)rd; f2_rpf = (uint8_t)rf;
+  f2_brb = rp[0x19]; f2_bus = br[0x19];
+  if (!f2_clean(h)) return 1;
+  if (!f4_sec(h, f2_brb, 0, 0, &s0b) || !f4_sec(h, f2_rpb, f2_rpd, f2_rpf, &s0r)) { PC_SAY("cannot read 1Ch; stopping"); return 1; }
+  PC_SAY("first-read4: IT8893 1Ch=%08X, root port 1Ch=%08X before (secondary status = upper 16 bits)", s0b, s0r);
+  for (i = 0; i < 4; ++i)
+    for (k = 0; k < reps; ++k) {
+      uint32_t a = 0, b = 0;
+      if (!f2_clean(h)) return 1;
+      f4_clr(h, f2_brb, 0, 0); f4_clr(h, f2_rpb, f2_rpd, f2_rpf);
+      f4_sec(h, f2_brb, 0, 0, &a); f4_sec(h, f2_rpb, f2_rpd, f2_rpf, &b);
+      if ((a | b) & 0x20000000u) { PC_SAY("bit 13 did not clear (IT8893 %08X, root port %08X); stopping", a, b); return 1; }
+      PC_SAY("%s, rep %u", nm[i], k + 1);
+      x = 0;
+      switch (i) {
+      case 0: f3_raw(h, f2_bus, 0, 0, 0x00, 0, &x); break;
+      case 1: f3_raw(h, f2_bus, 1, 0, 0x00, 0, &x); break;
+      case 2: if (!f2_rd8246(h, NULL)) return 1; break;
+      case 3: if (!f2_rd8246(h, NULL)) return 1; f3_raw(h, f2_bus, 0, 0, 0x00, 0, &x); if (x == 0xFFFFFFFFu) ++lost; break;
+      }
+      f4_sec(h, f2_brb, 0, 0, &a); f4_sec(h, f2_rpb, f2_rpd, f2_rpf, &b);
+      PC_SAY("  access returned %08X; IT8893 sec status %04X, root port sec status %04X", x, a >> 16, b >> 16);
+      if (a & 0x20000000u) ++setb[i];
+      if (b & 0x20000000u) ++setr[i];
+      if (((a >> 16) & ~0x2220u) || ((b >> 16) & ~0x2000u)) ++other;
+    }
+  f2_clean(h);
+  f4_clr(h, f2_brb, 0, 0); f4_clr(h, f2_rpb, f2_rpd, f2_rpf);
+  PC_SAY("== first-read4: received-master-abort set afterwards (of %u)", reps);
+  PC_SAY("  step                                 IT8893 S_RMA  root port S_RMA");
+  for (i = 0; i < 4; ++i) PC_SAY("  %-36s %5u        %5u", nm[i], setb[i], setr[i]);
+  PC_SAY("  D: the IT8888 read was lost (FFFFFFFF) %u of %u; other new status bits in %u steps", lost, reps, other);
+  if (setb[1] == reps) {
+    if (lost && setb[3] == lost) PC_SAY("reading: the lost read ran on bus 3 and nobody claimed it (master abort): the IT8888 ignored it");
+    else if (lost && setb[3] == 0) PC_SAY("reading: the lost read never ended in a bus-3 master abort: the IT8893 dropped or answered it itself");
+    else PC_SAY("reading: mixed, see the table");
+  } else PC_SAY("reading: the empty-slot read did not set the IT8893 bit every time: the method does not work here");
+  PC_SAY("both bits were left cleared (they were set before: %s, %s)",
+         (s0b & 0x20000000u) ? "IT8893 yes" : "IT8893 no", (s0r & 0x20000000u) ? "root port yes" : "root port no");
+  return 0;
+}
+
+/*
+ * ddma-precheck watch <seconds> [rp=B:D.F] (added 2026-12-12): repeats only the
+ * IT8888 identity reads every 250 ms and counts the times it does not answer.
+ * Per sample: HAL path (IOCTL_IT8888_PCI_DUMPCFG of the IT8888, vendor/device)
+ * and the driver's own-device path (IOCTL_IT8888_CFG_READ of 00h and 04h).
+ * Config reads only.
+ */
+static int pc_watch(HANDLE h, unsigned secs, unsigned rb, unsigned rd, unsigned rf) {
+  uint8_t rp[256], br[256], it[256];
+  unsigned n = 0, bad_hal = 0, bad_own = 0, i, total = secs * 4;
+  if (!pc_dump(h, (uint8_t)rb, (uint8_t)rd, (uint8_t)rf, rp) || !pc_dump(h, rp[0x19], 0, 0, br)) {
+    PC_SAY("watch: cannot find the root port / IT8893; stopping"); return 1; }
+  PC_SAY("watch: IT8888 expected at %u:0.0, %u samples 250 ms apart", br[0x19], total);
+  for (i = 0; i < total; ++i) {
+    IT8888_CFG_ACCESS a0, a4;
+    DWORD r = 0;
+    int hal, own;
+    memset(it, 0, sizeof(it));
+    hal = pc_dump(h, br[0x19], 0, 0, it) && rd32u(it, 0) == 0x88881283u;
+    memset(&a0, 0, sizeof(a0)); a0.Offset = 0; a0.Width = 4; a0.Reserved = IT8888_CFG_FLAG_RAW;
+    memset(&a4, 0, sizeof(a4)); a4.Offset = 4; a4.Width = 4; a4.Reserved = IT8888_CFG_FLAG_RAW;
+    own = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &a0, sizeof(a0), &a0, sizeof(a0), &r, NULL) &&
+          DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &a4, sizeof(a4), &a4, sizeof(a4), &r, NULL) &&
+          a0.Value == 0x88881283u;
+    ++n;
+    if (!hal) ++bad_hal;
+    if (!own) ++bad_own;
+    if (!hal || !own)
+      PC_SAY("sample %u: HAL %s (00=%08X 04=%08X)  driver path %s (00=%08X 04=%08X)", i + 1, hal ? "ok" : "NO ANSWER",
+             rd32u(it, 0), rd32u(it, 4), own ? "ok" : "NO ANSWER", a0.Value, a4.Value);
+    else if ((i % 40) == 0)
+      PC_SAY("sample %u: ok (04=%08X)", i + 1, a4.Value);
+    Sleep(250);
+  }
+  PC_SAY("watch done: %u samples, HAL path failed %u, driver path failed %u", n, bad_hal, bad_own);
+  return (bad_hal || bad_own) ? 3 : 0;
+}
+
+/*
+ * aspm show|off|restore [bits] [rp=B:D.F] (added 2026-12-12): Active State
+ * Power Management bits of ONE PCIe root port (default 0:28.3), Link Control
+ * bits 1:0 only.
+ *   show     read and decode Link Capabilities / Control / Status
+ *   off      write Link Control back with bits 1:0 cleared, read back
+ *   restore  write Link Control back with bits 1:0 = <bits> (default 3), read back
+ * Reads: IOCTL_IT8888_PCI_DUMPCFG (as pci-dumpcfg).  The one write:
+ * IOCTL_IT8888_PCI_CFGRW Write=1 width 2 (as pci-cfgwrite, used by
+ * applydefs.ps1 / restore_8888_8893*.ps1 on 0:28.3).  The driver writes it as
+ * a read-modify-write of the whole dword 50h-53h, so Link Status (52h) is
+ * written with its own value: its two RW1C bandwidth-status bits (14, 15) are
+ * cleared if set; nothing else changes.  Nothing else is written, on no other
+ * device.  Log: aspm-<mode>-<time>.log, flushed before the write.
+ * Windows or the BIOS may set the bits again (e.g. on resume); a write that does
+ * not stick is reported and is harmless.
+ */
+static const char *aspm_l0s[8] = {"<64ns", "64-128ns", "128-256ns", "256-512ns", "512ns-1us", "1-2us", "2-4us", ">4us"};
+static const char *aspm_l1[8] = {"<1us", "1-2us", "2-4us", "4-8us", "8-16us", "16-32us", "32-64us", ">64us"};
+
+static int cmd_aspm(HANDLE h, int ac, char **av) {
+  unsigned rb = 0, rd = 28, rf = 3, bits = 3, ptr = 0, seen = 0;
+  const char *mode = (ac > 2) ? av[2] : "show";
+  uint8_t p[256];
+  char logpath[MAX_PATH];
+  SYSTEMTIME st;
+  int i, wr;
+  for (i = 3; i < ac; ++i) {
+    if (_strnicmp(av[i], "rp=", 3) == 0) {
+      if (sscanf(av[i] + 3, "%u:%u.%u", &rb, &rd, &rf) != 3 || rb > 255 || rd > 31 || rf > 7) {
+        fprintf(stderr, "rp= wants B:D.F, e.g. rp=0:28.3\n"); return 2; }
+    } else {
+      bits = (unsigned)strtoul(av[i], NULL, 0) & 3;
+    }
+  }
+  if (strcmp(mode, "show") && strcmp(mode, "off") && strcmp(mode, "restore")) {
+    puts("aspm show|off|restore [bits] [rp=B:D.F]   Link Control ASPM bits 1:0 of one root port (default 0:28.3)\n"
+         "  off: clears bits 1:0; restore: sets bits 1:0 to <bits> (default 3 = L0s+L1); everything else written back unchanged");
+    return 2;
+  }
+  wr = strcmp(mode, "show") != 0;
+  GetLocalTime(&st);
+  snprintf(logpath, sizeof(logpath), "aspm-%s-%04u%02u%02u-%02u%02u%02u.log", mode, st.wYear, st.wMonth, st.wDay,
+           st.wHour, st.wMinute, st.wSecond);
+  ddst_log = CreateFileA(logpath, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  ddst_flush = 1;
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  ddst_say("aspm %s %u:%u.%u %04u-%02u-%02u %02u:%02u:%02u", mode, rb, rd, rf, st.wYear, st.wMonth, st.wDay,
+           st.wHour, st.wMinute, st.wSecond);
+  if (!pc_dump(h, (uint8_t)rb, (uint8_t)rd, (uint8_t)rf, p)) { ddst_say("cannot read %u:%u.%u", rb, rd, rf); goto out; }
+  if (rd16u(p, 6) & 0x10)
+    for (ptr = p[0x34] & 0xFC; ptr >= 0x40 && p[ptr] != 0x10 && seen < 48; ptr = p[ptr + 1] & 0xFC, ++seen) {}
+  if (ptr < 0x40 || ptr > 0xEC || p[ptr] != 0x10) { ddst_say("no PCIe capability; nothing done"); goto out; }
+  {
+    unsigned type = (rd16u(p, ptr + 2) >> 4) & 0xF;
+    uint32_t lcap = rd32u(p, ptr + 0xC);
+    uint16_t lctl = rd16u(p, ptr + 0x10), lsts = rd16u(p, ptr + 0x12), want, after;
+    IT8888_PCI_CFG_RW rw;
+    DWORD r = 0;
+    ddst_say("%04X:%04X PCIe cap @%02X, port type %u%s", rd16u(p, 0), rd16u(p, 2), ptr, type, type == 4 ? " (root port)" : "");
+    ddst_say("link cap %08X: port %u, max x%u gen%u, ASPM support %u, L0s exit %s, L1 exit %s", lcap, lcap >> 24,
+             (lcap >> 4) & 0x3F, lcap & 0xF, (lcap >> 10) & 3, aspm_l0s[(lcap >> 12) & 7], aspm_l1[(lcap >> 15) & 7]);
+    ddst_say("link control @%02X = %04X: ASPM=%u (%s), common clock=%u; link status %04X: x%u gen%u",
+             ptr + 0x10, lctl, lctl & 3, (lctl & 3) == 0 ? "off" : (lctl & 3) == 1 ? "L0s" : (lctl & 3) == 2 ? "L1" : "L0s+L1",
+             (lctl >> 6) & 1, lsts, (lsts >> 4) & 0x3F, lsts & 0xF);
+    if (!wr) goto out;
+    if (type != 4) { ddst_say("not a root port: refusing to write"); goto out; }
+    want = (uint16_t)((lctl & ~3u) | (strcmp(mode, "off") == 0 ? 0u : bits));
+    if (want == lctl) { ddst_say("already %04X: nothing written", lctl); goto out; }
+    ddst_say("writing link control %04X -> %04X (only bits 1:0 differ)", lctl, want);
+    memset(&rw, 0, sizeof(rw));
+    rw.Bus = (uint8_t)rb; rw.Device = (uint8_t)rd; rw.Function = (uint8_t)rf;
+    rw.Offset = (uint8_t)(ptr + 0x10); rw.Width = 2; rw.Value = want; rw.Write = 1;
+    if (!DeviceIoControl(h, IOCTL_IT8888_PCI_CFGRW, &rw, sizeof(rw), &rw, sizeof(rw), &r, NULL)) {
+      ddst_say("write failed (error %lu)", GetLastError()); goto out; }
+    memset(&rw, 0, sizeof(rw));
+    rw.Bus = (uint8_t)rb; rw.Device = (uint8_t)rd; rw.Function = (uint8_t)rf;
+    rw.Offset = (uint8_t)(ptr + 0x10); rw.Width = 2;
+    if (!DeviceIoControl(h, IOCTL_IT8888_PCI_CFGRW, &rw, sizeof(rw), &rw, sizeof(rw), &r, NULL)) {
+      ddst_say("read-back failed (error %lu)", GetLastError()); goto out; }
+    after = (uint16_t)rw.Value;
+    ddst_say("read back %04X: ASPM=%u %s", after, after & 3,
+             after == want ? "(took)" : "(did NOT stick: the port keeps its value; harmless)");
+    ddst_say("to undo: it8888ctl aspm restore %u", lctl & 3);
+  }
+out:
+  ddst_say("log %s", ddst_log != INVALID_HANDLE_VALUE ? logpath : "(none)");
+  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+  return 0;
+}
+/* the same registers through the driver's own-device path (IOCTL_IT8888_CFG_READ:
+   WDF bus interface GetBusData from pci.sys, what init/cfgread/cfgwrite use) */
+static HANDLE pc_h;
+static void pc_ownpath(void) {
+  static const uint8_t offs[] = {0x00, 0x04, 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60};
+  char line[200];
+  size_t n = 0;
+  unsigned i;
+  cfg_settle(pc_h);
+  for (i = 0; i < sizeof(offs); ++i) {
+    IT8888_CFG_ACCESS a;
+    DWORD r = 0;
+    memset(&a, 0, sizeof(a));
+    a.Offset = offs[i]; a.Width = 4;
+    if (DeviceIoControl(pc_h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r, NULL))
+      n += (size_t)snprintf(line + n, sizeof(line) - n, " %02X=%08X", offs[i], a.Value);
+    else
+      n += (size_t)snprintf(line + n, sizeof(line) - n, " %02X=err%lu", offs[i], GetLastError());
+    if (n >= sizeof(line)) break;
+  }
+  PC_SAY("IT8888 via the driver's own-device path (bus interface):%s", line);
+}
+
+static int cmd_ddma_precheck(HANDLE h, int ac, char **av) {
+  uint8_t rp[256], br[256], it[256];
+  unsigned rb = 0, rd = 28, rf = 3;
+  char label[40] = "", logpath[MAX_PATH];
+  int i;
+  pc_win wr, wb;
+  uint16_t crp = 0, cbr = 0, cit = 0;
+  SYSTEMTIME st;
+  unsigned watch = 0, first = 0, first2 = 0, first3 = 0, first4 = 0;
+  i = 2;
+  if (ac > 2 && !strcmp(av[2], "first-read4")) {
+    if (ac < 4 || strcmp(av[3], "clear-rma")) {
+      puts("ddma-precheck first-read4 clear-rma [reps]: clears the received-master-abort status bit of the\n"
+           "IT8893 and the root port (W1C) to see which accesses set it again.  Give the word clear-rma.");
+      return 2;
+    }
+    first4 = (ac > 4 && isdigit((unsigned char)av[4][0])) ? (unsigned)strtoul(av[4], NULL, 0) : 3;
+    if (first4 < 1) first4 = 1;
+    if (first4 > 20) first4 = 20;
+    strcpy(label, "first-read4");
+    i = (ac > 4 && isdigit((unsigned char)av[4][0])) ? 5 : 4;
+  }
+  else if (ac > 2 && !strcmp(av[2], "first-read3")) {
+    first3 = (ac > 3 && isdigit((unsigned char)av[3][0])) ? (unsigned)strtoul(av[3], NULL, 0) : 3;
+    if (first3 < 1) first3 = 1;
+    if (first3 > 20) first3 = 20;
+    strcpy(label, "first-read3");
+    i = (ac > 3 && isdigit((unsigned char)av[3][0])) ? 4 : 3;
+  }
+  else if (ac > 2 && !strcmp(av[2], "first-read2")) {
+    first2 = (ac > 3 && isdigit((unsigned char)av[3][0])) ? (unsigned)strtoul(av[3], NULL, 0) : 3;
+    if (first2 < 1) first2 = 1;
+    if (first2 > 20) first2 = 20;
+    strcpy(label, "first-read2");
+    i = (ac > 3 && isdigit((unsigned char)av[3][0])) ? 4 : 3;
+  }
+  else if (ac > 2 && !strcmp(av[2], "first-read")) {
+    first = (ac > 3 && isdigit((unsigned char)av[3][0])) ? (unsigned)strtoul(av[3], NULL, 0) : 5;
+    if (first < 1) first = 1;
+    if (first > 50) first = 50;
+    strcpy(label, "first-read");
+    i = (ac > 3 && isdigit((unsigned char)av[3][0])) ? 4 : 3;
+  }
+  else if (ac > 2 && !strcmp(av[2], "watch")) {
+    watch = (ac > 3) ? (unsigned)strtoul(av[3], NULL, 0) : 60;
+    if (watch < 1) watch = 1;
+    if (watch > 3600) watch = 3600;
+    strcpy(label, "watch");
+    i = (ac > 3) ? 4 : 3;
+  }
+  for (; i < ac; ++i) {
+    if (_strnicmp(av[i], "rp=", 3) == 0) {
+      if (sscanf(av[i] + 3, "%u:%u.%u", &rb, &rd, &rf) != 3 || rb > 255 || rd > 31 || rf > 7) {
+        fprintf(stderr, "rp= wants B:D.F, e.g. rp=0:28.3\n"); return 2; }
+    } else if (!strcmp(av[i], "help") || !strcmp(av[i], "-h")) {
+      puts("ddma-precheck [label] [rp=B:D.F]  |  ddma-precheck watch <seconds>  |  ddma-precheck first-read [reps]  |  ddma-precheck first-read2 [reps]  |  ddma-precheck first-read3 [reps]  |  ddma-precheck first-read4 clear-rma [reps]\n  snapshot/watch: read-only PCI config; first-read/first-read2 add normal GUS PIO (no DMA);\n  first-read2 also writes IT8888 64h (disabled I/O space 3) and restores it to 0.\n  PCI config snapshot of the root port (default 0:28.3),\n"
+           "  the IT8893 behind it and the IT8888 behind that; prints and writes ddma-precheck[-label]-<time>.log");
+      return 0;
+    } else if (!watch && !first && !first2 && !first3 && !first4) {
+      size_t j, k = 0;
+      for (j = 0; av[i][j] && k < sizeof(label) - 1; ++j) {
+        char c = av[i][j];
+        label[k++] = (char)((isalnum((unsigned char)c) || c == '-' || c == '_') ? c : '_');
+      }
+      label[k] = 0;
+    }
+  }
+  GetLocalTime(&st);
+  snprintf(logpath, sizeof(logpath), "ddma-precheck%s%s-%04u%02u%02u-%02u%02u%02u.log", label[0] ? "-" : "", label,
+           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  ddst_log = CreateFileA(logpath, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) fprintf(stderr, "cannot create %s (printing only)\n", logpath);
+  ddst_flush = 1;
+  pc_flags = 0;
+  pc_h = h;
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  PC_SAY("ddma-precheck %s %04u-%02u-%02u %02u:%02u:%02u (%s)", label,
+         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+         first4 ? "PCI config reads, read 8246, and W1C clears of the received-master-abort bits" : (first || first2 || first3) ? "PCI config reads plus normal GUS PIO stimuli, no DMA" : "read-only: PCI config reads only");
+  {
+    char m[200];
+    int re = ddst_reinstalled(m, sizeof(m));
+    PC_SAY("driver: %s", m);
+    if (re == 1) PC_FLAG("the driver was (re)installed after this boot started");
+  }
+  if (watch || first || first2 || first3 || first4) {
+    int wrc = watch ? pc_watch(h, watch, rb, rd, rf) : first4 ? pc_first_read4(h, first4, rb, rd, rf) : first3 ? pc_first_read3(h, first3, rb, rd, rf)
+            : first2 ? pc_first_read2(h, first2, rb, rd, rf)
+                                                              : pc_first_read(h, first, rb, rd, rf);
+    PC_SAY("log %s", ddst_log != INVALID_HANDLE_VALUE ? logpath : "(none)");
+    if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+    return wrc;
+  }
+
+  /* 1. root port */
+  if (!pc_dump(h, (uint8_t)rb, (uint8_t)rd, (uint8_t)rf, rp)) { PC_SAY("cannot read root port %u:%u.%u", rb, rd, rf); goto done; }
+  PC_SAY("== root port %u:%u.%u  %04X:%04X class %02X%02X%02X header %02X", rb, rd, rf, rd16u(rp, 0), rd16u(rp, 2),
+         rp[0x0B], rp[0x0A], rp[0x09], rp[0x0E]);
+  if ((rp[0x0E] & 0x7F) != 1) { PC_SAY("%u:%u.%u is not a bridge; stopping", rb, rd, rf); goto done; }
+  crp = pc_cmdsts("RP", rp);
+  pc_type1("RP", rp, &wr);
+  pc_caps("RP", rp);
+
+  /* 2. device 0 on the root port's secondary bus (the IT8893) */
+  if (!pc_dump(h, rp[0x19], 0, 0, br)) { PC_SAY("nothing at %u:0.0 (the root port's secondary bus)", rp[0x19]); goto flags; }
+  PC_SAY("== bus %u dev 0 (root port's secondary)  %04X:%04X class %02X%02X%02X prog-if %02X header %02X", rp[0x19],
+         rd16u(br, 0), rd16u(br, 2), br[0x0B], br[0x0A], br[0x09], br[0x09], br[0x0E]);
+  if (rd16u(br, 0) != 0x1283 || rd16u(br, 2) != 0x8893) PC_FLAG("expected the IT8893 (1283:8893) at %u:0.0", rp[0x19]);
+  if ((br[0x0E] & 0x7F) != 1) { PC_SAY("%u:0.0 is not a bridge; stopping", rp[0x19]); goto flags; }
+  cbr = pc_cmdsts("IT8893", br);
+  pc_type1("IT8893", br, &wb);
+  pc_caps("IT8893", br);
+  pc_it8893(br);
+
+  /* 3. device 0 on the IT8893's secondary bus (the IT8888); empty slots are not probed */
+  {
+    int got = 0, t;
+    for (t = 1; t <= 5 && !got; ++t) {
+      got = pc_dump(h, br[0x19], 0, 0, it);
+      if (!got) { PC_SAY("try %d/5: no answer from %u:0.0 through the HAL path", t, br[0x19]); if (t < 5) Sleep(100); }
+    }
+    pc_ownpath();
+    if (!got) { PC_SAY("nothing at %u:0.0 (the IT8893's secondary bus) after 5 tries; other slots not probed", br[0x19]); goto flags; }
+  }
+  PC_SAY("== bus %u dev 0 (IT8893's secondary)  %04X:%04X class %02X%02X%02X header %02X", br[0x19], rd16u(it, 0),
+         rd16u(it, 2), it[0x0B], it[0x0A], it[0x09], it[0x0E]);
+  if (rd16u(it, 0) != 0x1283 || rd16u(it, 2) != 0x8888) { PC_FLAG("expected the IT8888 (1283:8888) at %u:0.0", br[0x19]); goto flags; }
+  cit = pc_cmdsts("IT8888", it);
+  pc_it8888(it);
+
+flags:
+  PC_SAY("== summary");
+  PC_SAY("bus master: root port=%u IT8893=%u IT8888=%u; I/O enable: %u %u %u; memory enable: %u %u %u",
+         (crp >> 2) & 1, (cbr >> 2) & 1, (cit >> 2) & 1, crp & 1, cbr & 1, cit & 1, (crp >> 1) & 1, (cbr >> 1) & 1, (cit >> 1) & 1);
+  if (!(crp & 1)) PC_FLAG("root port I/O enable is OFF: no PIO reaches the card");
+  if (wr.io_on && pc_in(0x8000, wr.iob, wr.iol) && pc_in(0x8FFF, wr.iob, wr.iol))
+    PC_SAY("root port I/O window covers 8000-8FFF");
+  else
+    PC_FLAG("root port I/O window does not cover 8000-8FFF");
+  pc_isa_check("RP", &wr);
+  if (wr.bc & 8) PC_FLAG("root port has VGA Enable set");
+  pc_upstream_check("RP", &wr, crp);
+  if (cbr) {
+    if (wb.io_on && pc_in(0x8000, wb.iob, wb.iol) && pc_in(0x8FFF, wb.iob, wb.iol))
+      PC_SAY("IT8893 I/O window covers 8000-8FFF");
+    else
+      PC_SAY("IT8893 I/O window does NOT cover 8000-8FFF (%s %08X-%08X); %s", wb.io_on ? "open" : "closed", wb.iob, wb.iol,
+             (br[0x09] == 1) ? "it is in subtractive (legacy) mode, so it forwards 8000-8FFF anyway" : "PIO would not pass it");
+    if (!(cbr & 1)) PC_FLAG("IT8893 I/O enable is OFF");
+    pc_isa_check("IT8893", &wb);
+    if (wb.bc & 8) PC_FLAG("IT8893 has VGA Enable set");
+    pc_upstream_check("IT8893", &wb, cbr);
+  }
+  if (cit && !(cit & 4)) PC_FLAG("IT8888 bus master is OFF: it cannot do DDMA");
+  pc_vga_scan(h);
+done:
+  PC_SAY("ddma-precheck done: %d FLAG line(s); log %s", pc_flags, ddst_log != INVALID_HANDLE_VALUE ? logpath : "(none)");
+  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+  return 0;
+}
 static void usage(void) {
-  puts("it8888ctl commands:\n info io-timing ddma-step-test dumpcfg init cfgread cfgwrite in out "
+  puts("it8888ctl commands:\n info io-timing ddma-step-test ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
        "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
        "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test gus-ddma-wav-stream\n irq-status "
        "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
@@ -8562,6 +9851,10 @@ int main(int ac, char **av) {
 #define IS(x) strcmp(c, x) == 0
   if (IS("info"))
     rc = cmd_info(h);
+  else if (IS("aspm"))
+    rc = cmd_aspm(h, ac, av);
+  else if (IS("ddma-precheck"))
+    rc = cmd_ddma_precheck(h, ac, av);
   else if (IS("ddma-step-test"))
     rc = cmd_ddma_step_test(h, ac, av);
   else if (IS("io-timing"))
@@ -8622,7 +9915,7 @@ int main(int ac, char **av) {
   else if (IS("panic-reset"))
     rc = cmd_simple(h, IOCTL_IT8888_PANIC_RESET);
   else if (IS("clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe"))
-    rc = cmd_simple(h, IOCTL_IT8888_CLEAR_ERRORS);
+    { cfg_settle(h); rc = cmd_simple(h, IOCTL_IT8888_CLEAR_ERRORS); }
 else if (IS("pgus-protocol")) rc = cmd_pgus_protocol(h, ac, av);
 else if (IS("pgus-fwstring")) rc = cmd_pgus_fwstring(h, ac, av);
 else if (IS("pgus-magic")) rc = cmd_pgus_magic(h, ac, av);

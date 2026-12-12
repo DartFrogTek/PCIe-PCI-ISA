@@ -1,0 +1,143 @@
+     0.004 ms  ddma-precheck first-read2 2026-12-12 03:05:52 (PCI config reads plus normal GUS PIO stimuli, no DMA)
+    13.161 ms  driver: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 02:05:11
+    25.078 ms  first-read2: root port 0:28.3, IT8893 2:0.0, IT8888 3:0.0, 3 reps per cell
+    36.894 ms  == a: delay between read 8246 and the probe
+    44.362 ms  a: delay 0 ms, rep 1
+    53.978 ms  a: delay 0 ms, rep 2
+    60.359 ms  a: delay 0 ms, rep 3
+    70.029 ms  a: delay 1 ms, rep 1
+    90.861 ms  a: delay 1 ms, rep 2
+   106.584 ms  a: delay 1 ms, rep 3
+   122.186 ms  a: delay 10 ms, rep 1
+   153.320 ms  a: delay 10 ms, rep 2
+   184.563 ms  a: delay 10 ms, rep 3
+   200.188 ms  a: delay 100 ms, rep 1
+   309.669 ms  a: delay 100 ms, rep 2
+   419.008 ms  a: delay 100 ms, rep 3
+   533.523 ms  a: delay 1000 ms, rep 1
+  1544.548 ms  a: delay 1000 ms, rep 2
+  2561.156 ms  a: delay 1000 ms, rep 3
+  3588.402 ms  a: delay 5000 ms, rep 1
+  8603.135 ms  a: delay 5000 ms, rep 2
+ 13613.194 ms  a: delay 5000 ms, rep 3
+ 18621.028 ms  a: delay ms     0     1    10   100  1000  5000   (failures of 3)
+ 18626.022 ms  a: probe         3     3     3     3     3     3
+ 18631.156 ms  == b: what between read 8246 and the probe clears it
+ 18636.457 ms  b: nothing, rep 1
+ 18642.762 ms  b: nothing, rep 2
+ 18648.161 ms  b: nothing, rep 3
+ 18653.495 ms  b: HAL read IT8893, rep 1
+ 18658.998 ms  b: HAL read IT8893, rep 2
+ 18664.591 ms  b: HAL read IT8893, rep 3
+ 18670.139 ms  b: HAL read root port, rep 1
+ 18675.602 ms  b: HAL read root port, rep 2
+ 18685.915 ms  b: HAL read root port, rep 3
+ 18691.393 ms  b: second read 8246, rep 1
+ 18696.811 ms  b: second read 8246, rep 2
+ 18702.298 ms  b: second read 8246, rep 3
+ 18707.751 ms  b: one IT8888 config read, rep 1
+ 18713.398 ms  b: one IT8888 config read, rep 2
+ 18719.069 ms  b: one IT8888 config read, rep 3
+ 18724.648 ms  b: in between                 probe failures (of 3)
+ 18729.921 ms  b:   nothing                        3
+ 18734.888 ms  b:   HAL read IT8893                3
+ 18740.358 ms  b:   HAL read root port             3
+ 18745.626 ms  b:   second read 8246               3
+ 18750.731 ms  b:   one IT8888 config read         0
+ 18755.949 ms  b:   (the in-between IT8888 read itself failed 3 of 3)
+ 18761.162 ms  == c: driver-path read of offset/width as the first config access after read 8246
+ 18766.425 ms  c: 00h width 1, rep 1
+ 18772.027 ms  c: 00h width 1, rep 2
+ 18777.584 ms  c: 00h width 1, rep 3
+ 18787.671 ms  c: 00h width 2, rep 1
+ 18793.189 ms  c: 00h width 2, rep 2
+ 18801.030 ms  c: 00h width 2, rep 3
+ 18805.736 ms  c: 00h width 4, rep 1
+ 18811.799 ms  c: 00h width 4, rep 2
+ 18818.344 ms  c: 00h width 4, rep 3
+ 18823.983 ms  c: 04h width 1, rep 1
+ 18832.243 ms  c: 04h width 1, rep 2
+ 18837.679 ms  c: 04h width 1, rep 3
+ 18847.274 ms  c: 04h width 2, rep 1
+ 18857.076 ms  c: 04h width 2, rep 2
+ 18864.371 ms  c: 04h width 2, rep 3
+ 18869.861 ms  c: 04h width 4, rep 1
+ 18875.236 ms  c: 04h width 4, rep 2
+ 18880.558 ms  c: 04h width 4, rep 3
+ 18886.018 ms  c: 40h width 1, rep 1
+ 18891.333 ms  c: 40h width 1, rep 2
+ 18897.550 ms  c: 40h width 1, rep 3
+ 18903.181 ms  c: 40h width 2, rep 1
+ 18911.706 ms  c: 40h width 2, rep 2
+ 18917.011 ms  c: 40h width 2, rep 3
+ 18922.479 ms  c: 40h width 4, rep 1
+ 18927.968 ms  c: 40h width 4, rep 2
+ 18933.653 ms  c: 40h width 4, rep 3
+ 18942.571 ms  c: 54h width 1, rep 1
+ 18948.069 ms  c: 54h width 1, rep 2
+ 18953.642 ms  c: 54h width 1, rep 3
+ 18959.305 ms  c: 54h width 2, rep 1
+ 18964.837 ms  c: 54h width 2, rep 2
+ 18978.852 ms  c: 54h width 2, rep 3
+ 18984.174 ms  c: 54h width 4, rep 1
+ 18989.886 ms  c: 54h width 4, rep 2
+ 18995.533 ms  c: 54h width 4, rep 3
+ 19000.878 ms  c: offset   width 1   width 2   width 4   failures of 3 (last good value)
+ 19006.150 ms  c:   00h     3 00      3 0000    3 00000000
+ 19011.609 ms  c:   04h     3 00      3 0000    3 00000000
+ 19020.782 ms  c:   40h     3 00      3 0000    3 00000000
+ 19026.001 ms  c:   54h     3 00      3 0000    3 00000000
+ 19031.450 ms  == d: config write to 64h (IO_Space_3, disabled) as the first config access
+ 19037.462 ms  d: control (no I/O), rep 1: write 64h = 00000100
+ 19044.473 ms  d:   64h reads 00000100 then 00000100
+ 19053.141 ms  d: control (no I/O), rep 2: write 64h = 00000100
+ 19058.465 ms  d:   64h reads 00000100 then 00000100
+ 19063.962 ms  d: control (no I/O), rep 3: write 64h = 00000100
+ 19069.185 ms  d:   64h reads 00000100 then 00000100
+ 19074.651 ms  d: after read 8246, rep 1: write 64h = 00000100
+ 19079.843 ms  d:   64h reads 00000000 then 00000000
+ 19086.026 ms  d: after read 8246, rep 2: write 64h = 00000100
+ 19091.270 ms  d:   64h reads 00000000 then 00000000
+ 19099.568 ms  d: after read 8246, rep 3: write 64h = 00000100
+ 19104.957 ms  d:   64h reads 00000000 then 00000000
+ 19110.446 ms  d: write landed: control 3 of 3, after read 8246 0 of 3; 64h restored to 0: yes
+ 19115.792 ms  == e: read 8246 right after a config read, then right after an I/O
+ 19121.601 ms  e: rep 1: after config 00, after I/O 00; probe NO ANSWER
+ 19127.224 ms  e: rep 2: after config 00, after I/O 00; probe NO ANSWER
+ 19133.341 ms  e: rep 3: after config 00, after I/O 00; probe NO ANSWER
+ 19143.995 ms  == f: status before / after one failing probe (changes only; nothing cleared)
+ 19151.413 ms  f: the probe failed as expected
+ 19156.873 ms  f:   IT8888 04h cmd/status          02800007 -> 02800007
+ 19162.356 ms  f:   IT8888 54h retry/discard       8C003F3F -> 8C003F3F
+ 19167.657 ms  f:   IT8893 04h cmd/status          00100407 -> 00100407
+ 19172.888 ms  f:   IT8893 1Ch sec status/io       222001F1 -> 222001F1
+ 19178.137 ms  f:   IT8893 3Ch bridge ctl          0200010A -> 0200010A
+ 19183.340 ms  f:   root port 04h cmd/status       00100405 -> 00100405
+ 19188.547 ms  f:   root port 1Ch sec status/io    20008080 -> 20008080
+ 19193.437 ms  f:   root port 3Ch bridge ctl       0000040A -> 0000040A
+ 19198.685 ms  f:   root port PCIe dev ctl/status  00100000 -> 00100000
+ 19203.929 ms  f:   IT8893 PCIe dev ctl/status     not read (0/0)
+ 19209.813 ms  == g: I/O writes with AD16 low vs high in the data phase
+ 19215.456 ms  g: write 8343=00, rep 1
+ 19220.949 ms  g: write 8343=00, rep 2
+ 19226.503 ms  g: write 8343=00, rep 3
+ 19232.054 ms  g: write 8343=01, rep 1
+ 19356.605 ms  g: write 8343=01, rep 2
+ 19466.013 ms  g: write 8343=01, rep 3
+ 19575.334 ms  g: write 8343=FF, rep 1
+ 19684.634 ms  g: write 8343=FF, rep 2
+ 19794.029 ms  g: write 8343=FF, rep 3
+ 20029.477 ms  g: 32-bit 8344=0000FFFF (346h=00), rep 1
+ 20248.246 ms  g: 32-bit 8344=0000FFFF (346h=00), rep 2
+ 20471.568 ms  g: 32-bit 8344=0000FFFF (346h=00), rep 3
+ 20705.905 ms  g: 32-bit 8344=0001FFFF (346h=01), rep 1
+ 20924.631 ms  g: 32-bit 8344=0001FFFF (346h=01), rep 2
+ 21139.934 ms  g: 32-bit 8344=0001FFFF (346h=01), rep 3
+ 21145.224 ms  g: stimulus                          probe failures (of 3)
+ 21150.448 ms  g:   write 8343=00                        3
+ 21155.534 ms  g:   write 8343=01                        3
+ 21163.589 ms  g:   write 8343=FF                        3
+ 21174.393 ms  g:   32-bit 8344=0000FFFF (346h=00)       3
+ 21179.762 ms  g:   32-bit 8344=0001FFFF (346h=01)       3
+ 21296.104 ms  first-read2 done
+ 21301.178 ms  log ddma-precheck-first-read2-20261212-030552.log

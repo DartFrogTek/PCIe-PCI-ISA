@@ -144,6 +144,10 @@ NTSTATUS It8888PciRead(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
                        PULONG value);
 NTSTATUS It8888PciWrite(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
                         ULONG value);
+NTSTATUS It8888PciReadRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
+                          PULONG value);
+NTSTATUS It8888PciWriteRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
+                           ULONG value);
 NTSTATUS It8888EnableCommandBits(PDEVICE_CONTEXT ctx);
 NTSTATUS It8888ApplyDefaultInit(PDEVICE_CONTEXT ctx);
 VOID It8888RefreshDdmaBases(PDEVICE_CONTEXT ctx);

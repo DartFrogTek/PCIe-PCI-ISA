@@ -10,8 +10,17 @@ static NTSTATUS WidthToSize(UCHAR width, ULONG *size)
   return STATUS_INVALID_PARAMETER;
 }
 
-NTSTATUS It8888PciRead(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
-                       PULONG value)
+/*
+ * 2026-12-12 (it8888ctl ddma-precheck first-read / first-read2): after any I/O
+ * cycle to the IT8888, the FIRST config cycle to it is lost: a read returns
+ * all-ones, a write is silently dropped; time does not clear it, the next
+ * config cycle works.  So every It8888PciRead/It8888PciWrite first does one
+ * throw-away read of 00h (It8888PciReadRaw), unless the caller asks for the
+ * raw access (IT8888_CFG_FLAG_RAW, used by diagnostics that look for exactly
+ * this effect).
+ */
+NTSTATUS It8888PciReadRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
+                          PULONG value)
 {
   ULONG size;
   NTSTATUS st = WidthToSize(width, &size);
@@ -33,8 +42,8 @@ NTSTATUS It8888PciRead(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
   return STATUS_SUCCESS;
 }
 
-NTSTATUS It8888PciWrite(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
-                        ULONG value)
+NTSTATUS It8888PciWriteRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
+                           ULONG value)
 {
   ULONG size;
   NTSTATUS st = WidthToSize(width, &size);
@@ -54,12 +63,35 @@ NTSTATUS It8888PciWrite(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
   return STATUS_SUCCESS;
 }
 
+static VOID It8888CfgSettle(PDEVICE_CONTEXT ctx)
+{
+  ULONG v = 0;
+  (VOID)It8888PciReadRaw(ctx, 0x00, 4, &v);
+}
+
+NTSTATUS It8888PciRead(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
+                       PULONG value)
+{
+  It8888CfgSettle(ctx);
+  return It8888PciReadRaw(ctx, offset, width, value);
+}
+
+NTSTATUS It8888PciWrite(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
+                        ULONG value)
+{
+  It8888CfgSettle(ctx);
+  return It8888PciWriteRaw(ctx, offset, width, value);
+}
+
 NTSTATUS It8888EnableCommandBits(PDEVICE_CONTEXT ctx)
 {
   ULONG cmd;
-  NTSTATUS st = It8888PciRead(ctx, 0x04, 2, &cmd);
+  NTSTATUS st;
+  st = It8888PciRead(ctx, 0x04, 2, &cmd);
   if (!NT_SUCCESS(st))
     return st;
+  if (cmd == 0xFFFF)
+    return STATUS_DEVICE_NOT_READY;   /* never write all-ones back */
   cmd |=
       PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
   return It8888PciWrite(ctx, 0x04, 2, cmd);
@@ -157,9 +189,12 @@ NTSTATUS It8888ClearErrors(PDEVICE_CONTEXT ctx)
 {
   // PCI status bits are write-1-to-clear in upper command/status word.
   ULONG cs = 0;
-  NTSTATUS st = It8888PciRead(ctx, 0x04, 4, &cs);
+  NTSTATUS st;
+  st = It8888PciRead(ctx, 0x04, 4, &cs);
   if (!NT_SUCCESS(st))
     return st;
+  if (cs == 0xFFFFFFFFu)
+    return STATUS_DEVICE_NOT_READY;   /* never write all-ones back */
   ULONG clear = cs | 0xFFFF0000u;
   st = It8888PciWrite(ctx, 0x04, 4, clear);
   It8888Trace(ctx, IT8888_TRACE_INFO, 0x201, cs, clear);
@@ -272,6 +307,10 @@ NTSTATUS It8888PciCfgRwBdf(PIT8888_PCI_CFG_RW rw)
     if ((rw->Width == 2 && (rw->Offset & 1)) || (rw->Width == 4 && (rw->Offset & 3)))
         return STATUS_INVALID_PARAMETER;
 
+    /* see It8888PciRead: one throw-away read of the same device first */
+    if (!(rw->Reserved[0] & IT8888_CFG_FLAG_RAW))
+        (VOID)It8888PciCfgRawRead(rw->Bus, rw->Device, rw->Function, 0x00, 4);
+
     if (rw->Write) {
         It8888PciCfgRawWrite(rw->Bus, rw->Device, rw->Function, rw->Offset, rw->Width, rw->Value);
     } else {
@@ -323,6 +362,7 @@ NTSTATUS It8888BridgeSetIoWindow(PIT8888_BRIDGE_IOWIN win)
     if (win->Base > 0xFFFFu || win->Limit > 0xFFFFu)
         return STATUS_INVALID_PARAMETER;
 
+    (VOID)It8888PciCfgRawRead(win->Bus, win->Device, win->Function, 0x00, 4);  /* see It8888PciRead */
     oldCmd        = It8888PciCfgRawRead(win->Bus, win->Device, win->Function, 0x04, 2);
     oldBase       = It8888PciCfgRawRead(win->Bus, win->Device, win->Function, 0x1C, 1);
     oldLimit      = It8888PciCfgRawRead(win->Bus, win->Device, win->Function, 0x1D, 1);

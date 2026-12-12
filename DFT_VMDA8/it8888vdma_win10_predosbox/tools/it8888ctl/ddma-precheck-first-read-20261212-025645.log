@@ -1,0 +1,144 @@
+     0.002 ms  ddma-precheck first-read 2026-12-12 02:56:45 (PCI config reads plus normal GUS PIO stimuli, no DMA)
+    11.313 ms  driver: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 02:05:11
+    20.987 ms  first-read: IT8888 at 3:0.0, 5 repetitions per stimulus, 2 probe paths
+   146.016 ms  clean took 1 extra HAL read(s)
+   156.557 ms  HAL probe, stimulus 0 (nothing (control)), rep 1
+   167.261 ms  HAL probe, stimulus 0 (nothing (control)), rep 2
+   178.306 ms  HAL probe, stimulus 0 (nothing (control)), rep 3
+   186.200 ms  HAL probe, stimulus 0 (nothing (control)), rep 4
+   191.777 ms  HAL probe, stimulus 0 (nothing (control)), rep 5
+   197.359 ms  HAL probe, stimulus 1 (read 8246), rep 1
+   202.832 ms    -> NO ANSWER (0000FFFF)
+   208.280 ms  HAL probe, stimulus 1 (read 8246), rep 2
+   213.808 ms    -> NO ANSWER (0000FFFF)
+   222.831 ms  HAL probe, stimulus 1 (read 8246), rep 3
+   228.244 ms    -> NO ANSWER (0000FFFF)
+   233.880 ms  HAL probe, stimulus 1 (read 8246), rep 4
+   239.162 ms    -> NO ANSWER (0000FFFF)
+   244.743 ms  HAL probe, stimulus 1 (read 8246), rep 5
+   253.919 ms    -> NO ANSWER (0000FFFF)
+   259.439 ms  HAL probe, stimulus 2 (write 8343=00), rep 1
+   264.823 ms    -> NO ANSWER (0000FFFF)
+   270.603 ms  HAL probe, stimulus 2 (write 8343=00), rep 2
+   276.072 ms    -> NO ANSWER (0000FFFF)
+   285.015 ms  HAL probe, stimulus 2 (write 8343=00), rep 3
+   290.518 ms    -> NO ANSWER (0000FFFF)
+   296.095 ms  HAL probe, stimulus 2 (write 8343=00), rep 4
+   301.476 ms    -> NO ANSWER (0000FFFF)
+   306.878 ms  HAL probe, stimulus 2 (write 8343=00), rep 5
+   312.160 ms    -> NO ANSWER (0000FFFF)
+   317.790 ms  HAL probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 1
+   323.099 ms    -> NO ANSWER (0000FFFF)
+   332.267 ms  HAL probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 2
+   337.632 ms    -> NO ANSWER (0000FFFF)
+   343.080 ms  HAL probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 3
+   348.324 ms    -> NO ANSWER (0000FFFF)
+   353.764 ms  HAL probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 4
+   363.272 ms    -> NO ANSWER (0000FFFF)
+   368.883 ms  HAL probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 5
+   374.435 ms    -> NO ANSWER (0000FFFF)
+   380.042 ms  HAL probe, stimulus 4 (32-bit upload write at FFFFF), rep 1
+   385.624 ms    -> NO ANSWER (0000FFFF)
+   391.811 ms  HAL probe, stimulus 4 (32-bit upload write at FFFFF), rep 2
+   397.142 ms    -> NO ANSWER (0000FFFF)
+   405.684 ms  HAL probe, stimulus 4 (32-bit upload write at FFFFF), rep 3
+   411.185 ms    -> NO ANSWER (0000FFFF)
+   416.757 ms  HAL probe, stimulus 4 (32-bit upload write at FFFFF), rep 4
+   422.250 ms    -> NO ANSWER (0000FFFF)
+   427.967 ms  HAL probe, stimulus 4 (32-bit upload write at FFFFF), rep 5
+   436.510 ms    -> NO ANSWER (0000FFFF)
+   442.168 ms  HAL probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 1
+   447.221 ms    -> NO ANSWER (0000FFFF)
+   452.694 ms  HAL probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 2
+   458.608 ms    -> NO ANSWER (0000FFFF)
+   467.704 ms  HAL probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 3
+   473.623 ms    -> NO ANSWER (0000FFFF)
+   479.146 ms  HAL probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 4
+   485.618 ms    -> NO ANSWER (0000FFFF)
+   491.054 ms  HAL probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 5
+   499.803 ms    -> NO ANSWER (0000FFFF)
+   505.333 ms  HAL probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 1
+   521.381 ms    -> NO ANSWER (0000FFFF)
+   527.061 ms  HAL probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 2
+   536.953 ms    -> NO ANSWER (0000FFFF)
+   545.290 ms  HAL probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 3
+   568.252 ms    -> NO ANSWER (0000FFFF)
+   573.688 ms  HAL probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 4
+   583.822 ms    -> NO ANSWER (0000FFFF)
+   591.958 ms  HAL probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 5
+   615.112 ms    -> NO ANSWER (0000FFFF)
+   620.716 ms  driver probe, stimulus 0 (nothing (control)), rep 1
+   626.119 ms  driver probe, stimulus 0 (nothing (control)), rep 2
+   631.337 ms  driver probe, stimulus 0 (nothing (control)), rep 3
+   638.749 ms  driver probe, stimulus 0 (nothing (control)), rep 4
+   644.370 ms  driver probe, stimulus 0 (nothing (control)), rep 5
+   649.881 ms  driver probe, stimulus 1 (read 8246), rep 1
+   655.519 ms    -> NO ANSWER (FFFFFFFF)
+   660.777 ms  driver probe, stimulus 1 (read 8246), rep 2
+   665.831 ms    -> NO ANSWER (FFFFFFFF)
+   670.866 ms  driver probe, stimulus 1 (read 8246), rep 3
+   675.755 ms    -> NO ANSWER (FFFFFFFF)
+   680.784 ms  driver probe, stimulus 1 (read 8246), rep 4
+   685.681 ms    -> NO ANSWER (FFFFFFFF)
+   696.557 ms  driver probe, stimulus 1 (read 8246), rep 5
+   701.593 ms    -> NO ANSWER (FFFFFFFF)
+   706.733 ms  driver probe, stimulus 2 (write 8343=00), rep 1
+   712.528 ms    -> NO ANSWER (FFFFFFFF)
+   723.634 ms  driver probe, stimulus 2 (write 8343=00), rep 2
+   728.625 ms    -> NO ANSWER (FFFFFFFF)
+   733.708 ms  driver probe, stimulus 2 (write 8343=00), rep 3
+   738.714 ms    -> NO ANSWER (FFFFFFFF)
+   743.796 ms  driver probe, stimulus 2 (write 8343=00), rep 4
+   748.733 ms    -> NO ANSWER (FFFFFFFF)
+   753.857 ms  driver probe, stimulus 2 (write 8343=00), rep 5
+   758.804 ms    -> NO ANSWER (FFFFFFFF)
+   763.914 ms  driver probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 1
+   768.924 ms    -> NO ANSWER (FFFFFFFF)
+   774.077 ms  driver probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 2
+   779.009 ms    -> NO ANSWER (FFFFFFFF)
+   784.043 ms  driver probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 3
+   788.868 ms    -> NO ANSWER (FFFFFFFF)
+   794.156 ms  driver probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 4
+   798.996 ms    -> NO ANSWER (FFFFFFFF)
+   803.913 ms  driver probe, stimulus 3 (16-bit write 8344 (reg 43)), rep 5
+   809.317 ms    -> NO ANSWER (FFFFFFFF)
+   814.316 ms  driver probe, stimulus 4 (32-bit upload write at FFFFF), rep 1
+   819.094 ms    -> NO ANSWER (FFFFFFFF)
+   825.632 ms  driver probe, stimulus 4 (32-bit upload write at FFFFF), rep 2
+   830.606 ms    -> NO ANSWER (FFFFFFFF)
+   835.550 ms  driver probe, stimulus 4 (32-bit upload write at FFFFF), rep 3
+   840.765 ms    -> NO ANSWER (FFFFFFFF)
+   845.827 ms  driver probe, stimulus 4 (32-bit upload write at FFFFF), rep 4
+   850.862 ms    -> NO ANSWER (FFFFFFFF)
+   856.920 ms  driver probe, stimulus 4 (32-bit upload write at FFFFF), rep 5
+   861.838 ms    -> NO ANSWER (FFFFFFFF)
+   866.749 ms  driver probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 1
+   872.136 ms    -> NO ANSWER (FFFFFFFF)
+   877.309 ms  driver probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 2
+   882.844 ms    -> NO ANSWER (FFFFFFFF)
+   888.213 ms  driver probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 3
+   893.605 ms    -> NO ANSWER (FFFFFFFF)
+   904.614 ms  driver probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 4
+   909.884 ms    -> NO ANSWER (FFFFFFFF)
+   914.917 ms  driver probe, stimulus 5 (PORT_BATCH 100 x 8343=00), rep 5
+   920.112 ms    -> NO ANSWER (FFFFFFFF)
+   925.052 ms  driver probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 1
+   943.105 ms    -> NO ANSWER (FFFFFFFF)
+   948.203 ms  driver probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 2
+   958.754 ms    -> NO ANSWER (FFFFFFFF)
+   967.052 ms  driver probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 3
+   990.046 ms    -> NO ANSWER (FFFFFFFF)
+   995.814 ms  driver probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 4
+  1005.682 ms    -> NO ANSWER (FFFFFFFF)
+  1014.078 ms  driver probe, stimulus 6 (bridge exit sequence (GF1 reset)), rep 5
+  1036.911 ms    -> NO ANSWER (FFFFFFFF)
+  1042.376 ms  == first-read table: failures out of 5 per cell
+  1047.531 ms    stimulus                               HAL probe  driver probe
+  1052.723 ms    0 nothing (control)                        0          0
+  1060.526 ms    1 read 8246                                5          5
+  1065.778 ms    2 write 8343=00                            5          5
+  1071.110 ms    3 16-bit write 8344 (reg 43)               5          5
+  1077.563 ms    4 32-bit upload write at FFFFF             5          5
+  1082.878 ms    5 PORT_BATCH 100 x 8343=00                 5          5
+  1088.049 ms    6 bridge exit sequence (GF1 reset)         5          5
+  1093.680 ms  log ddma-precheck-first-read-20261212-025645.log

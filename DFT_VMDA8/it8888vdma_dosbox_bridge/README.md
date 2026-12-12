@@ -233,6 +233,27 @@ or to an explicit real port after `:`: `388-38b:8788` sends 388h-38Bh to real
 init puts channel 0 at 8380h), so the bridge refuses to start if any range
 lands there; that is why OPL cannot use the plain 8000h alias.
 
+### Root port ASPM (measured 2026-12-12)
+
+The BIOS of this PC (ThinkCentre M93p, Intel 8 Series root port 0:28.3)
+leaves PCIe ASPM (L0s+L1) on for the card's link, and Windows' "Link State
+Power Management = Off" does not change it. With the root port's Link
+Control ASPM bits cleared (`it8888ctl aspm off`), `it8888ctl io-timing`
+(batched) went from:
+
+| access | ASPM on | ASPM off |
+|---|---|---|
+| 8-bit read 8246 / 8343 | 7.00 / 7.03 us | 3.52 / 3.42 us |
+| 8-bit write 8343 | 6.91 us | 3.45 us |
+| 16-bit write 8344 | 7.84 us | 4.32 us |
+| upload pattern (16-bit + 8-bit) | 7.49 us/op | 3.86 us/op |
+| one 32-bit upload write | 9.47 us | 6.09 us |
+
+Half of the old "6 us per PCI I/O" was the link waking from L0s. The driver
+call (~3.4 us, one call per op: 6.7-9.1 us) is now as large as the bus
+access, so batching matters more. `dev_gus_doom.ps1` runs `aspm off` before
+every real-card run (it lasts until reboot; `-KeepAspm` skips it).
+
 ## Bring-up order
 
 1. **GUS PIO, no DMA** (`gus-pio.conf`): proven 2026-12-11.

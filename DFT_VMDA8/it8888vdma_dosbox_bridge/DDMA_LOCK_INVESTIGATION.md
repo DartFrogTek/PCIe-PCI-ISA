@@ -224,3 +224,89 @@ read in the same boot as a recovered error.
 - A driver-side log written before every DDMA register access (to a
   registry value or a file flushed per step) would show the last access
   across a crash, at the cost of speed.
+
+## 2026-12-12: config snapshot, ASPM, HAL read (facts unless marked)
+
+- `ddma-precheck` (new, config reads only) after the setup: root port 0:28.3
+  (8086:8C16), IT8893 2:0.0 and IT8888 3:0.0 are configured as intended:
+  bus master and I/O on along the path, IT8888 cfg40-60 = init + setup,
+  no overflow/abort/IOCHCK bits, upstream DMA to 00FF0000 allowed, ISA
+  Enable and VGA Enable off. The IT8893 runs in legacy (subtractive) mode,
+  which hides its PCIe capability (70h-83h read 0).
+- The root port had ASPM = 3 (L0s+L1) although Windows' PCIe power setting is
+  Off (AC index 0): Windows does not control ASPM on this link. Every DDMA run
+  so far, 1 Dec included, ran with ASPM on.
+- `aspm off` cleared root-port Link Control bits 1:0 (read back 0000). Then
+  `io-timing` (batched) dropped from about 7.0 to about 3.5 us per 8-bit
+  access and from 9.47 to 6.09 us per 32-bit upload write. So about half of
+  the "fixed 6 us per PCI I/O" was the link waking from L0s. Guess: the
+  IT8893 asks for 255 fast-training sets (LLCR 4Ch = FF), about 4 us at
+  2.5 GT/s per L0s exit.
+- The "nothing at 3:0.0" of 02:32:18 is a HAL artifact, not the IT8888:
+  in two `ddma-precheck watch 60` runs the first HalGetBusDataByOffset read of
+  3:0.0 returned 2 bytes (vendor FFFF) while a CF8 read of the same register a
+  few ms later returned 88881283 and the driver's bus-interface read was fine.
+  All other 959 samples were fine on both paths, ASPM on or off.
+
+### 2026-12-12: the first config read after any I/O reads all-ones
+
+`it8888ctl ddma-precheck first-read 5` (02:56): with no I/O between two
+config reads, 0 of 5 failed. After one I/O cycle of any kind (read 8246,
+write 8343, 16-bit write, 32-bit write, a batch of 100, the bridge's exit
+sequence), the next IT8888 config read returned all-ones 5 of 5 times, on
+both the HAL path and the driver's own path. The read after that worked. This
+explains the HAL "nothing at 3:0.0", the Dec 1 "config read right after the
+finish writes returned FF", and why DDMA_FINISH needs its cfg04 retry loop.
+
+Consequences found in the source:
+- The driver's `init` (It8888ApplyDefaultInit) starts with a read-modify-write
+  of the command register. After any I/O, that read gives FFFF and FFFF is
+  written back. Only bits 8 (SERR# enable) and 6 (parity error response) of
+  the IT8888's 04h are writable (IT8888G p.24), so it ends as 0147 instead of
+  0007. A second `init` in the same boot (which froze the PC on 2026-12-11)
+  did exactly that. It is not shown to matter: today the IT8893 does not
+  forward SERR# (its 04h bit 8 and bridge control bit 1 are 0).
+- `clear-errors` and `panic-reset` (It8888ClearErrors) do the same with
+  cfg04 as a whole dword.
+- GET_INFO's cfg04 (bridge open, ddma-step-test preflight) reads garbage
+  after I/O.
+
+Changed (uncommitted, not installed): the driver now does one throw-away
+read of 00h before those reads and refuses to write all-ones back. it8888ctl
+does the same before info, dumpcfg, cfgread, cfgwrite, init, clear-errors,
+the ddma-step-test preflight and the precheck's own-path read. The follow-up
+bisect is `ddma-precheck first-read2`.
+
+`ddma-precheck first-read2 3` (03:05): the failure persists 0 ms to 5 s after
+the I/O; reads of the IT8893 or the root port, or a second I/O, do not clear
+it; only an IT8888 config cycle (which itself fails) does. Every offset
+(00/04/40/54) and width fails alike. A config WRITE as the first access after
+I/O is silently lost (64h stayed 0; it lands 3 of 3 without the I/O). I/O
+values are normal. No status bit changes across a failing probe (the
+master-abort bits were already set). The data value of the I/O write (AD16 in
+the data phase) makes no difference. Next: `first-read3` (unclaimed config
+cycles on bus 3 with the IT8888's IDSEL line vs others).
+
+`ddma-precheck first-read3 3` (03:15): after the I/O, any type-0 config
+cycle on bus 3 clears the state, also reads of empty device numbers 1 and 15
+(nobody claims them). On a clean state those empty-slot reads create no
+failure. 3:0.1 reads 00000000: the IT8888 answers function 1 although its
+datasheet (p.30) says function 0 only. So the IDSEL wiring theory is out (with
+the usual device N -> AD16+N mapping). Left: the IT8893 loses its first
+downstream config after a downstream I/O, or the IT8888 reacts to any config
+command on its bus. `first-read4 clear-rma` (opt-in; clears the
+received-master-abort bits of the IT8893 and the root port) would tell those
+apart.
+
+### Stage 9 of ddma-step-test: quiet DMA (code only, 2026-12-12)
+
+The tested theory: a CPU I/O to the IT8888 that overlaps DDMA bus mastering
+deadlocks in the IT8893. Stage 9 does every card access before the unmask:
+42h, a read of 41h (it refuses if bit 0 is already set), and selecting 41h.
+Then ARM (masked) and START (unmask). After that comes exactly one I/O write,
+8345 = 01 (the kick), and then nothing touches the card, the IT8888 or bus 3
+for 3 x the transfer time at 50 KB/s (491 ms for 8 KB, at least 300 ms,
+`wait=`). Then one throw-away config read, FINISH, a read of 41h for TC and
+the PIO verify. It logs the driver's IRQ count before and after the window.
+Against the theory: 3 of the 4 hangs with a known place (lock1, lock2,
+stage 1) were inside the arm, before the card's DMA was started.

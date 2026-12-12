@@ -1,0 +1,46 @@
+     0.002 ms  ddma-precheck first-read3 2026-12-12 03:15:34 (PCI config reads plus normal GUS PIO stimuli, no DMA)
+    11.377 ms  driver: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 02:05:11
+    22.207 ms  first-read3: IT8888 3:0.0, 3 reps per cell, in-between accesses by raw CF8
+    29.183 ms  IT8888 0Ch = 00000000: header type 00 (single-function)
+    39.913 ms  3:0.1 00h on a clean state = 00000000 (SOMETHING ANSWERS)
+    51.368 ms  after I/O, nothing, rep 1
+    58.779 ms  after I/O, nothing, rep 2
+    64.652 ms  after I/O, nothing, rep 3
+    70.054 ms  after I/O, read 3:0.1 00h (same IDSEL), rep 1
+    75.558 ms  after I/O, read 3:0.1 00h (same IDSEL), rep 2
+    80.853 ms  after I/O, read 3:0.1 00h (same IDSEL), rep 3
+    86.210 ms  after I/O, read 3:1.0 00h (AD17), rep 1
+    91.477 ms  after I/O, read 3:1.0 00h (AD17), rep 2
+    96.819 ms  after I/O, read 3:1.0 00h (AD17), rep 3
+   102.141 ms  after I/O, read 3:15.0 00h (AD31), rep 1
+   107.354 ms  after I/O, read 3:15.0 00h (AD31), rep 2
+   112.578 ms  after I/O, read 3:15.0 00h (AD31), rep 3
+   117.814 ms  after I/O, read 3:0.0 FCh (IT8888), rep 1
+   123.038 ms  after I/O, read 3:0.0 FCh (IT8888), rep 2
+   128.290 ms  after I/O, read 3:0.0 FCh (IT8888), rep 3
+   133.643 ms  after I/O, write 3:0.1 64h=0, rep 1
+   139.090 ms  after I/O, write 3:0.1 64h=0, rep 2
+   144.470 ms  after I/O, write 3:0.1 64h=0, rep 3
+   149.901 ms  clean, read 3:0.1 00h (same IDSEL), rep 1
+   155.368 ms  clean, read 3:0.1 00h (same IDSEL), rep 2
+   160.805 ms  clean, read 3:0.1 00h (same IDSEL), rep 3
+   166.259 ms  clean, read 3:1.0 00h (AD17), rep 1
+   171.719 ms  clean, read 3:1.0 00h (AD17), rep 2
+   177.218 ms  clean, read 3:1.0 00h (AD17), rep 3
+   182.589 ms  clean, read 3:15.0 00h (AD31), rep 1
+   187.561 ms  clean, read 3:15.0 00h (AD31), rep 2
+   192.582 ms  clean, read 3:15.0 00h (AD31), rep 3
+   197.892 ms  j: read 3:1.0, read 8246, probe, rep 1
+   203.004 ms  j: read 3:1.0, read 8246, probe, rep 2
+   208.067 ms  j: read 3:1.0, read 8246, probe, rep 3
+   212.918 ms  == first-read3: probe failures of 3 (value the in-between access returned, last rep)
+   217.646 ms    in between                       after I/O        clean (no I/O)
+   222.569 ms    nothing                          3             -
+   227.517 ms    read 3:0.1 00h (same IDSEL)      0 (FFFFFFFF)  0 (00000000)
+   232.281 ms    read 3:1.0 00h (AD17)            0 (FFFFFFFF)  0 (FFFFFFFF)
+   237.063 ms    read 3:15.0 00h (AD31)           0 (FFFFFFFF)  0 (FFFFFFFF)
+   241.814 ms    read 3:0.0 FCh (IT8888)          0 (FFFFFFFF)  -
+   246.842 ms    write 3:0.1 64h=0                0             -
+   252.402 ms    j: read 3:1.0, then read 8246     3
+   257.116 ms  reading: any bus-3 config cycle clears it -> the IT8893's first type-0 conversion after I/O
+   262.183 ms  log ddma-precheck-first-read3-20261212-031534.log

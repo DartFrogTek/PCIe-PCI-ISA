@@ -1,0 +1,59 @@
+     0.002 ms  ddma-precheck aftersetup 2026-12-12 02:32:18 (read-only: PCI config reads only)
+    11.380 ms  driver: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 02:05:11
+    20.570 ms  == root port 0:28.3  8086:8C16 class 060400 header 81
+    26.523 ms  RP command 0405: I/O=1 memory=0 bus-master=1 parity-resp=0 SERR=0 INTx-off=1
+    35.359 ms  RP status  0010: parity-err=0 signaled-SERR=0 recv-master-abort=0 recv-target-abort=0 signaled-target-abort=0 master-data-parity=0 cap-list=1
+    40.871 ms  RP buses primary=0 secondary=2 subordinate=3 secondary-latency=0
+    45.140 ms  RP I/O window open 00008000-00008FFF (raw 1C=80 1D=80 30=0000 32=0000)
+    49.262 ms  RP memory window closed FFF00000-000FFFFF; prefetchable closed 00000000FFF00000-00000000000FFFFF
+    53.765 ms  RP secondary status 2000: parity-err=0 recv-SERR=0 recv-master-abort=1 recv-target-abort=0 signaled-target-abort=0 master-data-parity=0
+    58.060 ms  FLAG: RP secondary status has error bits set (2000)
+    63.972 ms  RP bridge control 0000: parity-resp=0 SERR-fwd=0 ISA-enable=0 VGA-enable=0 VGA-16bit=0 master-abort-mode=0 secondary-reset=0 primary-discard=0 secondary-discard=2^15 clocks discard-status=0 discard-SERR=0
+    68.776 ms  RP PCIe cap @40: version 2, port type 4 (root port)
+    73.486 ms  RP PCIe device cap 00008000; control 0000: corr=0 nonfatal=0 fatal=0 UR=0 report-enables, max-payload=128 max-read=128
+    80.090 ms  RP PCIe device status 0010: corr-err=0 nonfatal-err=0 fatal-err=0 unsupported-req=0 transaction-pending=0
+    84.810 ms  RP PCIe link cap 04324C12 (max x1 gen2, ASPM support 3); control 0003: ASPM=3 common-clock=0; status 7011: x1 gen1 training=0 DLL-active=1
+    89.600 ms  RP root control 0000: SERR-on-corr=0 SERR-on-nonfatal=0 SERR-on-fatal=0 PME-int=0; root status 00000000
+    94.336 ms  RP device cap 2 00000817: completion-timeout ranges A(50us-10ms)=1 B(10-250ms)=1 C(250ms-4s)=1 D(4-64s)=0, disable supported=1
+    99.260 ms  RP device control 2 0400: completion timeout value 0 (default 50us-50ms), timeout DISABLED=0
+   104.635 ms  RP capability list (id@offset): 10@40 05@80 0D@90 01@A0
+   109.949 ms  == bus 2 dev 0 (root port's secondary)  1283:8893 class 060401 prog-if 01 header 01
+   114.878 ms  IT8893 command 0407: I/O=1 memory=1 bus-master=1 parity-resp=0 SERR=0 INTx-off=1
+   119.826 ms  IT8893 status  0010: parity-err=0 signaled-SERR=0 recv-master-abort=0 recv-target-abort=0 signaled-target-abort=0 master-data-parity=0 cap-list=1
+   124.855 ms  IT8893 buses primary=2 secondary=3 subordinate=3 secondary-latency=32
+   129.611 ms  IT8893 I/O window closed 0000F000-00000FFF (raw 1C=F1 1D=01 30=0000 32=0000)
+   134.925 ms  IT8893 memory window closed FFF00000-000FFFFF; prefetchable closed 00000000FFF00000-00000000000FFFFF
+   139.830 ms  IT8893 secondary status 2220: parity-err=0 recv-SERR=0 recv-master-abort=1 recv-target-abort=0 signaled-target-abort=0 master-data-parity=0
+   144.641 ms  FLAG: IT8893 secondary status has error bits set (2000)
+   150.219 ms  IT8893 bridge control 0200: parity-resp=0 SERR-fwd=0 ISA-enable=0 VGA-enable=0 VGA-16bit=0 master-abort-mode=0 secondary-reset=0 primary-discard=0 secondary-discard=2^10 clocks discard-status=0 discard-SERR=0
+   155.146 ms  IT8893 capability list (id@offset): 01@90 0D@A0
+   159.977 ms  IT8893 40-FF raw (datasheet IT8892E/IT8893E V0.7 sec. 6.2.32-6.2.66):
+   166.719 ms  IT8893 40: 00001008 000E8608 00000000 000000FF
+   171.703 ms  IT8893 50: 01B9ABF2 00000000 008EC920 00000000
+   176.449 ms  IT8893 60: 00000000 00001DAA 00004400 80000000
+   183.800 ms  IT8893 70: 00000000 00000000 00000000 00000000
+   188.550 ms  IT8893 80: 00000000 00000000 00000000 00000000
+   193.232 ms  IT8893 90: FE42A001 00000000 00000000 00000000
+   200.030 ms  IT8893 A0: 0000000D 309717AA 00000000 00000000
+   205.035 ms  IT8893 B0: 00000000 00000000 00000000 00000000
+   209.835 ms  IT8893 C0: 00000000 00000000 00000000 00000000
+   215.299 ms  IT8893 D0: 0000FFFF 00000000 00000000 00000000
+   220.209 ms  IT8893 E0: 3FFE0059 AFFEE25F 00000000 00000000
+   230.143 ms  IT8893 F0: 00000000 00001F00 00000000 00000000
+   234.906 ms  IT8893 flow-control credits 40h=00001008 44h=000E8608 48h=00000000  link-layer 4Ch=000000FF  PHY 58h=008EC920
+   239.712 ms  IT8893 TLCR 50h=01B9ABF2 (default 01B9ABF2): completion timeout 50 ms, legacy/subtractive mode=1, discard timer enable=1, read prefetch=1, MRdLk support=1, completion cache=1, port-80 forward=0
+   247.043 ms  IT8893 PCICR 64h=00001DAA (default 00001DAA): hide-device bits=00, arbiter timeout=1, arbiter priority=AA, PCI pull-ups=1
+   251.847 ms  IT8893 PAD skew 68h=00004400  SEEPROM 6Ch=80000000: EEPROM present=0 valid=0
+   256.581 ms  IT8893 TLCR1 E0h=3FFE0059 (default 3FFE0059): split enable=0, slave latency timer enable=0; TLCR2 E4h=AFFEE25F (default AFFEE25F)
+   262.479 ms  IT8893 note: legacy mode hides the PCIe capability (70h-83h read 0) and forwards ALL downstream memory and I/O, whatever its I/O window says (datasheet sec. 6.9 p.59)
+   267.458 ms  nothing at 3:0.0 (the IT8893's secondary bus); other slots not probed
+   272.141 ms  == summary
+   284.243 ms  bus master: root port=1 IT8893=1 IT8888=0; I/O enable: 1 1 0; memory enable: 0 1 0
+   288.950 ms  root port I/O window covers 8000-8FFF
+   293.569 ms  RP ISA Enable is off: no 1 KB alias blocking
+   298.232 ms  RP upstream DMA to 00FF0000: allowed (outside its windows, bus master on)
+   303.138 ms  IT8893 I/O window does NOT cover 8000-8FFF (closed 0000F000-00000FFF); it is in subtractive (legacy) mode, so it forwards 8000-8FFF anyway
+   309.649 ms  IT8893 ISA Enable is off: no 1 KB alias blocking
+   314.617 ms  IT8893 upstream DMA to 00FF0000: allowed (outside its windows, bus master on)
+   320.092 ms  bus-0 scan: no bridge has VGA Enable set
+   324.976 ms  ddma-precheck done: 2 FLAG line(s); log ddma-precheck-aftersetup-20261212-023218.log

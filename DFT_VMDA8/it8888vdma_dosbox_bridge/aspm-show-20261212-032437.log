@@ -1,0 +1,5 @@
+     0.004 ms  aspm show 0:28.3 2026-12-12 03:24:37
+    10.478 ms  8086:8C16 PCIe cap @40, port type 4 (root port)
+    16.596 ms  link cap 04324C12: port 4, max x1 gen2, ASPM support 3, L0s exit 512ns-1us, L1 exit 8-16us
+    25.522 ms  link control @50 = 0000: ASPM=0 (off), common clock=0; link status 3011: x1 gen1
+    31.365 ms  log aspm-show-20261212-032437.log

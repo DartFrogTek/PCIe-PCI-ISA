@@ -1,0 +1,12 @@
+     0.001 ms  ddma-precheck watch 2026-12-12 02:48:56 (read-only: PCI config reads only)
+    13.919 ms  driver: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 02:05:11
+    20.089 ms  watch: IT8888 expected at 3:0.0, 240 samples 250 ms apart
+    29.029 ms  3:0.0: HAL config read gave 2 bytes, vendor/device 0000FFFF; CF8 read of 00h: ok 88881283
+    34.884 ms  sample 1: HAL NO ANSWER (00=00000000 04=00000000)  driver path ok (00=88881283 04=02800007)
+ 10507.489 ms  sample 41: ok (04=02800007)
+ 20981.013 ms  sample 81: ok (04=02800007)
+ 31485.167 ms  sample 121: ok (04=02800007)
+ 41949.917 ms  sample 161: ok (04=02800007)
+ 52439.219 ms  sample 201: ok (04=02800007)
+ 62938.875 ms  watch done: 240 samples, HAL path failed 1, driver path failed 0
+ 62946.005 ms  log ddma-precheck-watch-20261212-024856.log
