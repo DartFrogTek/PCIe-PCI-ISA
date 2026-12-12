@@ -306,7 +306,17 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
     be->port_batch = w_port_batch;
   be->dma_buf_size = w_dma_buf_size;
   be->dma_write = w_dma_write;
-  be->ddma_arm_start = w_ddma_arm_start;
+  /* DDMA uploads only with a driver that does a config read before every
+     DDMA-window burst (IOCTL_IT8888_GET_FEATURES bit 2, 2026-12-12): after
+     a GUS port access the window does not answer until a bus-3 config cycle
+     has run, and that froze every older driver.  Without it the core falls
+     back to PIO uploads. */
+  {
+    ULONG f = 0;
+    if (dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
+        (f & IT8888_FEATURE_DDMA_CFG_SETTLE))
+      be->ddma_arm_start = w_ddma_arm_start;
+  }
   be->ddma_finish = w_ddma_finish;
   be->finish_info = w_finish_info;
   be->now_us = w_now_us;

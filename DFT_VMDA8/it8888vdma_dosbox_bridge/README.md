@@ -23,9 +23,17 @@ in 95.2 s real (96% speed), 7,811 uploads, 6.7 ms and 873 port writes per
 512-byte upload, 4 us per port access. With byte address writes: 246 s real,
 19,411 uploads, 9.5 ms and 1,317 port writes per upload, 63% speed.
 
-**Unsupported for now:** SB mode (it locked the PC four times on 2026-12-11)
-and GUS uploads by DDMA (`gus upload = ddma` locked the PC on the 17th and on
-the 2nd back-to-back upload).
+**Unsupported for now:** SB mode (it locked the PC four times on 2026-12-11).
+
+**GUS uploads by DDMA: working (2026-12-12).** Doom ran at 96% speed with
+clean sound: 5,178 DDMA uploads, no timeouts, no fallbacks
+(`dev_gus_doom.ps1 -Upload ddma -MaxUploads 0`, settle driver). After any ISA
+I/O cycle, the IT8888's DDMA window answers again only once a bus-3 config cycle
+has run. A window access before that hangs the PC (`ddma-step-test 12`,
+2026-12-12). The driver now does one throw-away config read before every
+window burst (`IOCTL_IT8888_GET_FEATURES` bit 2). With it, `ddma-step-test`
+stages 1-8 passed on 2026-12-12: 386 of 386 transfers, every one verified,
+no freeze (`DDMA_LOCK_INVESTIGATION.md`).
 
 **IRQs are always polled.** On the rev 00 board the IT8888's SERIRQ pin only
 has its pull-up, and the PCI INTA#-INTD# pins are not connected (checked in
@@ -47,8 +55,11 @@ music, MPU-401 output, and card setup tools such as `pgusinit`.
   The guest gets TC (reg 41h bit 6), the 8237 at terminal count and, if asked
   for, the DMA IRQ (status bit 7) from latches. The emulator is stalled for
   the upload.
-- `gus upload = ddma` runs the old DDMA sequence (arm, kick, poll, finish).
-  Kept for investigation only: it locks the PC at Doom's upload rate.
+- `gus upload = ddma` runs the DDMA sequence (arm, kick, poll, finish) that
+  stages 6-8 proved. It needs a driver that reports DDMA config settle;
+  without one the bridge logs a warning and uploads by PIO. After one failed
+  upload (arm failure, no TC, or a TC poll slower than 20 ms) the rest of the
+  session uploads by PIO.
 - **IRQ**: the status port (base+6) is polled every `status poll ms` (default 2)
   of emulated time and the guest IRQ follows it. The game's IRQ/DMA latch
   writes (base+0Bh) stay in the bridge (`gus pass latches = false`).
@@ -93,6 +104,10 @@ These come straight from `DDMA_PROVEN_2026-12-01.md`; the tests check them.
 5. A watchdog thread in the Windows backend finishes a transfer the emulator
    left armed past its deadline (pause, menu, debugger, slow disk), so a
    stalled emulator cannot leave a channel unmasked past terminal count.
+6. DDMA uploads only with a driver that reports DDMA config settle
+   (`GET_FEATURES` bit 2). After one failed DDMA upload the bridge falls back
+   to PIO. A TC poll slower than 20 ms ends polling at once, because the
+   IT8888 hangs after a few timed-out accesses.
 
 ## Layout
 
@@ -139,8 +154,8 @@ traces/logs, and copies a report to the clipboard (also
 `isa8888-test\last-report.txt`): uploads, time per upload, emulated vs real
 seconds and the speed percentage. Switches: `-NoPioWord` (byte DRAM address
 writes instead of the default 16-bit ones), `-Silence` (only quiet the card: stop all voices,
-GF1 reset), `-NoDoom`, `-SkipSetup`, `-DryRun`, `-Upload ddma` (locks the PC;
-stops after 8 uploads unless `-MaxUploads` says otherwise).
+GF1 reset), `-NoDoom`, `-SkipSetup`, `-DryRun`, `-Upload ddma` (needs the
+settle driver; stops after 8 uploads unless `-MaxUploads` says otherwise).
 
 By hand:
 
@@ -261,7 +276,8 @@ every real-card run (it lasts until reboot; `-KeepAspm` skips it).
 3. **16-bit address writes** (`gus pio word`): proven 2026-12-11, 96% speed.
 4. **One 32-bit write per byte** (`gus pio dword`): io-timing check passed 2026-12-11; game runs pending.
 5. Batched port writes did not help (the bus round trip is the cost, not the driver call).
-6. GUS DDMA uploads and SB mode: unsupported, both lock the PC.
+6. GUS DDMA uploads: proven 2026-12-12 with the settle driver
+   (`ddma-step-test` 1-8, then Doom: 5,178 uploads at 96% speed). SB mode: unsupported, it locks the PC.
 
 ## Open hardware questions
 

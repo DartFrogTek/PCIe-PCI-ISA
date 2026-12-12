@@ -175,9 +175,10 @@ static void isa8888_stop(void) {
     if (isa.br) {
         isa8888_stats st;
         isa8888_get_stats(isa.br, &st);
-        LOG_MSG("ISA8888: %llu port reads, %llu port writes, %u DDMA transfers (%llu bytes, %u timeouts), %u IRQs, %u watchdog finishes",
+        LOG_MSG("ISA8888: %llu port reads, %llu port writes, %u DDMA transfers (%llu bytes, %u without TC, %u fallbacks to PIO), %u GUS DMA requests skipped, %u IRQs raised to the guest, %u watchdog finishes",
                 (unsigned long long)st.port_reads, (unsigned long long)st.port_writes,
                 (unsigned)st.ddma_arms, (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts,
+                (unsigned)st.ddma_fallbacks, (unsigned)st.gus_skips,
                 (unsigned)st.irqs_raised, (unsigned)isa8888_win32_watchdog_count(&isa.be));
         if (st.pio_uploads)
             LOG_MSG("ISA8888: %u GUS uploads by PIO (%llu bytes, %llu changed and written)",

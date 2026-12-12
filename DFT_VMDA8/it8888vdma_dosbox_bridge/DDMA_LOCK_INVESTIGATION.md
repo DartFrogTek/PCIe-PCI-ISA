@@ -562,3 +562,94 @@ retries=0, cfg54=8C003F3F. TC came 15-80 ms after the kick. That covered
 5 x 8 KB, Doom-size 512-byte transfers at 1 s, 100 ms and 10 ms gaps,
 bridge-style 1 ms polling, and the bridge's 81 kick with no pre-kick reads
 (stages 7-8, 250 cycles).
+
+### Bridge DDMA path reviewed against stages 6-8 (code only, 2026-12-12)
+
+- The bridge touches the DDMA window only through ARM, START and FINISH. Each
+  is one driver IOCTL, and each now settles first. It has no raw port access
+  to 8380-83FF: the port map refuses those ports at startup. PORT_BATCH is
+  used only for PIO uploads.
+- The sequence matches stages 7-8: ARM+START, 41h select, kick (guest value
+  with bits 3-5 cleared; Doom sends 81), off the bus for the expected time,
+  41h polls every 1 ms, FINISH at TC. The watchdog thread's FINISH can't
+  interleave with an emulator-thread IOCTL, because the driver queue is
+  sequential.
+- Changed:
+  - The backend sets `ddma_arm_start` only when GET_FEATURES reports bit 2.
+    Without it the core logs a warning and uses PIO uploads.
+  - The TC poll stops after one read slower than 20 ms. Before, it kept
+    polling for up to 3 s, which would be about 60 timed-out reads on a
+    jammed bridge.
+  - After any failed upload (arm failure, no TC, slow poll) the session
+    switches to PIO uploads. The PIO DRAM shadow is now allocated in DDMA
+    mode too, for this fallback.
+  - Fixed a misformatted `if` after the finish: `card41` was cleared even
+    after a good TC. It was only the bridge's own copy of 41h.
+- Tests: two new cases (slow poll, arm failure then PIO), all passing.
+
+### First Doom run with DDMA uploads (2026-12-12 05:23, rebuilt DOSBox-X of 05:20)
+
+`dev_gus_doom.ps1 -Upload ddma -SkipSetup`, 8-upload limit. All 8 uploads of
+512 bytes reached TC on the first poll, 4006-4029 us after the kick. Each was
+finished 26-42 us later with cfg04=02800007, retries=0, cfg54=8C003F3F. No
+warnings, the trace ends with "bridge stopped", and DOSBox-X exited with code
+0. That was 45.2 s emulated at 93% speed. The summary's "3753 timeouts" are
+the kicks skipped after the limit (gus_skip counts them as timeouts), not
+DMA failures. On the old driver this flow locked on the 17th and on the 2nd
+upload.
+
+Counters, fixed in source after this run (the DOSBox-X exe is not rebuilt yet):
+- "timeouts" came from `gus_skip`, which counted every GUS DMA request the
+  bridge didn't run. Here those were the 3753 kicks after the 8-upload limit.
+  The 3806 skip lines in the report are those 3753 log lines plus 53 from the
+  report's own trace excerpts. Skips now go to `gus_skips`. `ddma_timeouts`
+  counts only armed uploads that ended without TC.
+- "IRQs" counts IRQs the bridge raised to the guest, from polled card status
+  and its own latches (each skipped A9 kick has IRQ enable set). No card IRQ
+  reaches the host.
+- The new stats line reads "... DDMA transfers (bytes, N without TC, N
+  fallbacks to PIO), N GUS DMA requests skipped, N IRQs raised to the guest,
+  ...".
+- The skip line is now logged once per reason. Repeats are counted, then
+  logged as "... N more times" when the reason changes and at shutdown.
+
+Second Doom run (05:26, same boot, `-MaxUploads 100`): 100 of 100 DDMA
+uploads (51,200 bytes). Every upload in the report's list reached TC on its
+first poll with retries=0. No "no TC", "uploads stopped" or "slow to answer"
+lines. The trace ends with "bridge stopped" and DOSBox-X exited with code 0.
+That was 19.2 s emulated at 84% speed. The 1462 "timeouts" are the skips
+after the limit.
+
+Third Doom run (05:28, no upload limit): 1362 DDMA uploads (697,344 bytes),
+0 timeouts, every listed line retries=0, clean exit. Reliable, but slow: 35%
+speed (11.3 s emulated in 32.3 s real).
+
+The cause was the trace, not the DMA. Each upload wrote four DEBUG lines, and
+the DOSBox-X glue commits every non-STATS line to disk with `_commit` so it
+survives a freeze. That's about 3.3-3.5 ms per line. The timeline fits:
+- "arming" commit, then the arm IOCTLs: "armed" comes 3.3 ms later.
+- "armed" commit plus the 4 ms transfer: TC comes about 7.3 ms later.
+- TC line commit: the "upload" line comes 3.4 ms later.
+- The "upload" line commit, then emulation, then the next arm.
+
+That's about 14 ms of blocking per upload, 10 ms of it disk commits. The
+2 ms minimum gap never waited (8 ms or more since the last finish every
+time), and the settle and DMA_WRITE IOCTLs take microseconds.
+
+Fix (05:30 build): the per-upload lines of the first 32 uploads are still
+committed. After that they go to the trace as STATS lines, written and
+flushed but not committed. Warnings, errors and any non-clean upload are
+still committed. Expected blocking per upload after #32: about 4.1 ms, which
+is the transfer itself. PIO took 6.7 ms per upload.
+
+### Doom on DDMA uploads: working (2026-12-12 05:31, exe of 05:30)
+
+`dev_gus_doom.ps1 -Upload ddma -SkipSetup -MaxUploads 0`:
+- 5178 DDMA uploads, 2,651,136 bytes. 0 without TC, 0 fallbacks to PIO,
+  0 skipped, 0 watchdog finishes.
+- Every TC came on the first poll at 4.0 ms, finished 26-49 us later with
+  cfg04=02800007, retries=0, cfg54=8C003F3F.
+- Speed: 61.5 s emulated in 64.2 s real = 96%, against PIO's 95%. The owner
+  said it "sounded great and ran fast".
+- Blocking per upload is now 4.1 ms, arm to finish, against 14 ms with the
+  per-line commits.

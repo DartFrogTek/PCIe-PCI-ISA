@@ -65,6 +65,8 @@ struct isa8888_bridge {
   /* GUS */
   uint8_t gus_reg;
   uint8_t gus_mixctl;
+  const char *skip_why;    /* reason of the last logged skip (repeats are counted, not logged) */
+  uint32_t skip_repeats;   /* skips with that reason since it was logged */
   uint8_t gus_tc_latch;   /* TC seen by the bridge, not yet read by the guest */
   uint8_t gus_irq_latch;  /* DMA TC IRQ pending for the guest */
   uint8_t gus_kick_pending;
@@ -419,13 +421,29 @@ static void gus_write_41(isa8888_bridge *br, uint8_t v) {
     raw_write(br, sel, br->gus_reg);
 }
 
+static void gus_skip_flush(isa8888_bridge *br) {
+  if (br->skip_why && br->skip_repeats)
+    logf_(br, ISA8888_LOG_WARN, "GUS DMA not started (%s): %u more times",
+          br->skip_why, (unsigned)br->skip_repeats);
+  br->skip_repeats = 0;
+}
+
 static void gus_skip(isa8888_bridge *br, uint8_t val, const char *why) {
   br->gus_kick_pending = 0;
   gus_write_41(br, (uint8_t)(val & ~0x01));
-  br->stats.ddma_timeouts++;
-  logf_(br, ISA8888_LOG_WARN,
-        "GUS DMA %02X not started (%s): sent %02X, guest gets TC without data",
-        val, why, (unsigned)(val & ~0x01));
+  br->stats.gus_skips++;
+  /* Log a reason once; repeats (thousands after the upload limit) are only
+     counted, and the count is logged when the reason changes and at the end. */
+  if (why == br->skip_why) {
+    br->skip_repeats++;
+  } else {
+    gus_skip_flush(br);
+    br->skip_why = why;
+    logf_(br, ISA8888_LOG_WARN,
+          "GUS DMA %02X not started (%s): sent %02X, guest gets TC without data "
+          "(repeats are counted, not logged)",
+          val, why, (unsigned)(val & ~0x01));
+  }
   br->gus_tc_latch = 1;
   if (val & 0x20) {
     br->gus_irq_latch = 1;
@@ -606,13 +624,28 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
  *   copy guest RAM -> host buffer, arm + start, kick the GF1, stay off the
  *   bus for the expected transfer time, poll GF1 reg 41h bit 6, finish.
  */
+/* After one failed DDMA upload the rest of the session uploads by PIO: a
+   second try could find the IT8888 in the same state, and it only takes a
+   few timed-out accesses to hang the PC. */
+static void gus_ddma_give_up(isa8888_bridge *br, const char *why) {
+  if (!br->cfg.gus_upload_ddma)
+    return;
+  br->cfg.gus_upload_ddma = 0;
+  br->stats.ddma_fallbacks++;
+  logf_(br, ISA8888_LOG_ERROR,
+        "GUS DMA uploads stopped (%s): PIO uploads from now on.", why);
+}
+
+#define ISA8888_DDMA_COMMIT_UPLOADS 32u
+
 static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   isa8888_dma_state st;
   stream_map map;
   uint32_t n, rate, expect_ms, first_ms, poll, timeout;
   uint64_t now, t_kick, t_tc = 0, t_fin;
   uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
-  int tc = 0, polls = 0;
+  int tc = 0, polls = 0, slow = 0;
+  int up_lvl = ISA8888_LOG_DEBUG;
   uint8_t hw_kick;
 
   br->gus_kick_pending = 0;
@@ -652,7 +685,13 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
     }
   }
   br->gus_uploads++;
-  logf_(br, ISA8888_LOG_DEBUG,
+  /* Per-upload lines: the first ISA8888_DDMA_COMMIT_UPLOADS are committed to
+     disk one by one (after a lock the trace's last line is the step that
+     hung; the old locks came at uploads 2 and 17), later ones only go to the
+     trace without the ~3.5 ms commit each, which at Doom's 140 uploads/s
+     cost two thirds of the run (2026-12-12: 35% speed). */
+  up_lvl = br->gus_uploads <= ISA8888_DDMA_COMMIT_UPLOADS ? ISA8888_LOG_DEBUG : ISA8888_LOG_STATS;
+  logf_(br, up_lvl,
         "GUS DMA #%u: arming ch%d for %u bytes from guest %05X, kick %02X, %u us since the last finish",
         (unsigned)br->gus_uploads, br->cfg.dma, (unsigned)n,
         (unsigned)(st.page_base + st.cur_addr), kick,
@@ -663,11 +702,13 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   if (ddma_arm(br, br->scratch, n,
                now + ((uint64_t)expect_ms + br->cfg.dma_settle_ms + timeout +
                       1000u) * 1000u) != 0) {
-    if (!br->dead)
+    if (!br->dead) {
       gus_skip(br, kick, "DDMA arm failed");
+      gus_ddma_give_up(br, "the DDMA arm failed");
+    }
     return;
   }
-  logf_(br, ISA8888_LOG_DEBUG, "GUS DMA: armed, kicking (card gets %02X)",
+  logf_(br, up_lvl, "GUS DMA: armed, kicking (card gets %02X)",
         br->cfg.gus_raw_kick ? kick : (unsigned)(kick & ~0x38));
   /* A held kick runs at unmask, and the guest may have selected another GF1
      register since: point the card at 41h for the kick and the polls. */
@@ -697,8 +738,16 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   first_ms = expect_ms > br->cfg.dma_settle_ms ? expect_ms : br->cfg.dma_settle_ms;
   br->be.sleep_ms(br->be.ctx, first_ms);
   for (;;) {
+    uint64_t t_rd = br->be.now_us(br->be.ctx);
     uint8_t c = raw_read(br, data_port);
     polls++;
+    /* A GUS read normally takes about 10 us.  One that takes 20 ms means the
+       IT8888 is retrying (it hangs after a few such timed-out accesses):
+       stop polling now and finish. */
+    if (br->be.now_us(br->be.ctx) - t_rd >= 20000u) {
+      slow = 1;
+      break;
+    }
     if (c & 0x40) {
       tc = 1;
       t_tc = br->be.now_us(br->be.ctx);
@@ -715,7 +764,7 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
     uint32_t retries = 0, cfg54 = 0, cmdstat = 0;
     if (br->be.finish_info)
       br->be.finish_info(br->be.ctx, &retries, &cfg54, &cmdstat);
-    logf_(br, ISA8888_LOG_DEBUG,
+    logf_(br, up_lvl,
           "GUS DMA: %s %u us after kick (%d polls, first at %u ms), finished "
           "%u us later; driver: cfg04=%08X retries=%u cfg54=%08X%s",
           tc ? "TC" : "no TC", (unsigned)((tc ? t_tc : t_fin) - t_kick), polls,
@@ -729,20 +778,24 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
             (unsigned)retries, (cfg54 & 0x00004040u) ? "set" : "clear");
   }
   if (br->dead)
-    return;  if (!tc)
+    return;
+  if (!tc) {
     raw_write(br, data_port, (uint8_t)(hw_kick & ~0x01)); /* drop DREQ too */
     br->card41 = (uint8_t)(hw_kick & ~0x01);
+  }
   if (br->gus_reg != GUS_REG_DMACTRL) /* give the guest its selection back */
     raw_write(br, (uint16_t)(br->cfg.base + GUS_REGSEL), br->gus_reg);
 
   if (!tc) {
     br->stats.ddma_timeouts++;
     logf_(br, ISA8888_LOG_WARN,
-          "GUS DMA upload of %u bytes: no terminal count after %u ms; GF1 "
+          "GUS DMA upload of %u bytes: no terminal count after %u ms%s; GF1 "
           "DMA stopped, guest gets TC",
-          (unsigned)n, (unsigned)((t_fin - t_kick) / 1000u));
+          (unsigned)n, (unsigned)((t_fin - t_kick) / 1000u),
+          slow ? " (a 41h poll took over 20 ms)" : "");
+    gus_ddma_give_up(br, slow ? "a TC poll was slow" : "no terminal count");
   } else {
-    logf_(br, ISA8888_LOG_DEBUG, "GUS DMA upload: %u bytes, ctrl 0x%02x",
+    logf_(br, up_lvl, "GUS DMA upload: %u bytes, ctrl 0x%02x",
           (unsigned)n, kick);
     dma_advance(br, n);
   }
@@ -1466,6 +1519,13 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
 
   if (br->cfg.card == ISA8888_CARD_GENERIC)
     br->cfg.dma = -1;
+  if (br->cfg.card == ISA8888_CARD_GUS && br->cfg.gus_upload_ddma && br->cfg.dma >= 0 &&
+      !be->ddma_arm_start) {
+    logf_(br, ISA8888_LOG_WARN,
+          "gus upload = ddma refused: this it8888vdma does not report DDMA "
+          "config settle (GET_FEATURES bit 2). Using PIO uploads.");
+    br->cfg.gus_upload_ddma = 0;
+  }
   if (br->cfg.dma >= 0) {
     /* Rule 3: never unmask a channel nothing drives (the channel-0 freeze). */
     if (br->cfg.dma != 1 && br->cfg.dma != 3) {
@@ -1507,6 +1567,15 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
       br->buf_size = be->dma_buf_size(be->ctx);
       if (br->buf_size > ISA8888_DMA_MAX)
         br->buf_size = ISA8888_DMA_MAX;
+      if (br->cfg.card == ISA8888_CARD_GUS) {
+        /* For the fall-back to PIO uploads after a failed DDMA upload. */
+        br->dram_shadow = (uint8_t *)malloc(0x100000u);
+        br->dram_valid = (uint8_t *)calloc(1, 0x100000u / 8u);
+        if (!br->dram_shadow || !br->dram_valid) {
+          isa8888_destroy(br);
+          return NULL;
+        }
+      }
       if (br->buf_size < 4096) {
         logf_(br, ISA8888_LOG_ERROR,
               "no usable host DMA buffer below 16 MB. DMA disabled.");
@@ -1569,6 +1638,7 @@ static void gus_silence(isa8888_bridge *br) {
 void isa8888_destroy(isa8888_bridge *br) {
   if (!br)
     return;
+  gus_skip_flush(br);
   isa8888_quiesce(br);
   if (br->cfg.card == ISA8888_CARD_GUS)
     gus_silence(br);

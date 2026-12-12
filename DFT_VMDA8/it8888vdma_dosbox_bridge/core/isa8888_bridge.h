@@ -189,8 +189,11 @@ typedef struct isa8888_host {
 
 typedef struct isa8888_stats {
   uint64_t port_reads, port_writes;
-  uint32_t ddma_arms, ddma_finishes, ddma_timeouts;
-  uint32_t irqs_raised;
+  uint32_t ddma_arms, ddma_finishes;
+  uint32_t ddma_timeouts;  /* armed uploads that ended without TC */
+  uint32_t ddma_fallbacks; /* switches from DDMA to PIO uploads after a failure */
+  uint32_t gus_skips;      /* GUS DMA requests not run (limit, bad 8237 state, ...): guest gets TC without data */
+  uint32_t irqs_raised;    /* IRQs raised to the guest (polled card status and bridge latches) */
   uint64_t dma_bytes;
   uint32_t pio_uploads;   /* GUS uploads done by PIO */
   uint64_t pio_bytes;     /* bytes the guest uploaded */

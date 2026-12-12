@@ -54,6 +54,7 @@ typedef struct sim {
   unsigned v_kick_unarmed; /* GF1 41h bit 0 written with no channel armed */
   unsigned g_kicks;        /* GF1 41h writes with bit 0 set */
   int arm_fail;            /* make the next arm fail */
+  uint32_t poll_stall_us;  /* the next GF1 41h read takes this long (IT8888 retrying) */
   /* GF1 DRAM as addressed by the card (DDMA lands at reg 42h << 4, PIO
      pokes at 44h:43h) */
   uint8_t gdram[0x100000];
@@ -182,6 +183,10 @@ static int b_port_read(void *c, uint16_t port, uint8_t *val) {
     if (p == 0x246) {
       *val = s->g_irqstat;
     } else if (p == 0x345 && s->g_reg == 0x41) {
+      if (s->poll_stall_us) {
+        s->now += s->poll_stall_us;
+        s->poll_stall_us = 0;
+      }
       *val = (uint8_t)((s->g_ctrl & 0xBF) | (s->g_tc ? 0x40 : 0));
       if (s->g_tc && s->armed)
         s->tc_seen_unfinished = 1;
@@ -695,7 +700,7 @@ static void test_gus_kick_order(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
   uint32_t phys = 0x20000;
-  unsigned arms, i;
+  unsigned arms, kicks, i;
   printf("GUS kick only after arm\n");
   CHECK(br != NULL, "create");
 
@@ -734,11 +739,6 @@ static void test_gus_kick_order(void) {
   CHECK(s->arms == arms && s->g_kicks == 1 && s->last_wval == 0x20, "bad 8237 state: not kicked");
   CHECK(guest_sees_tc(br), "bad 8237 state: guest gets TC");
 
-  program_8237(s, phys, 1024, 0);
-  s->arm_fail = 1;
-  gus_kick(br, 0x01);
-  CHECK(s->g_kicks == 1 && !s->armed, "arm failure: not kicked");
-  CHECK(guest_sees_tc(br), "arm failure: guest gets TC");
 
   gus_kick(br, 0x03);
   CHECK(s->g_kicks == 1 && s->last_wval == 0x02, "readback: sent without bit 0 (%02X)", s->last_wval);
@@ -756,6 +756,40 @@ static void test_gus_kick_order(void) {
   CHECK(s->arms == arms + 3 && s->v_kick_unarmed == 0, "three back-to-back uploads");
   CHECK(s->min_finish_to_arm >= 2000u, "at least 2 ms from a finish to the next arm (%u us)",
         (unsigned)s->min_finish_to_arm);
+  /* a TC poll that takes 50 ms (the IT8888 retrying): one poll, finish at
+     once, guest gets TC, and from then on uploads go by PIO */
+  {
+    sim *s2 = s;
+    isa8888_bridge *br2 = br;
+    unsigned fin = s2->finishes;
+    s2->poll_stall_us = 50000u;
+    arms = s2->arms;
+    program_8237(s2, phys, 512, 0);
+    gus_kick(br2, 0x01);
+    CHECK(s2->arms == arms + 1 && s2->finishes == fin + 1 && !s2->armed,
+          "slow poll: armed once, finished once");
+    CHECK(guest_sees_tc(br2), "slow poll: guest gets TC");
+    arms = s2->arms;
+    program_8237(s2, phys, 512, 0);
+    gus_kick(br2, 0x01);
+    CHECK(s2->arms == arms, "after a slow poll: PIO upload, no arm");
+  }
+  isa8888_destroy(br);
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  CHECK(br != NULL, "create again");
+  /* an arm failure: not kicked, guest gets TC, and from then on uploads
+     go by PIO (no more arms) */
+  kicks = s->g_kicks;
+  program_8237(s, phys, 1024, 0);
+  s->arm_fail = 1;
+  gus_kick(br, 0x01);
+  CHECK(s->g_kicks == kicks && !s->armed, "arm failure: not kicked");
+  CHECK(guest_sees_tc(br), "arm failure: guest gets TC");
+  arms = s->arms;
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x01);
+  CHECK(s->arms == arms, "after a failed DDMA arm: PIO upload, no arm");
+  CHECK(guest_sees_tc(br), "after a failed DDMA arm: guest gets TC");
   isa8888_destroy(br);
 
   /* bounded test: after N uploads the bridge stops arming */

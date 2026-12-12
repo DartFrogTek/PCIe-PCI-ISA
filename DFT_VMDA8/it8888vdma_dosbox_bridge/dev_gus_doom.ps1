@@ -292,8 +292,10 @@ if (Test-Path $trace) {
     $vb = @($tr | Select-String " verify: ").Count
     if ($vb) { Say "VERIFY: $vb mismatches, first ones:"; $tr | Select-String " verify: " | Select-Object -First 8 | ForEach-Object { Say $_.Line } }
     elseif ($Verify) { Say "VERIFY: no mismatches" }
-    $tr | Select-String "WARN|not started|slow to answer|no TC|NOT RESPONDING|retries=[1-9]" |
+    $tr | Select-String "WARN|not started|slow to answer|no TC|NOT RESPONDING|retries=[1-9]|uploads stopped|refused" |
         Select-Object -First 15 | ForEach-Object { Say $_.Line }
+    $dd = @($tr | Select-String "GUS DMA: (TC|no TC) ")
+    if ($dd.Count) { Say "DDMA uploads: $($dd.Count), first ones:"; $dd | Select-Object -First 10 | ForEach-Object { Say $_.Line } }
     $pio = @($tr | ForEach-Object { if ($_ -match 'GUS PIO #\d+: (\d+) bytes.*: (\d+) changed, (\d+) port writes, (\d+) us') {
         [pscustomobject]@{ n = [int]$Matches[1]; c = [int]$Matches[2]; w = [int]$Matches[3]; us = [int]$Matches[4] } } })
     if ($pio.Count) {
