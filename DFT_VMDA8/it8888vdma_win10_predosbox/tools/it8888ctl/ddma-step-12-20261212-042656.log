@@ -1,0 +1,5 @@
+     0.002 ms  ddma-step-test 12: does a config read between ISA I/O and a DDMA-window access keep the window alive? (fresh boot)
+    11.202 ms  log: ddma-step-12-20261212-042656.log (flushed before every step)
+    20.182 ms  preflight: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 04:25:53
+    25.860 ms  preflight: cfg40=00000000 (00000000 = setup not run yet this boot)
+    34.682 ms  step: aspm off (root port only; no probe)

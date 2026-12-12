@@ -8256,8 +8256,12 @@ static const ddst_stage ddst_stages[] = {
   {"50 x 512, 10 ms apart, bridge polling, bridge kick 81 and no pre-kick reads", 50, 512, 10, 3, 1, 0, 0x81},
   {"200 x 512, 7 ms apart, exactly the bridge's cycle (the locked runs)", 200, 512, 7, 3, 1, 0, 0x81},
   {"quiet: 1 x 8 KB, all prep before the unmask, one kick write, then nothing on bus 3 until well after the end", 1, 8192, 1000, 0, 0, 0, 0x01},
+  {"arm by hand: stage 9's prep, then ARM's 9 register writes one at a time from user mode; no unmask, no kick", 1, 8192, 1000, 0, 0, 0, 0x01},
+  {"window probe bisect: `11 setup` (fresh boot, does the setup) or `11 prep` / `11 doom`: one read of 839F after each step, stop at the first slow one", 1, 8192, 0, 0, 0, 0, 0x01},
+  {"config-read workaround test (fresh boot, does the setup): GUS I/O, then a throw-away config read, then probe 839F; then a gap sweep without it", 1, 8192, 0, 0, 0, 0, 0x01},
 };
 #define DDST_QUIET_STAGE 9u
+#define DDST_HANDARM_STAGE 10u
 #define DDST_NSTAGES (sizeof(ddst_stages) / sizeof(ddst_stages[0]))
 
 static HANDLE ddst_log = INVALID_HANDLE_VALUE;
@@ -8282,6 +8286,20 @@ static void ddst_say(const char *fmt, ...) {
     WriteFile(ddst_log, line, (DWORD)n, &w, NULL);
     if (ddst_flush) FlushFileBuffers(ddst_log);
   }
+}
+/* Which driver build is loaded (IOCTL_IT8888_GET_FEATURES, 2026-12-12).
+   Returns the bits, or 0 for an older driver that lacks the IOCTL. */
+static uint32_t ddst_features(HANDLE h) {
+  ULONG f = 0;
+  DWORD r = 0;
+  if (!DeviceIoControl(h, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f), &r, NULL) || r < sizeof(f)) {
+    ddst_say("driver features: none reported (older driver): NO config read before DDMA-window bursts");
+    return 0;
+  }
+  ddst_say("driver features %08lX: config read before config access %s; before every DDMA-window burst %s; finish mask write %s",
+           f, (f & IT8888_FEATURE_CFG_SETTLE) ? "ON" : "off", (f & IT8888_FEATURE_DDMA_CFG_SETTLE) ? "ON" : "off",
+           (f & IT8888_FEATURE_DDMA_MASK_FIX) ? "01h (fixed)" : "04h (old)");
+  return (uint32_t)f;
 }
 /* Driver (re)installed after this boot started?  PnP never re-runs `init`,
    and the setup cannot be repeated in the same boot.  0 = no, 1 = yes,
@@ -8330,8 +8348,445 @@ static uint8_t ddst_expect(uint8_t v, uint8_t kick, uint32_t i) {
   return v;
 }
 
+/* =====================================================================
+ * ddma-step-test 11: window probe bisect (added 2026-12-12).
+ * Stage 10 showed every access to the DDMA window (839x) taking ~50 ms and
+ * returning FF, then a jam after 8 of them; in working flows the window
+ * answers in microseconds.  This finds the step that turns it from alive to
+ * dead.  A probe is ONE read of 839F (channel 1 +Fh, the 8237 single-channel
+ * mask register: no side effect per IT8888G p.39), timed with QPC.  Alive is
+ * < 1 ms.  At the first probe that is not alive the tool stops: no further
+ * access of any kind to the DDMA window, a note of the step before it, one
+ * throw-away config read and reads of 04h/54h (config is known to be safe),
+ * then exit.  Never more than one slow probe per run.
+ *   11 setup   fresh boot, before any setup: does the once-per-boot setup
+ *              itself (init, bridge-iowin 0 28 3, bridge-iowin 3 0 0, cfg5C,
+ *              cfg60, in 8246, aspm off), probing after each step from init.
+ *   11 prep    (default) after setup: probe, then each step-test prep step
+ *              and a few bridge-like steps, a probe after each.
+ *   11 doom    the same as prep; run it right after a dev_gus_doom session.
+ * ===================================================================== */
+static int cmd_aspm(HANDLE h, int ac, char **av);
+static const char *b11_last = "nothing yet in this run";
+static int b11_stopped = 0;
+static void b11_stop(HANDLE h, const char *after);
+static int b11_probe(HANDLE h, const char *after) {
+  LARGE_INTEGER t0, t1;
+  IT8888_PORT_ACCESS a;
+  DWORD r = 0;
+  BOOL ok;
+  int prio;
+  double us;
+  b11_last = after;
+  ddst_say("probe after: %s -> read 839F", after);
+  memset(&a, 0, sizeof(a)); a.Port = 0x839F; a.Width = 1;
+  prio = GetThreadPriority(GetCurrentThread());
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  QueryPerformanceCounter(&t0);
+  ok = DeviceIoControl(h, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r, NULL);
+  QueryPerformanceCounter(&t1);
+  SetThreadPriority(GetCurrentThread(), prio);
+  us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)ddst_qpf.QuadPart;
+  if (ok && us < 1000.0) {
+    ddst_say("  839F=%02X in %.1f us: alive", (unsigned)(a.Value & 0xFF), us);
+    return 0;
+  }
+  if (!ok) ddst_say("  PORT_READ 839F failed (error %lu) after %.1f us", GetLastError(), us);
+  else ddst_say("  839F=%02X in %.1f us: %s", (unsigned)(a.Value & 0xFF), us,
+                us >= 5000.0 ? "DEAD (timed out)" : "SLOW (1-5 ms; stopping to be safe)");
+  b11_stop(h, after);
+  return 1;
+}
+static void b11_stop(HANDLE h, const char *after) {
+  DWORD r = 0;
+  b11_stopped = 1;
+  ddst_say("STOP: the window stopped answering after: %s. No further DDMA-window access in this run.", after);
+  {
+    IT8888_CFG_ACCESS c;
+    unsigned off[3] = {0x00, 0x04, 0x54}, i;
+    for (i = 0; i < 3; ++i) {
+      memset(&c, 0, sizeof(c)); c.Offset = (uint16_t)off[i]; c.Width = 4; c.Reserved = IT8888_CFG_FLAG_RAW;
+      DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &c, sizeof(c), &c, sizeof(c), &r, NULL);
+      ddst_say("  config %02Xh = %08X%s", off[i], (unsigned)c.Value,
+               i == 0 ? " (throw-away: the first config after I/O reads all-ones)" :
+               i == 2 ? " (bit 6 retry overflow, bit 14 discard overflow)" : "");
+    }
+  }
+  ddst_say("Reboot before any DDMA. Do not run anything that touches the DDMA window on this boot.");
+}
+#define B11_STEP(desc, ...) do { ddst_say("step: %s", desc); { __VA_ARGS__; } if (b11_probe(h, desc)) goto b11_out; } while (0)
+
+static int ddst_bisect(HANDLE h, int ac, char **av) {
+  const char *mode = (ac > 3 && !strchr(av[3], '=')) ? av[3] : "prep";
+  int setup = !_stricmp(mode, "setup"), doom = !_stricmp(mode, "doom"), force = 0, i, rc = 0;
+  uint16_t base = 0x8240;
+  char logpath[MAX_PATH] = "", m[256];
+  DWORD r;
+  if (!setup && !doom && _stricmp(mode, "prep")) { fprintf(stderr, "ddma-step-test 11 setup|prep|doom [force=1] [log=path]\n"); return 2; }
+  for (i = 3; i < ac; ++i) {
+    if (!strncmp(av[i], "force=", 6)) force = (int)u32(av[i] + 6);
+    else if (!strncmp(av[i], "log=", 4)) strncpy(logpath, av[i] + 4, sizeof(logpath) - 1);
+    else if (strchr(av[i], '=')) { fprintf(stderr, "unknown option %s\n", av[i]); return 2; }
+  }
+  if (!logpath[0]) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    snprintf(logpath, sizeof(logpath), "ddma-step-11-%s-%04u%02u%02u-%02u%02u%02u.log", mode, st.wYear,
+             st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  ddst_say("ddma-step-test 11 %s: window probe bisect (one read of 839F after each step; stop at the first one that is not < 1 ms)", mode);
+  if (doom) ddst_say("doom: run right after a dev_gus_doom session; the first probe says whether the session or the bridge exit left the window dead");
+  ddst_say("log: %s (flushed before every step)", logpath);
+  {
+    int re = ddst_reinstalled(m, sizeof(m));
+    ddst_say("preflight: %s", m);
+    (void)ddst_features(h);
+    if (re != 0 && !force) {
+      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this boot started; reboot first" : "cannot tell when the driver was installed");
+      rc = 1; goto b11_out;
+    }
+  }
+  if (setup) {
+    IT8888_CFG_ACCESS c40 = {0x40, 4, 0, 0};
+    char *a_rp[] = {"", "bridge-iowin", "0", "28", "3", "0x8000", "0x8fff"};
+    char *a_it[] = {"", "bridge-iowin", "3", "0", "0", "0x8000", "0x8fff"};
+    char *a_5c[] = {"", "cfgwrite", "0x5C", "4", "0xe3008340"};
+    char *a_60[] = {"", "cfgwrite", "0x60", "4", "0xe4008240"};
+    char *a_as[] = {"", "aspm", "off"};
+    uint8_t st8 = 0xFF;
+    /* A second init in one boot froze the PC: refuse if init already ran. */
+    cfg_settle(h);
+    if (!ioctl(h, IOCTL_IT8888_CFG_READ, &c40, sizeof(c40), &c40, sizeof(c40), &r)) { ddst_say("cannot read cfg40"); rc = 1; goto b11_out; }
+    ddst_say("preflight: cfg40=%08X (00000000 = setup not run yet this boot)", (unsigned)c40.Value);
+    if ((uint32_t)c40.Value == 0x83918381u) {
+      ddst_say("refusing: cfg40 already holds init's value, so the setup ran this boot (a second init froze the PC). Use `11 prep`.");
+      rc = 1; goto b11_out;
+    }
+    if ((uint32_t)c40.Value != 0) { ddst_say("refusing: cfg40 is neither 0 nor init's value"); rc = 1; goto b11_out; }
+    ddst_say("note: before init the DDMA channels are disabled, so the first probe comes after init. Each probe is an I/O cycle,");
+    ddst_say("      so each later bus-3 config step starts with a throw-away config read (the lost-first-config rule).");
+    B11_STEP("init (the setup script's first step)", if (cmd_init(h)) { ddst_say("init failed"); rc = 1; goto b11_out; });
+    B11_STEP("bridge-iowin 0 28 3 0x8000 0x8fff (root port)", cfg_settle(h); if (cmd_bridge_iowin(h, 7, a_rp)) { rc = 1; goto b11_out; });
+    B11_STEP("bridge-iowin 3 0 0 0x8000 0x8fff (IT8888 cfg04 and reserved offsets)", cfg_settle(h); if (cmd_bridge_iowin(h, 7, a_it)) { rc = 1; goto b11_out; });
+    B11_STEP("cfgwrite 0x5C 4 0xe3008340", if (cmd_cfgwrite(h, 5, a_5c)) { rc = 1; goto b11_out; });
+    B11_STEP("cfgwrite 0x60 4 0xe4008240", if (cmd_cfgwrite(h, 5, a_60)) { rc = 1; goto b11_out; });
+    B11_STEP("in 0x8246 1 (first I/O to the GUS)", if (port_in8(h, 0x8246, &st8)) { rc = 1; goto b11_out; } ddst_say("  8246=%02X%s", st8, st8 == 0xFF ? ": card not answering" : ""); if (st8 == 0xFF) { rc = 1; goto b11_out; });
+    B11_STEP("aspm off (root port Link Control)", cmd_aspm(h, 3, a_as));
+    /* Same boot marker dev_gus_doom.ps1 writes, so it does not repeat the setup. */
+    {
+      STARTUPINFOA si; PROCESS_INFORMATION pi;
+      char cmd[] = "powershell -NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o') | Set-Content (Join-Path $env:TEMP 'isa8888-setup-boot.txt')\"";
+      memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+      if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 30000); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        ddst_say("setup done, every probe alive; wrote the boot marker %%TEMP%%\\isa8888-setup-boot.txt (dev_gus_doom.ps1 will skip its setup)");
+      } else ddst_say("setup done, every probe alive; could NOT write the boot marker: dev_gus_doom.ps1 would run init again, so do not start it this boot");
+    }
+    goto b11_out;
+  }
+  /* prep / doom */
+  {
+    IT8888_INFO inf;
+    IT8888_CFG_ACCESS c5c = {0x5C, 4, 0, 0}, c60 = {0x60, 4, 0, 0};
+    IT8888_DMA_INFO di;
+    IT8888_IRQ_STATUS is;
+    IT8888_DMA_WRITE *wr = NULL;
+    uint8_t v = 0;
+    uint32_t k;
+    int have_buf;
+    struct { IT8888_PORT_BATCH_HEADER h; IT8888_PORT_BATCH_OP op[100]; } bt;
+    memset(&di, 0, sizeof(di));
+    have_buf = ioctl(h, IOCTL_IT8888_DMA_INFO, NULL, 0, &di, sizeof(di), &r) && di.Size >= 8192 &&
+               di.LogicalAddress && di.LogicalAddress + di.Size <= 0x01000000ull;
+    if (b11_probe(h, "nothing yet in this run (state left by earlier work this boot)")) goto b11_out;
+    B11_STEP("preflight GET_INFO (with the throw-away config read first)",
+             cfg_settle(h); memset(&inf, 0, sizeof(inf)); ioctl(h, IOCTL_IT8888_GET_INFO, NULL, 0, &inf, sizeof(inf), &r);
+             ddst_say("  cmd/status=%08X cfg40=%08X cfg50=%08X cfg54=%08X ch1 base=%04X", inf.PciCommandStatus, inf.Cfg40, inf.Cfg50, inf.Cfg54, inf.DdmaBase[1]));
+    B11_STEP("preflight config reads 5Ch/60h",
+             cfg_settle(h); ioctl(h, IOCTL_IT8888_CFG_READ, &c5c, sizeof(c5c), &c5c, sizeof(c5c), &r);
+             ioctl(h, IOCTL_IT8888_CFG_READ, &c60, sizeof(c60), &c60, sizeof(c60), &r);
+             ddst_say("  5C=%08X 60=%08X", (unsigned)c5c.Value, (unsigned)c60.Value));
+    B11_STEP("GF1 4Ch = 01 (out of reset, DAC and IRQs off)", if (gus_reg_write8(h, base, 0x4C, 0x01)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 41h = 00", if (gus_reg_write8(h, base, 0x41, 0x00)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 read 41h", if (gus_reg_read8(h, base, 0x41, &v)) { rc = 1; goto b11_out; } ddst_say("  41h=%02X", v));
+    if (have_buf) {
+      wr = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wr));
+      if (!wr) { rc = 1; goto b11_out; }
+      for (k = 0; k < 8192; ++k) wr->Data[k] = ddst_byte(1, k);
+      wr->Offset = 0; wr->Count = 8192;
+      B11_STEP("DMA_WRITE 8192 bytes (host memory only)", ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r));
+      free(wr); wr = NULL;
+    } else ddst_say("step: DMA_WRITE skipped (no DMA buffer: dma-alloc-low 65536 not run; it touches no hardware anyway)");
+    B11_STEP("PIO: zero DRAM 00100..+15 and 020F0..+15 (32 DRAM writes)",
+             for (k = 0; k < 16; ++k) if (gus_dram_write8_2(h, base, 0x100 + k, 0) || gus_dram_write8_2(h, base, 0x100 + 8192 - 16 + k, 0)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 42h = 0010", if (gus_selected_reg_write16_value(h, base, 0x42, 0x0010)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 read 41h", if (gus_selected_reg_read8_value(h, base, 0x41, &v)) { rc = 1; goto b11_out; } ddst_say("  41h=%02X", v));
+    B11_STEP("select GF1 reg 41h (8343 = 41)", if (port_out8(h, 0x8343, 0x41)) { rc = 1; goto b11_out; });
+    B11_STEP("IRQ_STATUS (driver counters only)", memset(&is, 0, sizeof(is)); ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &is, sizeof(is), &r); ddst_say("  driver IRQ count %u", is.IrqCount));
+    B11_STEP("5 ms with nothing", Sleep(5));
+    memset(&bt, 0, sizeof(bt));
+    bt.h.Version = IT8888_BATCH_VERSION; bt.h.Count = 100;
+    for (k = 0; k < 100; ++k) { bt.op[k].Port = 0x8343; bt.op[k].Width = 1; bt.op[k].Flags = IT8888_BATCH_OP_WRITE; bt.op[k].Value = 0x43; }
+    B11_STEP("PORT_BATCH of 100 writes 8343 = 43",
+             if (!DeviceIoControl(h, IOCTL_IT8888_PORT_BATCH, &bt, sizeof(bt), NULL, 0, &r, NULL)) {
+               ddst_say("  batch refused (%lu); 100 single writes instead", GetLastError());
+               for (k = 0; k < 100; ++k) if (port_out8(h, 0x8343, 0x43)) { rc = 1; goto b11_out; } });
+    B11_STEP("one 32-bit upload write (44h = 0F, then 8344 dword = 0000FFFF: DRAM FFFFF = 00), as io-timing",
+             { IT8888_PORT_ACCESS a = {0x8344, 4, 0, 0x0000FFFFu};
+               if (gus_reg_write8(h, base, 0x44, 0x0F) || port_out8(h, 0x8343, 0x43) ||
+                   !ioctl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r)) { rc = 1; goto b11_out; } });
+    B11_STEP("bridge exit sequence (32 voices: 8342=v, 00h=03, 0Dh=03; then 4Ch = 00; 1 ms)",
+             { unsigned vv;
+               for (vv = 0; vv < 32; ++vv)
+                 if (port_out8(h, 0x8342, (uint8_t)vv) || port_out8(h, 0x8343, 0x00) || port_out8(h, 0x8345, 0x03) ||
+                     port_out8(h, 0x8343, 0x0D) || port_out8(h, 0x8345, 0x03)) { rc = 1; goto b11_out; }
+               if (port_out8(h, 0x8343, 0x4C) || port_out8(h, 0x8345, 0x00)) { rc = 1; goto b11_out; }
+               Sleep(1); });
+    B11_STEP("GF1 4Ch = 01 again", if (gus_reg_write8(h, base, 0x4C, 0x01)) { rc = 1; goto b11_out; });
+    ddst_say("end: every probe alive (window answered after every step)");
+  }
+b11_out:
+  if (b11_stopped) rc = 3;
+  ddst_say("exit %d (%s)", rc, rc == 3 ? "stopped at a slow probe" : rc ? "stopped (see above)" : "all probes alive");
+  CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE;
+  return rc;
+}
+#undef B11_STEP
+
+/* =====================================================================
+ * ddma-step-test 12 (added 2026-12-12): does a throw-away bus-3 config read
+ * between an ISA I/O cycle and a DDMA-window access keep the window alive?
+ * Stage 11 setup: the window (839F) answered in 8-23 us after every config
+ * step, then one GUS port read (in 8246) and the next probe timed out (42 ms,
+ * FF) and config died too.  Fresh boot only; does the setup itself like
+ * `11 setup` (aspm off first, then init .. cfgwrite 60, probing after each),
+ * then:
+ *   Part A: stimulus, wait, throw-away config read, probe.  A1-A10, three
+ *           rounds if all alive.
+ *   Part B: gap sweep with NO config read: [read 8246, delay d, read 839F] in
+ *           one PORT_BATCH (d = 0..500 us), then 1 ms and 5 ms outside a
+ *           batch.  Each trial starts from a clean state (config read + probe).
+ *   A11 last: config read of the IT8893 (2:0.0) instead of bus 3.
+ * Same rule as stage 11: stop at the first slow window access, touch the
+ * window no more, log config 00h/04h/54h, exit 3.
+ * ===================================================================== */
+static int f3_raw(HANDLE h, uint8_t b, uint8_t d, uint8_t f, uint8_t off, int wr, uint32_t *v);
+static void s12_busy_us(double us) {
+  LARGE_INTEGER a, b;
+  QueryPerformanceCounter(&a);
+  do { QueryPerformanceCounter(&b); } while ((double)(b.QuadPart - a.QuadPart) * 1e6 / (double)ddst_qpf.QuadPart < us);
+}
+/* kind 0: 3:0.0 00h; 1: two of those; 2: 3:15.0 00h (empty slot); 3: 2:0.0 00h (IT8893) */
+static void s12_cfg(HANDLE h, int kind) {
+  uint32_t v = 0;
+  IT8888_CFG_ACCESS c;
+  DWORD r = 0;
+  int n = kind == 1 ? 2 : 1, i;
+  for (i = 0; i < n; ++i) {
+    if (kind <= 1) {
+      memset(&c, 0, sizeof(c)); c.Offset = 0; c.Width = 4; c.Reserved = IT8888_CFG_FLAG_RAW;
+      DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &c, sizeof(c), &c, sizeof(c), &r, NULL);
+      v = (uint32_t)c.Value;
+    } else if (kind == 2) f3_raw(h, 3, 15, 0, 0, 0, &v);
+    else f3_raw(h, 2, 0, 0, 0, 0, &v);
+    ddst_say("  config read %s 00h = %08X", kind <= 1 ? "3:0.0" : kind == 2 ? "3:15.0" : "2:0.0 (IT8893)", (unsigned)v);
+  }
+}
+static int s12_w8343(HANDLE h) { return port_out8(h, 0x8343, 0x00); }
+static int s12_gus_read41(HANDLE h) { uint8_t v; return gus_reg_read8(h, 0x8240, 0x41, &v); }
+static int s12_w16_8344(HANDLE h) {
+  IT8888_PORT_ACCESS a = {0x8344, 2, 0, 0xFFFF}; DWORD r;
+  if (port_out8(h, 0x8343, 0x43)) return 1;
+  return ioctl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
+}
+static int s12_upl32(HANDLE h) {
+  IT8888_PORT_ACCESS a = {0x8344, 4, 0, 0x0000FFFFu}; DWORD r;
+  if (gus_reg_write8(h, 0x8240, 0x44, 0x0F) || port_out8(h, 0x8343, 0x43)) return 1;
+  return ioctl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
+}
+static int s12_batch100(HANDLE h) {
+  struct { IT8888_PORT_BATCH_HEADER h; IT8888_PORT_BATCH_OP op[100]; } bt;
+  DWORD r; unsigned k;
+  memset(&bt, 0, sizeof(bt)); bt.h.Version = IT8888_BATCH_VERSION; bt.h.Count = 100;
+  for (k = 0; k < 100; ++k) { bt.op[k].Port = 0x8343; bt.op[k].Width = 1; bt.op[k].Flags = IT8888_BATCH_OP_WRITE; bt.op[k].Value = 0x00; }
+  if (DeviceIoControl(h, IOCTL_IT8888_PORT_BATCH, &bt, sizeof(bt), NULL, 0, &r, NULL)) return 0;
+  ddst_say("  batch refused (%lu): 100 single writes instead", GetLastError());
+  for (k = 0; k < 100; ++k) if (port_out8(h, 0x8343, 0x00)) return 1;
+  return 0;
+}
+static int s12_in8246(HANDLE h) {
+  uint8_t v = 0xFF;
+  if (port_in8(h, 0x8246, &v)) return 1;
+  if (v == 0xFF) { ddst_say("  8246=FF: the card is not answering"); return 1; }
+  return 0;
+}
+/* One part-A trial.  Returns 0 alive, 1 stop. */
+static int s12_trial(HANDLE h, const char *name, int (*stim)(HANDLE), unsigned wait_ms, int cfgkind) {
+  char after[160];
+  ddst_say("%s", name);
+  if (stim(h)) { ddst_say("  stimulus failed: stopping"); return 1; }
+  if (wait_ms) Sleep(wait_ms);
+  s12_cfg(h, cfgkind);
+  snprintf(after, sizeof(after), "%s", name);
+  return b11_probe(h, after);
+}
+/* One part-B batch trial: read 8246, delay d us, read 839F, back to back. */
+static int s12_gap_batch(HANDLE h, unsigned d) {
+  struct { IT8888_PORT_BATCH_HEADER h; IT8888_PORT_BATCH_OP op[2]; } bt;
+  ULONG out[2] = {0, 0};
+  DWORD r = 0;
+  LARGE_INTEGER t0, t1;
+  int prio; BOOL ok; double us;
+  char after[96];
+  snprintf(after, sizeof(after), "B: read 8246, %u us, read 839F (one batch, no config read)", d);
+  s12_cfg(h, 0);
+  if (b11_probe(h, "B: clean state before the trial (config read + probe)")) return 1;
+  ddst_say("%s", after);
+  memset(&bt, 0, sizeof(bt)); bt.h.Version = IT8888_BATCH_VERSION; bt.h.Count = 2;
+  bt.op[0].Port = 0x8246; bt.op[0].Width = 1; bt.op[0].DelayUs = (uint16_t)d;
+  bt.op[1].Port = 0x839F; bt.op[1].Width = 1;
+  prio = GetThreadPriority(GetCurrentThread());
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  QueryPerformanceCounter(&t0);
+  ok = DeviceIoControl(h, IOCTL_IT8888_PORT_BATCH, &bt, sizeof(bt), out, sizeof(out), &r, NULL);
+  QueryPerformanceCounter(&t1);
+  SetThreadPriority(GetCurrentThread(), prio);
+  us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)ddst_qpf.QuadPart;
+  if (!ok) { ddst_say("  batch failed (%lu) after %.1f us: stopping (nothing known about the window)", GetLastError(), us); b11_stopped = 1; return 1; }
+  if (us < (double)d + 1000.0) {
+    ddst_say("  8246=%02X 839F=%02X, batch %.1f us (delay %u): alive", (unsigned)(out[0] & 0xFF), (unsigned)(out[1] & 0xFF), us, d);
+    return 0;
+  }
+  ddst_say("  8246=%02X 839F=%02X, batch %.1f us (delay %u): %s", (unsigned)(out[0] & 0xFF), (unsigned)(out[1] & 0xFF), us, d,
+           us >= (double)d + 5000.0 ? "DEAD (timed out)" : "SLOW (stopping to be safe)");
+  b11_stop(h, after);
+  return 1;
+}
+static int s12_gap_plain(HANDLE h, unsigned ms) {
+  char after[96];
+  snprintf(after, sizeof(after), "B: read 8246, %u ms busy wait, read 839F (no config read)", ms);
+  s12_cfg(h, 0);
+  if (b11_probe(h, "B: clean state before the trial (config read + probe)")) return 1;
+  ddst_say("%s", after);
+  if (s12_in8246(h)) return 1;
+  s12_busy_us(ms * 1000.0);
+  return b11_probe(h, after);
+}
+
+static int ddst_s12(HANDLE h, int ac, char **av) {
+  int force = 0, i, rc = 0, round;
+  char logpath[MAX_PATH] = "", m[256];
+  DWORD r;
+  for (i = 3; i < ac; ++i) {
+    if (!strncmp(av[i], "force=", 6)) force = (int)u32(av[i] + 6);
+    else if (!strncmp(av[i], "log=", 4)) strncpy(logpath, av[i] + 4, sizeof(logpath) - 1);
+    else { fprintf(stderr, "ddma-step-test 12 [force=1] [log=path]   (fresh boot, before any setup)\n"); return 2; }
+  }
+  if (!logpath[0]) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    snprintf(logpath, sizeof(logpath), "ddma-step-12-%04u%02u%02u-%02u%02u%02u.log", st.wYear,
+             st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  b11_stopped = 0;
+  ddst_say("ddma-step-test 12: does a config read between ISA I/O and a DDMA-window access keep the window alive? (fresh boot)");
+  ddst_say("log: %s (flushed before every step)", logpath);
+  {
+    int re = ddst_reinstalled(m, sizeof(m));
+    ddst_say("preflight: %s", m);
+    (void)ddst_features(h);
+    if (re != 0 && !force) {
+      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this boot started; reboot first" : "cannot tell when the driver was installed");
+      rc = 1; goto s12_out;
+    }
+  }
+  /* Setup, as `11 setup` (aspm off first: root-port config only, no I/O). */
+  {
+    IT8888_CFG_ACCESS c40 = {0x40, 4, 0, 0};
+    char *a_rp[] = {"", "bridge-iowin", "0", "28", "3", "0x8000", "0x8fff"};
+    char *a_it[] = {"", "bridge-iowin", "3", "0", "0", "0x8000", "0x8fff"};
+    char *a_5c[] = {"", "cfgwrite", "0x5C", "4", "0xe3008340"};
+    char *a_60[] = {"", "cfgwrite", "0x60", "4", "0xe4008240"};
+    char *a_as[] = {"", "aspm", "off"};
+    cfg_settle(h);
+    if (!ioctl(h, IOCTL_IT8888_CFG_READ, &c40, sizeof(c40), &c40, sizeof(c40), &r)) { ddst_say("cannot read cfg40"); rc = 1; goto s12_out; }
+    ddst_say("preflight: cfg40=%08X (00000000 = setup not run yet this boot)", (unsigned)c40.Value);
+    if ((uint32_t)c40.Value != 0) {
+      ddst_say("refusing: cfg40 is not 0, so the setup already ran this boot (a second init froze the PC). Reboot, then run this first.");
+      rc = 1; goto s12_out;
+    }
+    ddst_say("step: aspm off (root port only; no probe)");
+    cmd_aspm(h, 3, a_as);
+#define S12_STEP(desc, ...) do { ddst_say("step: %s", desc); { __VA_ARGS__; } if (b11_probe(h, desc)) goto s12_out; } while (0)
+    S12_STEP("init", if (cmd_init(h)) { ddst_say("init failed"); rc = 1; goto s12_out; });
+    S12_STEP("bridge-iowin 0 28 3 0x8000 0x8fff", cfg_settle(h); if (cmd_bridge_iowin(h, 7, a_rp)) { rc = 1; goto s12_out; });
+    S12_STEP("bridge-iowin 3 0 0 0x8000 0x8fff", cfg_settle(h); if (cmd_bridge_iowin(h, 7, a_it)) { rc = 1; goto s12_out; });
+    S12_STEP("cfgwrite 0x5C 4 0xe3008340", if (cmd_cfgwrite(h, 5, a_5c)) { rc = 1; goto s12_out; });
+    S12_STEP("cfgwrite 0x60 4 0xe4008240", if (cmd_cfgwrite(h, 5, a_60)) { rc = 1; goto s12_out; });
+#undef S12_STEP
+  }
+  /* Part A */
+  ddst_say("== part A: stimulus, wait, throw-away config read, probe");
+  for (round = 1; round <= 3; ++round) {
+    char nm[160];
+#define S12_A(id, txt, fn, w, k) do { snprintf(nm, sizeof(nm), "A%s (round %d): %s", id, round, txt); if (s12_trial(h, nm, fn, w, k)) goto s12_out; } while (0)
+    S12_A("1", "in 8246, 10 ms, config read 3:0.0", s12_in8246, 10, 0);
+    S12_A("2", "in 8246, 0 ms, config read 3:0.0", s12_in8246, 0, 0);
+    S12_A("3", "write 8343=00, 10 ms, config read 3:0.0", s12_w8343, 10, 0);
+    S12_A("4", "read GF1 41h (8343=41, read 8345), 10 ms, config read 3:0.0", s12_gus_read41, 10, 0);
+    S12_A("5", "16-bit write 8344=FFFF (reg 43), 10 ms, config read 3:0.0", s12_w16_8344, 10, 0);
+    S12_A("6", "32-bit upload write (DRAM FFFFF = 00), 10 ms, config read 3:0.0", s12_upl32, 10, 0);
+    S12_A("7", "PORT_BATCH of 100 writes 8343=00, 10 ms, config read 3:0.0", s12_batch100, 10, 0);
+    S12_A("8", "in 8246, 1000 ms, config read 3:0.0", s12_in8246, 1000, 0);
+    S12_A("9", "in 8246, 10 ms, TWO config reads 3:0.0", s12_in8246, 10, 1);
+    S12_A("10", "in 8246, 10 ms, config read 3:15.0 (empty slot) instead", s12_in8246, 10, 2);
+#undef S12_A
+  }
+  ddst_say("part A: all 30 probes alive");
+  /* Part B */
+  ddst_say("== part B: gap sweep with NO config read between the GUS read and the window read");
+  {
+    static const unsigned dl[6] = {0, 20, 50, 100, 200, 500};
+    for (i = 0; i < 6; ++i) if (s12_gap_batch(h, dl[i])) goto s12_out;
+    if (s12_gap_plain(h, 1)) goto s12_out;
+    if (s12_gap_plain(h, 5)) goto s12_out;
+  }
+  ddst_say("part B: all gaps alive");
+  /* A11 last */
+  {
+    char nm[] = "A11: in 8246, 10 ms, config read of the IT8893 2:0.0 (not bus 3) instead";
+    s12_cfg(h, 0);
+    if (b11_probe(h, "clean state before A11 (config read + probe)")) goto s12_out;
+    if (s12_trial(h, nm, s12_in8246, 10, 3)) goto s12_out;
+  }
+  ddst_say("end: everything alive");
+  {
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    char cmd[] = "powershell -NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o') | Set-Content (Join-Path $env:TEMP 'isa8888-setup-boot.txt')\"";
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+      WaitForSingleObject(pi.hProcess, 30000); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+      ddst_say("wrote the boot marker %%TEMP%%\\isa8888-setup-boot.txt (dev_gus_doom.ps1 will skip its setup)");
+    } else ddst_say("could NOT write the boot marker: do not start dev_gus_doom.ps1 this boot (it would run init again)");
+  }
+s12_out:
+  if (b11_stopped) { rc = 3; ddst_say("No boot marker written. Reboot before anything touches the card or the DDMA window; do not start dev_gus_doom.ps1 on this boot."); }
+  ddst_say("exit %d (%s)", rc, rc == 3 ? "stopped at a slow window access" : rc ? "stopped (see above)" : "everything alive");
+  CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE;
+  return rc;
+}
+
 static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
   unsigned stage = 1, cyc, bad_total = 0, ch = 1, force = 0, split = 1, quiet = 0, wait_ms = 0;
+  unsigned handarm = 0, ddreads = 1;
   uint16_t base = 0x8240;
   uint32_t dram = 0x000100;
   char logpath[MAX_PATH] = "";
@@ -8345,6 +8800,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     puts("ddma-step-test [stage] [count=N] [bytes=N] [gap=ms] [first=ms] [poll=ms] [prereads=0|1]\n"
          "               [kick=0xNN] [dram=0xNNNNN] [ch=1|3] [base=0x8240] [log=path] [split=1|0] [force=0|1]\n"
          "               [wait=ms]   (stage 9, quiet: the time nothing touches the card after the kick)\n"
+         "               [reads=1|0] (stage 10: read the DDMA mask and status registers before the writes)\n"
          "Preflight (read-only) refuses if the driver was reinstalled this boot or the IT8888\n"
          "config differs from init + card setup. split=1 arms masked and unmasks in START.\n"
          "Needs this boot's card setup and `dma-alloc-low 65536`. Run with DOSBox-X closed.\n"
@@ -8355,6 +8811,8 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
   }
   if (ac > 2 && !strchr(av[2], '=')) stage = (unsigned)u32(av[2]);
   if (stage < 1 || stage > DDST_NSTAGES) { fprintf(stderr, "stage must be 1..%u (ddma-step-test list)\n", (unsigned)DDST_NSTAGES); return 2; }
+  if (stage == 11) return ddst_bisect(h, ac, av);
+  if (stage == 12) return ddst_s12(h, ac, av);
   s = ddst_stages[stage - 1];
   for (i = 2; i < ac; ++i) {
     const char *a = av[i], *v = strchr(a, '=');
@@ -8374,6 +8832,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     else if (!strncmp(a, "split=", 6)) split = (unsigned)u32(v);
     else if (!strncmp(a, "log=", 4)) { strncpy(logpath, v, sizeof(logpath) - 1); }
     else if (!strncmp(a, "wait=", 5)) wait_ms = (unsigned)u32(v);
+    else if (!strncmp(a, "reads=", 6)) ddreads = (unsigned)u32(v);
     else { fprintf(stderr, "unknown option %s\n", a); return 2; }
   }
   /* Refuse what is known to freeze or makes no sense. */
@@ -8385,6 +8844,8 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     fprintf(stderr, "kick must have bit 0 (start), and not bit 1 (card->host) or bit 5 (DMA IRQ)\n"); return 2; }
   if (s.poll_ms < 1) s.poll_ms = 1;
   quiet = stage == DDST_QUIET_STAGE;
+  handarm = stage == DDST_HANDARM_STAGE;
+  if (handarm) split = 1;
   if (quiet) {
     /* 3 x the transfer time at a pessimistic 50 KB/s (lock2: 512 bytes TC in
        6 ms incl. polling = 85 KB/s; the tone test's 42h read-back moved 6.8 KB
@@ -8434,6 +8895,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     IT8888_CFG_ACCESS c5c = {0x5C, 4, 0, 0}, c60 = {0x60, 4, 0, 0};
     int ok = 1;
     ddst_say("preflight: %s", m);
+    (void)ddst_features(h);
     if (re == 1 && !force) { ddst_say("preflight: FAIL - the driver was reinstalled after this boot started: reboot, run the card setup, then this test"); ok = 0; }
     if (re < 0 && !force) { ddst_say("preflight: FAIL - cannot tell when the driver was installed (force=1 to run anyway)"); ok = 0; }
     memset(&inf, 0, sizeof(inf));
@@ -8490,6 +8952,75 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     for (k = 0; k < 16 && !rc; ++k)
       if (gus_dram_write8_2(h, base, dram + k, 0) || gus_dram_write8_2(h, base, dram + n - 16 + k, 0)) rc = 1;
     if (rc) break;
+    if (handarm) {
+      /* Stage 10 (2026-12-12): stage 9 froze inside DDMA_ARM with the channel
+         masked and card DMA off.  Same prep as stage 9, then the driver's ARM
+         writes, in its order, one PORT_WRITE IOCTL each (the allowlist passes
+         8380-83FF), the log flushed before each.  The driver is not told the
+         channel is armed, so its DPC never touches the window here.  Nothing
+         is unmasked and the card is never kicked; a master clear at the end
+         masks every channel again. */
+      uint16_t db = (uint16_t)(ch == 1 ? 0x8390 : 0x83B0);
+      uint32_t la = (uint32_t)di.LogicalAddress, cm1 = n - 1;
+      uint8_t b41 = 0xFF, v8 = 0;
+      IT8888_IRQ_STATUS is0, is1;
+      IT8888_CFG_ACCESS ca;
+      struct { uint8_t off, val; const char *what; } wl[9];
+      unsigned w;
+      wl[0].off = 0x0D; wl[0].val = 0x00;                    wl[0].what = "master clear";
+      wl[1].off = 0x00; wl[1].val = (uint8_t)la;             wl[1].what = "address 7:0";
+      wl[2].off = 0x01; wl[2].val = (uint8_t)(la >> 8);      wl[2].what = "address 15:8";
+      wl[3].off = 0x02; wl[3].val = (uint8_t)(la >> 16);     wl[3].what = "address 23:16 (low page)";
+      wl[4].off = 0x03; wl[4].val = (uint8_t)(la >> 24);     wl[4].what = "address 31:24 (high page)";
+      wl[5].off = 0x04; wl[5].val = (uint8_t)cm1;            wl[5].what = "count-1 7:0";
+      wl[6].off = 0x05; wl[6].val = (uint8_t)(cm1 >> 8);     wl[6].what = "count-1 15:8";
+      wl[7].off = 0x08; wl[7].val = 0x00;                    wl[7].what = "command";
+      wl[8].off = 0x0B; wl[8].val = (uint8_t)((ch & 3) | 0x08 | 0x40); wl[8].what = "mode (read transfer, single)";
+      ddst_say("#%u hand-arm: GF1 reg 42h = %04X (DMA address)", cyc, (unsigned)(dram >> 4));
+      if (gus_selected_reg_write16_value(h, base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
+      ddst_say("#%u hand-arm: read 41h (card DMA must be off: bit 0 clear)", cyc);
+      if (gus_selected_reg_read8_value(h, base, 0x41, &b41)) { rc = 1; break; }
+      ddst_say("#%u hand-arm:   41h=%02X", cyc, b41);
+      if (b41 & 0x01) {
+        ddst_say("#%u hand-arm: card DMA already enabled: writing 41h = 00 and stopping (nothing written to the DDMA window)", cyc);
+        gus_selected_reg_write8_value(h, base, 0x41, 0x00);
+        rc = 1; break;
+      }
+      ddst_say("#%u hand-arm: select GF1 reg 41h (8343 = 41), as stage 9", cyc);
+      if (port_out8(h, (uint16_t)(base + 0x103), 0x41)) { rc = 1; break; }
+      memset(&is0, 0, sizeof(is0));
+      ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &is0, sizeof(is0), &r);   /* driver counters only */
+      ddst_say("#%u hand-arm: driver IRQ count %u", cyc, is0.IrqCount);
+      if (ddreads) {
+        /* IT8888G p.39: +Fh read = the 8237 single-channel mask register (no
+           side effect); +8h read = the 8237 status register, which on an 8237
+           clears its TC bits 3:0 (nothing else). Channel masked and idle. */
+        ddst_say("#%u hand-arm: read %04X (+F, mask register)", cyc, (unsigned)(db + 0x0F));
+        if (port_in8(h, (uint16_t)(db + 0x0F), &v8)) { rc = 1; break; }
+        ddst_say("#%u hand-arm:   %04X=%02X (bit 0 = this channel masked)", cyc, (unsigned)(db + 0x0F), v8);
+        ddst_say("#%u hand-arm: read %04X (+8, status register; clears the 8237's TC bits)", cyc, (unsigned)(db + 0x08));
+        if (port_in8(h, (uint16_t)(db + 0x08), &v8)) { rc = 1; break; }
+        ddst_say("#%u hand-arm:   %04X=%02X", cyc, (unsigned)(db + 0x08), v8);
+      }
+      for (w = 0; w < 9 && !rc; ++w) {
+        ddst_say("#%u hand-arm: write %u/9: %04X = %02X (%s)", cyc, w + 1, (unsigned)(db + wl[w].off), wl[w].val, wl[w].what);
+        if (port_out8(h, (uint16_t)(db + wl[w].off), wl[w].val)) { ddst_say("#%u hand-arm:   PORT_WRITE refused", cyc); rc = 1; }
+      }
+      if (rc) break;
+      ddst_say("#%u hand-arm: all 9 writes done; master clear again (%04X = 00: masks every channel)", cyc, (unsigned)(db + 0x0D));
+      if (port_out8(h, (uint16_t)(db + 0x0D), 0x00)) { rc = 1; break; }
+      memset(&is1, 0, sizeof(is1));
+      ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &is1, sizeof(is1), &r);
+      ddst_say("#%u hand-arm: driver IRQ count %u -> %u; throw-away IT8888 config read", cyc, is0.IrqCount, is1.IrqCount);
+      memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+      DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+      ddst_say("#%u hand-arm:   config 00h read %08X (all-ones expected: first config after I/O)", cyc, ca.Value);
+      memset(&ca, 0, sizeof(ca)); ca.Offset = 4; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+      DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+      ddst_say("#%u hand-arm:   config 04h read %08X", cyc, ca.Value);
+      if (cyc < s.count) Sleep(s.gap_ms);
+      continue;
+    }
     if (quiet) {
       /* Stage 9: does a transfer hang when NOTHING touches the IT8888 / bus 3
          while it runs?  Every card access is done before the unmask; after

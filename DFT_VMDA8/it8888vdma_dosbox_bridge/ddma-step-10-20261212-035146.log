@@ -1,0 +1,26 @@
+     0.005 ms  ddma-step-test stage 10: arm by hand: stage 9's prep, then ARM's 9 register writes one at a time from user mode; no unmask, no kick
+     9.149 ms  settings: count=1 bytes=8192 gap=1000 ms first poll at 0 ms then every 1 ms, prereads=0, kick=01, ch=1, dram=00100, base=8240; DMA buffer 65536 bytes at 0xff0000; driver IRQ count 0
+    17.543 ms  log: ddma-step-10-20261212-035146.log (flushed before every step; after a freeze the last line is the step that hung)
+    32.198 ms  preflight: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 03:26:07
+    37.305 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg5C=E3008340 cfg60=E4008240 ddma ch1 base=8390 started=1
+    41.866 ms  preflight: OK
+    46.474 ms  setup: GF1 reg 4Ch = 01 (out of reset, DAC and IRQs off), 41h = 00, read 41h
+    70.481 ms  setup: 41h read 00
+    74.948 ms  #1 DMA_WRITE 8192 bytes into the host buffer
+    79.514 ms  #1 PIO: zero DRAM 00100..+15 and the last 16 bytes
+    85.505 ms  #1 hand-arm: GF1 reg 42h = 0010 (DMA address)
+    90.040 ms  #1 hand-arm: read 41h (card DMA must be off: bit 0 clear)
+    94.504 ms  #1 hand-arm:   41h=00
+    98.968 ms  #1 hand-arm: select GF1 reg 41h (8343 = 41), as stage 9
+   103.611 ms  #1 hand-arm: driver IRQ count 0
+   108.193 ms  #1 hand-arm: read 839F (+F, mask register)
+   160.208 ms  #1 hand-arm:   839F=FF (bit 0 = this channel masked)
+   165.083 ms  #1 hand-arm: read 8398 (+8, status register; clears the 8237's TC bits)
+   210.390 ms  #1 hand-arm:   8398=FF
+   214.928 ms  #1 hand-arm: write 1/9: 839D = 00 (master clear)
+   260.439 ms  #1 hand-arm: write 2/9: 8390 = 00 (address 7:0)
+   310.813 ms  #1 hand-arm: write 3/9: 8391 = 00 (address 15:8)
+   360.761 ms  #1 hand-arm: write 4/9: 8392 = FF (address 23:16 (low page))
+   410.937 ms  #1 hand-arm: write 5/9: 8393 = 00 (address 31:24 (high page))
+   460.946 ms  #1 hand-arm: write 6/9: 8394 = FF (count-1 7:0)
+   511.113 ms  #1 hand-arm: write 7/9: 8395 = 1F (count-1 15:8)

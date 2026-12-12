@@ -1,0 +1,169 @@
+     0.008 ms  ddma-step-test stage 3: 10 x 512 bytes (Doom's size), 1 s apart
+    10.741 ms  settings: count=10 bytes=512 gap=1000 ms first poll at 50 ms then every 10 ms, prereads=1, kick=01, ch=1, dram=00100, base=8240; DMA buffer 65536 bytes at 0xff0000; driver IRQ count 0
+    25.797 ms  log: ddma-step-3-20261212-045304.log (flushed before every step; after a freeze the last line is the step that hung)
+    41.718 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 04:50:25
+    51.000 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    55.482 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg5C=E3008340 cfg60=E4008240 ddma ch1 base=8390 started=1
+    59.997 ms  preflight: OK
+    64.667 ms  setup: GF1 reg 4Ch = 01 (out of reset, DAC and IRQs off), 41h = 00, read 41h
+    83.815 ms  setup: 41h read 00
+    88.841 ms  #1 DMA_WRITE 512 bytes into the host buffer
+    93.888 ms  #1 PIO: zero DRAM 00100..+15 and the last 16 bytes
+   100.556 ms  #1 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+   105.617 ms  #1 DDMA_START (unmask: the channel goes live here)
+   110.422 ms  #1 GF1 reg 42h = 0010 (DMA address)
+   115.290 ms  #1 pre-kick reads of 42h and 41h (as the proven kick does)
+   120.668 ms  #1   42h=0010 41h=00
+   125.422 ms  #1 GF1 reg 41h = 01 (kick: the card starts DREQ)
+   130.350 ms  #1 off the bus for 50 ms
+   193.248 ms  #1 poll 1: read 41h
+   198.478 ms  #1 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+   203.365 ms  #1   TC seen 68.1 ms after the kick
+   208.581 ms  #1   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+   213.567 ms  #1 PIO verify: first and last 16 bytes
+   220.786 ms  #1 done: verify OK
+   225.813 ms  #1 gap 1000 ms
+  1243.413 ms  #2 DMA_WRITE 512 bytes into the host buffer
+  1248.844 ms  #2 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  1256.419 ms  #2 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  1261.588 ms  #2 DDMA_START (unmask: the channel goes live here)
+  1266.733 ms  #2 GF1 reg 42h = 0010 (DMA address)
+  1271.853 ms  #2 pre-kick reads of 42h and 41h (as the proven kick does)
+  1277.002 ms  #2   42h=0010 41h=00
+  1282.074 ms  #2 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  1287.229 ms  #2 off the bus for 50 ms
+  1352.842 ms  #2 poll 1: read 41h
+  1358.117 ms  #2 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  1363.002 ms  #2   TC seen 70.9 ms after the kick
+  1367.671 ms  #2   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  1372.657 ms  #2 PIO verify: first and last 16 bytes
+  1380.067 ms  #2 done: verify OK
+  1385.330 ms  #2 gap 1000 ms
+  2404.919 ms  #3 DMA_WRITE 512 bytes into the host buffer
+  2409.375 ms  #3 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  2416.945 ms  #3 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  2422.259 ms  #3 DDMA_START (unmask: the channel goes live here)
+  2427.374 ms  #3 GF1 reg 42h = 0010 (DMA address)
+  2432.455 ms  #3 pre-kick reads of 42h and 41h (as the proven kick does)
+  2437.406 ms  #3   42h=0010 41h=00
+  2445.037 ms  #3 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  2450.136 ms  #3 off the bus for 50 ms
+  2514.682 ms  #3 poll 1: read 41h
+  2523.951 ms  #3 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  2529.148 ms  #3   TC seen 73.8 ms after the kick
+  2534.311 ms  #3   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  2539.345 ms  #3 PIO verify: first and last 16 bytes
+  2547.165 ms  #3 done: verify OK
+  2554.619 ms  #3 gap 1000 ms
+  3562.208 ms  #4 DMA_WRITE 512 bytes into the host buffer
+  3567.649 ms  #4 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  3574.925 ms  #4 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  3581.800 ms  #4 DDMA_START (unmask: the channel goes live here)
+  3590.791 ms  #4 GF1 reg 42h = 0010 (DMA address)
+  3595.743 ms  #4 pre-kick reads of 42h and 41h (as the proven kick does)
+  3602.488 ms  #4   42h=0010 41h=00
+  3612.660 ms  #4 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  3617.763 ms  #4 off the bus for 50 ms
+  3683.679 ms  #4 poll 1: read 41h
+  3688.820 ms  #4 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  3693.911 ms  #4   TC seen 71.1 ms after the kick
+  3699.261 ms  #4   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  3706.921 ms  #4 PIO verify: first and last 16 bytes
+  3714.136 ms  #4 done: verify OK
+  3719.049 ms  #4 gap 1000 ms
+  4734.697 ms  #5 DMA_WRITE 512 bytes into the host buffer
+  4739.940 ms  #5 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  4747.249 ms  #5 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  4752.583 ms  #5 DDMA_START (unmask: the channel goes live here)
+  4759.350 ms  #5 GF1 reg 42h = 0010 (DMA address)
+  4764.414 ms  #5 pre-kick reads of 42h and 41h (as the proven kick does)
+  4769.436 ms  #5   42h=0010 41h=00
+  4774.210 ms  #5 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  4779.039 ms  #5 off the bus for 50 ms
+  4837.485 ms  #5 poll 1: read 41h
+  4842.895 ms  #5 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  4847.810 ms  #5   TC seen 63.9 ms after the kick
+  4852.941 ms  #5   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  4861.007 ms  #5 PIO verify: first and last 16 bytes
+  4868.249 ms  #5 done: verify OK
+  4873.455 ms  #5 gap 1000 ms
+  5891.642 ms  #6 DMA_WRITE 512 bytes into the host buffer
+  5896.899 ms  #6 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  5904.297 ms  #6 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  5909.504 ms  #6 DDMA_START (unmask: the channel goes live here)
+  5916.297 ms  #6 GF1 reg 42h = 0010 (DMA address)
+  5921.409 ms  #6 pre-kick reads of 42h and 41h (as the proven kick does)
+  5926.505 ms  #6   42h=0010 41h=00
+  5931.587 ms  #6 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  5936.790 ms  #6 off the bus for 50 ms
+  6000.978 ms  #6 poll 1: read 41h
+  6005.934 ms  #6 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  6010.880 ms  #6   TC seen 69.1 ms after the kick
+  6016.034 ms  #6   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  6021.150 ms  #6 PIO verify: first and last 16 bytes
+  6029.299 ms  #6 done: verify OK
+  6034.260 ms  #6 gap 1000 ms
+  7042.280 ms  #7 DMA_WRITE 512 bytes into the host buffer
+  7047.434 ms  #7 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  7054.756 ms  #7 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  7060.052 ms  #7 DDMA_START (unmask: the channel goes live here)
+  7066.672 ms  #7 GF1 reg 42h = 0010 (DMA address)
+  7071.949 ms  #7 pre-kick reads of 42h and 41h (as the proven kick does)
+  7077.079 ms  #7   42h=0010 41h=00
+  7082.782 ms  #7 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  7087.950 ms  #7 off the bus for 50 ms
+  7151.636 ms  #7 poll 1: read 41h
+  7156.683 ms  #7 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  7161.854 ms  #7   TC seen 68.7 ms after the kick
+  7166.789 ms  #7   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  7171.896 ms  #7 PIO verify: first and last 16 bytes
+  7179.642 ms  #7 done: verify OK
+  7185.081 ms  #7 gap 1000 ms
+  8205.293 ms  #8 DMA_WRITE 512 bytes into the host buffer
+  8210.751 ms  #8 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  8218.226 ms  #8 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  8223.538 ms  #8 DDMA_START (unmask: the channel goes live here)
+  8229.923 ms  #8 GF1 reg 42h = 0010 (DMA address)
+  8235.218 ms  #8 pre-kick reads of 42h and 41h (as the proven kick does)
+  8240.292 ms  #8   42h=0010 41h=00
+  8245.360 ms  #8 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  8250.822 ms  #8 off the bus for 50 ms
+  8314.655 ms  #8 poll 1: read 41h
+  8319.681 ms  #8 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  8324.627 ms  #8   TC seen 68.9 ms after the kick
+  8329.572 ms  #8   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  8334.451 ms  #8 PIO verify: first and last 16 bytes
+  8341.789 ms  #8 done: verify OK
+  8346.913 ms  #8 gap 1000 ms
+  9359.763 ms  #9 DMA_WRITE 512 bytes into the host buffer
+  9365.068 ms  #9 PIO: zero DRAM 00100..+15 and the last 16 bytes
+  9372.664 ms  #9 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+  9377.811 ms  #9 DDMA_START (unmask: the channel goes live here)
+  9384.365 ms  #9 GF1 reg 42h = 0010 (DMA address)
+  9389.531 ms  #9 pre-kick reads of 42h and 41h (as the proven kick does)
+  9394.791 ms  #9   42h=0010 41h=00
+  9399.942 ms  #9 GF1 reg 41h = 01 (kick: the card starts DREQ)
+  9404.866 ms  #9 off the bus for 50 ms
+  9471.930 ms  #9 poll 1: read 41h
+  9477.149 ms  #9 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+  9482.094 ms  #9   TC seen 72.3 ms after the kick
+  9487.134 ms  #9   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  9492.243 ms  #9 PIO verify: first and last 16 bytes
+  9500.026 ms  #9 done: verify OK
+  9504.940 ms  #9 gap 1000 ms
+ 10519.452 ms  #10 DMA_WRITE 512 bytes into the host buffer
+ 10524.675 ms  #10 PIO: zero DRAM 00100..+15 and the last 16 bytes
+ 10532.008 ms  #10 DDMA_ARM ch1 count 512 (master clear, address/count/command/mode writes, channel stays masked)
+ 10536.917 ms  #10 DDMA_START (unmask: the channel goes live here)
+ 10543.370 ms  #10 GF1 reg 42h = 0010 (DMA address)
+ 10548.505 ms  #10 pre-kick reads of 42h and 41h (as the proven kick does)
+ 10553.776 ms  #10   42h=0010 41h=00
+ 10559.937 ms  #10 GF1 reg 41h = 01 (kick: the card starts DREQ)
+ 10565.202 ms  #10 off the bus for 50 ms
+ 10628.824 ms  #10 poll 1: read 41h
+ 10634.152 ms  #10 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+ 10639.225 ms  #10   TC seen 68.9 ms after the kick
+ 10644.274 ms  #10   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+ 10649.465 ms  #10 PIO verify: first and last 16 bytes
+ 10657.118 ms  #10 done: verify OK
+ 10662.337 ms  end: 10 of 10 cycles ran, 0 verify mismatches, no freeze

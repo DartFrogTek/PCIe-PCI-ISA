@@ -31,6 +31,55 @@ static UCHAR BuildMode(UCHAR channel, UCHAR dir)
   mode |= 0x40; // single transfer as conservative default
   return mode;
 }
+/*
+ * 2026-12-12, two switches (source only; neither proven on hardware yet):
+ *
+ * IT8888_DDMA_CFG_SETTLE: one throw-away config read of the IT8888 (00h) before
+ *   every burst of DDMA-window accesses.  Stage 11 (ddma-step-test) saw the
+ *   window answer in microseconds after config cycles and time out (~50 ms,
+ *   FF) after an ISA I/O cycle; a bus-3 config cycle is known to clear the
+ *   lost-first-config state that an I/O cycle leaves.  Set to 0 to turn off.
+ *
+ * IT8888_DDMA_MASK_FIX: IT8888G datasheet p.39: a write to +Fh goes to the
+ *   8237 single-channel mask register "w/ shifting data bit<0> to bit<2>", so
+ *   bit 0 is the mask bit.  The finish used to write 04h (bit 0 clear), which
+ *   UNMASKS the finished channel until the master clear after it.  1 = write
+ *   01h (mask), 0 = the old 04h.
+ */
+#ifndef IT8888_DDMA_CFG_SETTLE
+#define IT8888_DDMA_CFG_SETTLE 1
+#endif
+#ifndef IT8888_DDMA_MASK_FIX
+#define IT8888_DDMA_MASK_FIX 0
+#endif
+#if IT8888_DDMA_MASK_FIX
+#define IT8888_DDMA_MASK_SET 0x01
+#else
+#define IT8888_DDMA_MASK_SET 0x04
+#endif
+ULONG It8888DdmaFeatures(VOID)
+{
+  return IT8888_FEATURE_CFG_SETTLE
+#if IT8888_DDMA_CFG_SETTLE
+         | IT8888_FEATURE_DDMA_CFG_SETTLE
+#endif
+#if IT8888_DDMA_MASK_FIX
+         | IT8888_FEATURE_DDMA_MASK_FIX
+#endif
+      ;
+}
+/* Callable at <= DISPATCH_LEVEL (the interrupt DPC's auto-finish uses it):
+   BUS_INTERFACE_STANDARD GetBusData may be called at IRQL <= DISPATCH_LEVEL,
+   and It8888Trace is already used from the DPC. */
+static VOID DdmaSettle(PDEVICE_CONTEXT ctx)
+{
+#if IT8888_DDMA_CFG_SETTLE
+  ULONG v = 0;
+  (VOID)It8888PciReadRaw(ctx, 0x00, 4, &v);
+#else
+  UNREFERENCED_PARAMETER(ctx);
+#endif
+}
 static NTSTATUS WriteDdma8(PDEVICE_CONTEXT ctx, USHORT base, UCHAR off,
                            UCHAR val)
 {
@@ -164,6 +213,7 @@ NTSTATUS It8888DdmaArm(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REQUEST req, PIT8888_DD
 
     WdfWaitLockAcquire(ctx->HwLock, NULL);
 
+    DdmaSettle(ctx);
     if (req->Flags & IT8888_DDMA_FLAG_MASTER_CLEAR)
         TRY_DDMA(WriteDdma8(ctx, base, IT8888_DDMA_REG_MASTERCLR, 0x00));
 
@@ -220,6 +270,7 @@ NTSTATUS It8888DdmaStart(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
         goto out_unlock;
     }
 
+    DdmaSettle(ctx);
     st = WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASK, 0x00);
     if (!NT_SUCCESS(st)) {
         ctx->Ddma.ErrorCount++;
@@ -254,7 +305,8 @@ out_unlock:
 VOID It8888DdmaFinishRaw(PDEVICE_CONTEXT ctx)
 {
     if (ctx->Ddma.Base != 0) {
-        (VOID)WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASK, 0x04);      /* mask this channel */
+        DdmaSettle(ctx);
+        (VOID)WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASK, IT8888_DDMA_MASK_SET); /* mask this channel (see IT8888_DDMA_MASK_FIX) */
         (VOID)WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASTERCLR, 0x00); /* clear state/flip-flop */
     }
     ctx->Ddma.Armed = 0;
@@ -339,6 +391,7 @@ NTSTATUS It8888DdmaPoll(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
 
     /* Not armed: a single +08 status read is harmless and useful after finish. */
     if (ctx->Ddma.Base != 0) {
+        DdmaSettle(ctx);
         st = ReadDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_COMMAND, &s);
         if (NT_SUCCESS(st)) {
             ctx->Ddma.StatusReg = s;
@@ -356,14 +409,17 @@ NTSTATUS It8888DdmaPoll(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
 
 VOID It8888DdmaClear(PDEVICE_CONTEXT ctx)
 {
-  if (ctx->Ddma.Base)
+  if (ctx->Ddma.Base) {
+    DdmaSettle(ctx);
     WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASTERCLR, 0x00);
+  }
   RtlZeroMemory(&ctx->Ddma, sizeof(ctx->Ddma));
   It8888Trace(ctx, IT8888_TRACE_DDMA, 0xFFFF0001, 0, 0);
 }
 
 NTSTATUS It8888PanicReset(PDEVICE_CONTEXT ctx)
 {
+  DdmaSettle(ctx);
   for (int i = 0; i < 8; i++)
     if (ctx->DdmaBase[i])
       WriteDdma8(ctx, ctx->DdmaBase[i], IT8888_DDMA_REG_MASTERCLR, 0x00);
@@ -389,6 +445,7 @@ NTSTATUS It8888DdmaRead8Raw(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REG8 op)
 
     UCHAR value = 0;
     WdfWaitLockAcquire(ctx->HwLock, NULL);
+    DdmaSettle(ctx);
     st = ReadDdma8(ctx, base, op->Offset, &value);
     WdfWaitLockRelease(ctx->HwLock);
 
@@ -414,6 +471,7 @@ NTSTATUS It8888DdmaWrite8Raw(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REG8 op)
         return st;
 
     WdfWaitLockAcquire(ctx->HwLock, NULL);
+    DdmaSettle(ctx);
     st = WriteDdma8(ctx, base, op->Offset, op->Value);
     WdfWaitLockRelease(ctx->HwLock);
 
@@ -448,6 +506,7 @@ NTSTATUS It8888DdmaProbe(PDEVICE_CONTEXT ctx, PIT8888_DDMA_PROBE probe)
     probe->Count = count;
 
     WdfWaitLockAcquire(ctx->HwLock, NULL);
+    DdmaSettle(ctx);
     for (UCHAR i = 0; i < count; ++i) {
         UCHAR v = 0;
         st = ReadDdma8(ctx, base, i, &v);

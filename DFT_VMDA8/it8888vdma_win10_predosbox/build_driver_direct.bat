@@ -43,6 +43,8 @@ set DEF=/D_AMD64_ /DAMD64 /D_WIN64 /DWIN64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_W
 set CFLAGS=/nologo /c /Zi /W3 /WX- /kernel /GS /Gz /GR- /EHs-c- /Oi /Oy- /Fo"%OBJDIR%\\" /Fd"%OBJDIR%\it8888vdma.pdb" %INC% %DEF%
 
 break > "%LOG%"
+rem A compiler PDB left by an interrupted build makes cl fail with C1033: start a fresh one.
+if exist "%OBJDIR%\it8888vdma.pdb" del /f /q "%OBJDIR%\it8888vdma.pdb"
 for %%F in (driver.c device.c queue.c it8888_pci.c it8888_io.c it8888_dma.c vdma8237.c ddma.c trace.c) do (
   echo cl %%F
   echo ==== cl %%F ====>>"%LOG%"

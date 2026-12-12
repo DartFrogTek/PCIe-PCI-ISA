@@ -310,3 +310,255 @@ for 3 x the transfer time at 50 KB/s (491 ms for 8 KB, at least 300 ms,
 the PIO verify. It logs the driver's IRQ count before and after the window.
 Against the theory: 3 of the 4 hangs with a known place (lock1, lock2,
 stage 1) were inside the arm, before the card's DMA was started.
+
+## Stage 9 result (2026-12-12 03:24): froze inside a masked ARM
+
+Log `ddma-step-9-20261212-032437.log`, boot of 02:05. `aspm show` just before
+it showed root-port ASPM off (0000). The preflight passed: cmd/status
+02800007, cfg40-54 = init values, 5C=E3008340, 60=E4008240, cached ch1 base
+8390. Then: 4Ch=01, 41h=00, read 41h = 00, DMA_WRITE, PIO zeroing, 42h=0010,
+read 41h = 00, 8343=41. The last line was `DDMA_ARM ch1 count 8192 (master
+clear, address/count/command/mode; channel stays masked)`, and the PC froze.
+
+- The card's DMA was off (41h=00 just before), and the channel was never
+  unmasked. There was no transfer, so no CPU access could overlap one: the
+  overlap theory is refuted for this hang. ASPM was off, so the ASPM theory is
+  refuted too.
+- The smallest operation that hung: ARM's register writes to the DDMA window
+  with the channel masked.
+- Today's 02:51 Doom run used PIO uploads (the default), so this ARM was very
+  likely the first DDMA access of this boot. That makes it like stage 1 on
+  Dec 11 (also the first ARM of its boot) and probably like Run C.
+
+### Which ports did ARM write? (code read)
+
+- The driver never reads the DDMA base from config while arming. It caches
+  `DdmaBase[]` and refreshes it only at driver start, in `init`, and after a
+  config write to 40h-4Ch. ARM, START, FINISH and GET_INFO only use the cache.
+- The preflight printed the cached base (8390) about 60 ms before ARM. Nothing
+  between them can change it: port I/O, DMA_WRITE and IRQ_STATUS don't refresh
+  it, and with NO_CFG_INIT ARM doesn't run `init`.
+- So ARM wrote 839D=00 (master clear), 8390=00, 8391=00, 8392=FF, 8393=00,
+  8394=FF, 8395=1F (count-1 = 1FFF), 8398=00 (command), 839B=49 (mode). It
+  made no config access first.
+- Even a bad base couldn't send a write elsewhere. All-ones would give FFF0,
+  and the port allowlist (8000-8FFF, ISA sound ranges) refuses FFFx with
+  ACCESS_DENIED. A base of 0 makes ARM return CONFIGURATION_ERROR.
+- The same holds for the tone test, the bridge and Dec 1. The lost first
+  config cycle after I/O cannot have mis-aimed any DDMA write.
+
+### What came before ARM: passing vs freezing runs
+
+| run | first ARM of the process / boot? | just before ARM |
+| --- | --- | --- |
+| Dec 1 tone tests, ddma_diag, stream | yes, passed | DMA_WRITE, 64 DRAM PIO writes, ARM (MC+UNMASK), back to back |
+| Dec 11 Run B (tone test) | yes, passed (froze later, in the finish) | same as Dec 1 |
+| lock1 #17, lock2 #2 (bridge) | no: the 17th / 2nd | the previous upload's FINISH (mask/MC writes, 04h retry read, 54h read+write), DMA_WRITE, ARM |
+| Dec 11 stage 1 | yes, froze | **4Ch=01 (GF1 out of reset)**, 41h=00, read 41h, DMA_WRITE, 32 DRAM PIO writes, about 5 ms log gaps, ARM (MC+UNMASK) |
+| Dec 12 stage 9 | yes, froze | **4Ch=01**, 41h=00, read 41h, DMA_WRITE, PIO, 42h, read 41h, 8343=41, about 5 ms gaps, ARM (MC, masked) |
+| Dec 11 Run C | unknown (nothing printed) | cfgwrite 54h=0C003F3F, then the tone test |
+
+The only card-side difference between the two frozen first ARMs and the
+passing tone tests: the step test takes the GF1 out of reset (4Ch 00 -> 01;
+DOSBox-X leaves it in reset on exit) 30-60 ms before ARM. The tone test never
+writes 4Ch. Whether that matters to the PicoGUS's DRQ or IOCHRDY lines is a
+guess. The config cycles in the preflight cannot matter, because the base is
+cached.
+
+### A driver bug found on the way (IT8888G p.39)
+
+`+Fh` write = the 8237 single-channel mask register, "w/ shifting data bit<0>
+to bit<2>". So bit 0 is the mask bit. The finish code (`FinishRaw` and the
+DPC auto-finish) writes 04h "to mask". Bit 0 of 04h is clear, so that write
+UNMASKS the channel. The master clear right after it masks everything again,
+but between the two writes a just-finished channel is enabled. Writing 01h
+would mask it. This happens only after a transfer, so it cannot explain the
+first-ARM freezes. It could matter for Run B (froze inside the finish) and
+for lock1/lock2 (froze at the ARM right after a finish).
+
+### Stage 10 (code only)
+
+`ddma-step-test 10` does stage 9's prep. Then, by default, it reads 839F (mask
+register, no side effect) and 8398 (status register: on an 8237 this clears
+the TC bits, nothing else). Then it does ARM's 9 writes in the driver's order
+with single PORT_WRITE calls (the allowlist passes 8380-83FF), flushing the
+log before each. The last line names the write that hung. The driver isn't
+told anything is armed, so its DPC can't touch the window. It never unmasks
+or kicks. It ends with another master clear and two raw config reads.
+`reads=0` skips the two reads. The writes are about 5 ms apart instead of
+back to back, so a pass also says something about timing.
+
+## Stage 10 result (2026-12-12 03:51): every DDMA-window access takes about 50 ms
+
+Log `ddma-step-10-20261212-035146.log`, boot of 03:26. The preflight passed
+with the same values as before, and the GUS PIO prep ran at normal speed.
+Then:
+
+- read 839F took 52 ms and gave FF; read 8398 took 45 ms and gave FF;
+- writes 1-6 (839D, 8390-8394) took about 50 ms each;
+- the last line is write 7/9, `8395 = 1F`: the 9th access to the window
+  never returned.
+
+So in this state the IT8888 doesn't complete DDMA-window cycles at all.
+Something gives up after about 50 ms. Both candidates are 50 ms: the root
+port's completion timeout (DCTL2 default range, up to 50 ms) and the IT8893's
+TLCR 5:0 "Max Completion Time Out Value", 32h = 50 ms. After 8 such
+accesses the path jams.
+
+- In the flows that worked, the window answered in microseconds. lock2: TC
+  to "finished" took 25 us, and that finish includes two window writes plus
+  config cycles. ARM + START (10 writes) didn't move the emulator clock off
+  1546.893 ms. lock1 ran full cycles 3-7 ms apart.
+- No read of the window has ever returned a non-FF value on record. Dec 1
+  only recorded the post-TC `ff ff ff ff ff` followed by a freeze: the same
+  pattern as today.
+- DRQ1 can't be floating high. The ISA8888 board pulls every DRQ line
+  (0-3, 5-7) down through RN1, a 4.7k network with its common pin on GND.
+  The PicoGUS firmware drives DRQ (GPIO 22, PIO state machine) actively low
+  when idle. It raises DRQ only per byte once the GUS DMA has been started
+  by 41h bit 0. A 4Ch write with bit 0 = 1 does nothing to DMA or DRQ.
+  - This also means the Dec 1 channel-0 freeze wasn't a floating DRQ0.
+- IT8888G p.16: while DDMA occupies the ISA bus, the slave retries *all*
+  of the IT8888's PCI cycles. The GUS PIO ran normally up to 5 ms before
+  the first window read, so "the DDMA engine is busy on ISA" doesn't fit.
+- None of the unexpected reboots left a bugcheck code or a WHEA-Logger
+  record in the System log, so the event log has nothing to add.
+
+### Stage 11: window probe bisect (code only)
+
+A probe is one read of 839F (ch1 +Fh, the 8237 mask register; no side
+effect per IT8888G p.39), timed with QPC at time-critical thread priority.
+Alive means under 1 ms. At the first probe that is not alive, the tool stops:
+no further window access, the step before it is named, the config reads
+00h (throw-away), 04h and 54h are logged, then it exits with code 3. A run
+never makes more than one slow probe.
+
+- `ddma-step-test 11 setup`: fresh boot, before any setup script. The tool
+  runs the script's setup itself, in the same order and with the same
+  values, probing after each step from `init` on. It refuses if cfg40
+  already holds init's value (a second init froze the PC) or if the driver
+  was reinstalled this boot. Each probe is an I/O cycle, so every later
+  bus-3 config step starts with a throw-away config read. If every probe is
+  alive, it writes dev_gus_doom.ps1's boot marker
+  (`%TEMP%\isa8888-setup-boot.txt`), so the script skips its setup.
+- `ddma-step-test 11 prep`: after setup. One probe, then each step-test prep
+  step and a few bridge-like steps, with a probe after each.
+- `ddma-step-test 11 doom`: the same as prep, run right after a
+  dev_gus_doom session.
+
+### Stage 11 setup result (2026-12-12 04:15, boot of 03:52)
+
+Log `tools/it8888ctl/ddma-step-11-setup-20261212-041542.log`:
+
+- The probe of 839F was alive (8-23 us) after init and after every config
+  step: bridge-iowin 0 28 3, bridge-iowin 3 0 0, cfg5C, cfg60. It read FF
+  right after init, then 0F after the root port's window was set.
+- The first GUS port access, `in 0x8246`, read 00 at normal speed. The next
+  probe took 42 ms and read FF.
+- The three raw config reads that followed (00h, 04h, 54h) each took about
+  50 ms and returned FFFFFFFF. The whole IT8888 stopped answering, config
+  included. In the first-read tests, by contrast, only one config read after
+  I/O was lost, and it was lost quickly.
+- Working guess, unproven: a window access, then a GUS (ISA) port read, then
+  a window access jams the IT8888. Stage 10 also had GUS reads before its
+  first window access. The passing tone test did only GUS writes before
+  arming. start_isa8888.ps1 (Dec 1) does no port read in its setup;
+  dev_gus_doom.ps1 does (`in 0x8246`) since 2026-12-11.
+
+### Stage 12 and the driver workaround (code only, 2026-12-12)
+
+Hypothesis (coordinator): after an ISA I/O cycle, a DDMA-window access is
+retried forever unless a bus-3 config cycle comes first. Every alive probe in
+stage 11 followed config cycles; the dead one followed `in 8246`.
+
+- `ddma-step-test 12`: fresh boot. It does the setup like `11 setup`, with
+  `aspm off` first. Then:
+  - Part A: A1-A10, three rounds. Each trial is a GUS stimulus, a wait, a
+    throw-away config read (3:0.0, two reads, or empty slot 3:15.0), then
+    a probe.
+  - Part B: a gap sweep with no config read: [read 8246, d us, read 839F]
+    in one PORT_BATCH for d = 0, 20, 50, 100, 200, 500, then 1 ms and 5 ms
+    outside a batch.
+  - A11 last: a config read of the IT8893 (2:0.0) instead of bus 3.
+
+  It stops at the first slow window access. It writes the boot marker only
+  if everything stayed alive.
+- Driver source (not installed): `DdmaSettle()` in ddma.c makes one
+  throw-away IT8888 config read before every DDMA-window burst: ARM, START,
+  FinishRaw (which the DPC auto-finish uses), poll, clear, panic-reset,
+  R8/W8 and probe. Switch: `IT8888_DDMA_CFG_SETTLE`.
+- The finish mask write is now 01h instead of 04h (datasheet p.39). Switch:
+  `IT8888_DDMA_MASK_FIX`. Both are on by default and neither is proven on
+  hardware.
+
+### Stage 12 result (2026-12-12 04:26, boot of 04:25): the config read keeps the window alive
+
+Log `tools/it8888ctl/ddma-step-12-20261212-042656.log`:
+
+- All setup probes were alive (6.6-8.0 us).
+- Part A: all 30 probes were alive (8-33 us). Every kind of GUS access was
+  tested: reads, writes, 16-bit, 32-bit, a batch of 100, waits from 0 ms to
+  1 s. Each was followed by one throw-away config read, either of 3:0.0 or
+  of the empty slot 3:15.0. That first config read after the I/O always
+  read FFFFFFFF, after writes too (A3, A5, A6, A7). In A9 the second read
+  returned 88881283.
+- Part B, first trial: read 8246 and read 839F back to back in one batch
+  (0 us, in the kernel, no config read between). The batch took 50.08 ms
+  and 839F read FF: dead. Then config 00h, 04h and 54h each took 50 ms and
+  read FFFFFFFF. So a short gap does not escape.
+- The rule so far: after an ISA I/O cycle, the first bus-3 config cycle is
+  dropped and clears the state. A DDMA-window access made in that state
+  never completes, the request times out at about 50 ms, and the IT8888
+  stops answering config as well. Proven after GUS reads; untested after
+  GUS writes. A3's config read was lost after a write, so the state is
+  there.
+- This explains the earlier hangs. Each failing flow had a GUS read with no
+  config cycle between it and the next window access:
+  - stage 1, 9, 10: the 41h read in setup and prep;
+  - Run B: the finish right after the 41h TC read;
+  - Dec 1: the window reads after the TC read;
+  - lock2 #2: Doom's status reads between the finish and the arm.
+
+  The tone test's ARM came after GUS writes only.
+- So the fix is `DdmaSettle()` in ddma.c (`IT8888_DDMA_CFG_SETTLE`): one
+  config read before every DDMA-window burst.
+
+### Does history fit the rule? (source check, 2026-12-12)
+
+Not fully. No working flow had a bus-3 config cycle between its last GUS
+read and the next window burst:
+
+- Tone test: after TC, `gus_wait_dma_tc` reads 41h and then calls
+  DDMA_FINISH. FinishRaw does its window writes before any config access.
+  Before ARM it only does DMA_WRITE and GUS writes.
+- Bridge backend: calls GET_INFO once at open. After that it calls ARM,
+  START and FINISH directly, with nothing between them and the guest's
+  GUS I/O or the 41h TC read.
+
+So window WRITES right after a GUS read worked many times: 17 bridge
+finishes, about 15 bridge arms, and the Dec 1 finishes. The deterministic
+failure in stage 12 is a window READ after a GUS read. Window writes after
+reads also died, though: stage 1 and stage 9 ARM, lock arm #17 and #2, and
+the Run B finish. Either writes fail only sometimes, or some other factor
+matters that I can't see, for example whether a DMA transfer has run since
+the read. The driver settle covers both cases.
+
+Driver (source, compile-checked): `IT8888_DDMA_CFG_SETTLE` is on and
+`IT8888_DDMA_MASK_FIX` is off by default. The new `IOCTL_IT8888_GET_FEATURES`
+reports which are on, and every step-test preflight prints it.
+
+### First run with the settle driver (2026-12-12 04:52, installed 04:49, boot 04:50)
+
+Driver features 00000003: settle on, finish mask still 04h. `ddma-step-test 1`
+(log ddma-step-1-20261212-045209.log) passed. Setup, the 41h read, ARM and
+START all came straight after GUS reads, and the window answered. TC came at
+71.3 ms. The finish read cfg04=02800007 with no retries, and the verify was
+OK. On the old driver this exact flow froze 2 of 2 times (stage 1 on Dec 11,
+stage 9 today). Next are stage 2 (5 x 8 KB) and stages 3-8.
+
+Stages 2-8 on the same boot (04:52-04:56) all passed: 386 transfers, 386
+verifies OK, 0 mismatches, no freeze. Every finish read cfg04=02800007,
+retries=0, cfg54=8C003F3F. TC came 15-80 ms after the kick. That covered
+5 x 8 KB, Doom-size 512-byte transfers at 1 s, 100 ms and 10 ms gaps,
+bridge-style 1 ms polling, and the bridge's 81 kick with no pre-kick reads
+(stages 7-8, 250 cycles).

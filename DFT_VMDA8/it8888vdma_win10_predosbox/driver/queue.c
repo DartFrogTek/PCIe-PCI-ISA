@@ -100,6 +100,13 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
       status = It8888PortWrite(ctx, in->Port, in->Width, in->Value);
       break;
     }
+    case IOCTL_IT8888_GET_FEATURES:
+    {
+      GET_OUT(ULONG, f);
+      *f = It8888DdmaFeatures();
+      COMPLETE(sizeof(*f));
+      break;
+    }
     case IOCTL_IT8888_PORT_BATCH:
     {
       /* METHOD_BUFFERED: in and out share one system buffer. */

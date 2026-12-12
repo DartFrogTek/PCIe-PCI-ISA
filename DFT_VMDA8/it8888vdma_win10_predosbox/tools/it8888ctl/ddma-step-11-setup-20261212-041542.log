@@ -1,0 +1,31 @@
+     0.003 ms  ddma-step-test 11 setup: window probe bisect (one read of 839F after each step; stop at the first one that is not < 1 ms)
+    10.718 ms  log: ddma-step-11-setup-20261212-041542.log (flushed before every step)
+    17.457 ms  preflight: driver installed 2026-12-11 09:25:26, this boot started 2026-12-12 03:52:38
+    26.663 ms  preflight: cfg40=00000000 (00000000 = setup not run yet this boot)
+    33.044 ms  note: before init the DDMA channels are disabled, so the first probe comes after init. Each probe is an I/O cycle,
+    44.894 ms        so each later bus-3 config step starts with a throw-away config read (the lost-first-config rule).
+    50.146 ms  step: init (the setup script's first step)
+    55.044 ms  probe after: init (the setup script's first step) -> read 839F
+    59.541 ms    839F=FF in 8.0 us: alive
+    64.321 ms  step: bridge-iowin 0 28 3 0x8000 0x8fff (root port)
+    69.828 ms  probe after: bridge-iowin 0 28 3 0x8000 0x8fff (root port) -> read 839F
+    74.719 ms    839F=0F in 22.9 us: alive
+    79.485 ms  step: bridge-iowin 3 0 0 0x8000 0x8fff (IT8888 cfg04 and reserved offsets)
+    85.120 ms  probe after: bridge-iowin 3 0 0 0x8000 0x8fff (IT8888 cfg04 and reserved offsets) -> read 839F
+    89.967 ms    839F=0F in 10.2 us: alive
+    94.710 ms  step: cfgwrite 0x5C 4 0xe3008340
+    99.537 ms  probe after: cfgwrite 0x5C 4 0xe3008340 -> read 839F
+   104.292 ms    839F=0F in 14.4 us: alive
+   109.036 ms  step: cfgwrite 0x60 4 0xe4008240
+   114.031 ms  probe after: cfgwrite 0x60 4 0xe4008240 -> read 839F
+   118.470 ms    839F=0F in 14.3 us: alive
+   123.182 ms  step: in 0x8246 1 (first I/O to the GUS)
+   127.824 ms    8246=00
+   138.240 ms  probe after: in 0x8246 1 (first I/O to the GUS) -> read 839F
+   184.840 ms    839F=FF in 42106.6 us: DEAD (timed out)
+   189.049 ms  STOP: the window stopped answering after: in 0x8246 1 (first I/O to the GUS). No further DDMA-window access in this run.
+   234.892 ms    config 00h = FFFFFFFF (throw-away: the first config after I/O reads all-ones)
+   285.155 ms    config 04h = FFFFFFFF
+   335.158 ms    config 54h = FFFFFFFF (bit 6 retry overflow, bit 14 discard overflow)
+   340.390 ms  Reboot before any DDMA. Do not run anything that touches the DDMA window on this boot.
+   344.439 ms  exit 3 (stopped at a slow probe)

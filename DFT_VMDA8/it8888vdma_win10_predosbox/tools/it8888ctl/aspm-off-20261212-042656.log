@@ -1,0 +1,8 @@
+     0.000 ms  aspm off 0:28.3 2026-12-12 04:26:56
+    11.200 ms  8086:8C16 PCIe cap @40, port type 4 (root port)
+    17.575 ms  link cap 04324C12: port 4, max x1 gen2, ASPM support 3, L0s exit 512ns-1us, L1 exit 8-16us
+    27.294 ms  link control @50 = 0003: ASPM=3 (L0s+L1), common clock=0; link status 7011: x1 gen1
+    33.698 ms  writing link control 0003 -> 0000 (only bits 1:0 differ)
+    43.177 ms  read back 0000: ASPM=0 (took)
+    49.405 ms  to undo: it8888ctl aspm restore 3
+    58.810 ms  log aspm-off-20261212-042656.log

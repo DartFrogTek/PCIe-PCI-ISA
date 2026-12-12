@@ -242,6 +242,15 @@ typedef struct IT8888_INFO
    config access, because the first config cycle after I/O is lost; older
    drivers ignore this byte).  For diagnostics only. */
 #define IT8888_CFG_FLAG_RAW 0x01u
+
+/* IOCTL_IT8888_GET_FEATURES (added 2026-12-12): out = one uint32_t of
+   IT8888_FEATURE_* bits, so a tool can tell which driver build is loaded.
+   Older drivers fail it (ERROR_INVALID_FUNCTION): none of these. */
+#define IOCTL_IT8888_GET_FEATURES \
+  IT8888_IOCTL(0x890, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_FEATURE_CFG_SETTLE      0x00000001u /* It8888PciRead/Write do a throw-away config read first */
+#define IT8888_FEATURE_DDMA_CFG_SETTLE 0x00000002u /* a throw-away config read before every DDMA-window burst */
+#define IT8888_FEATURE_DDMA_MASK_FIX   0x00000004u /* finish masks with +F = 01h (else the old 04h) */
 typedef struct IT8888_CFG_ACCESS
 {
   uint16_t Offset;

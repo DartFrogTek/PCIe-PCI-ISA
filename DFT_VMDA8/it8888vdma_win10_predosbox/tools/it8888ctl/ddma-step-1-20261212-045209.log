@@ -1,0 +1,25 @@
+     0.018 ms  ddma-step-test stage 1: one 8 KB transfer, as gus-ddma-tone-test
+    10.653 ms  settings: count=1 bytes=8192 gap=0 ms first poll at 50 ms then every 10 ms, prereads=1, kick=01, ch=1, dram=00100, base=8240; DMA buffer 65536 bytes at 0xff0000; driver IRQ count 0
+    20.553 ms  log: ddma-step-1-20261212-045209.log (flushed before every step; after a freeze the last line is the step that hung)
+    27.468 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 04:50:25
+    37.069 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    42.047 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg5C=E3008340 cfg60=E4008240 ddma ch1 base=8390 started=1
+    46.587 ms  preflight: OK
+    51.235 ms  setup: GF1 reg 4Ch = 01 (out of reset, DAC and IRQs off), 41h = 00, read 41h
+    71.423 ms  setup: 41h read 00
+    75.766 ms  #1 DMA_WRITE 8192 bytes into the host buffer
+    80.384 ms  #1 PIO: zero DRAM 00100..+15 and the last 16 bytes
+    86.079 ms  #1 DDMA_ARM ch1 count 8192 (master clear, address/count/command/mode writes, channel stays masked)
+    90.563 ms  #1 DDMA_START (unmask: the channel goes live here)
+    96.830 ms  #1 GF1 reg 42h = 0010 (DMA address)
+   101.265 ms  #1 pre-kick reads of 42h and 41h (as the proven kick does)
+   105.767 ms  #1   42h=0010 41h=00
+   110.196 ms  #1 GF1 reg 41h = 01 (kick: the card starts DREQ)
+   114.709 ms  #1 off the bus for 50 ms
+   180.828 ms  #1 poll 1: read 41h
+   185.999 ms  #1 TC (41h=40, 1 polls); DDMA_FINISH (mask, master clear, config read)
+   191.253 ms  #1   TC seen 71.3 ms after the kick
+   196.678 ms  #1   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+   202.957 ms  #1 PIO verify: first and last 16 bytes
+   210.564 ms  #1 done: verify OK
+   215.772 ms  end: 1 of 1 cycles ran, 0 verify mismatches, no freeze
