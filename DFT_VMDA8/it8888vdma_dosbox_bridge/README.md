@@ -27,7 +27,9 @@ in 95.2 s real (96% speed), 7,811 uploads, 6.7 ms and 873 port writes per
 
 **GUS uploads by DDMA: working (2026-12-12).** Doom ran at 96% speed with
 clean sound: 5,178 DDMA uploads, no timeouts, no fallbacks
-(`dev_gus_doom.ps1 -Upload ddma -MaxUploads 0`, settle driver). After any ISA
+(`dev_gus_doom.ps1 -Upload ddma -MaxUploads 0`, settle driver). Since then
+DDMA is the default (`gus upload = ddma`, `dev_gus_doom.ps1` with no options),
+and PIO is the automatic fallback. After any ISA
 I/O cycle, the IT8888's DDMA window answers again only once a bus-3 config cycle
 has run. A window access before that hangs the PC (`ddma-step-test 12`,
 2026-12-12). The driver now does one throw-away config read before every
@@ -154,8 +156,9 @@ traces/logs, and copies a report to the clipboard (also
 `isa8888-test\last-report.txt`): uploads, time per upload, emulated vs real
 seconds and the speed percentage. Switches: `-NoPioWord` (byte DRAM address
 writes instead of the default 16-bit ones), `-Silence` (only quiet the card: stop all voices,
-GF1 reset), `-NoDoom`, `-SkipSetup`, `-DryRun`, `-Upload ddma` (needs the
-settle driver; stops after 8 uploads unless `-MaxUploads` says otherwise).
+GF1 reset), `-NoDoom`, `-SkipSetup`, `-DryRun`, `-App duke3d` / `-App rott` (Apogee shareware games that stream sound by GUS DMA; see `DDMA_LOCK_INVESTIGATION.md`), `-Upload pio` (never arm
+DMA; the default `ddma` falls back to PIO by itself), `-MaxUploads N` (stop
+uploading after N; default no limit).
 
 By hand:
 
@@ -212,7 +215,7 @@ next arm. Traces: `isa8888-test\trace-lock1.txt`, `trace-lock2.txt`.
 `dma`, `ports`, `alias` (default `8000`), `status poll ms` (default 2; 1
 starved DOSBox-X with `cycles=max`), `trace file` (every bridge message,
 committed to disk line by line so it survives a hard freeze, except the
-per-upload lines). GUS: `gus upload` (`pio`/`ddma`), `gus pio word` (on), `gus pio dword` (on),
+per-upload lines). GUS: `gus upload` (`ddma` default, `pio`), `gus pio word` (on), `gus pio dword` (on),
 `gus pass latches` (off), `gus dma max uploads` (0 = no limit),
 `gus reg write gap us` (50, confirmed drone-free in a Doom music run; 100 is the fallback via -RegGap 100: after the game writes a voice register 00h-0Dh,
 its next GF1 register write waits until this much real time has passed; the
@@ -328,3 +331,15 @@ wrap inside the 64 KB page; SB single cycle; 8 seconds of SB auto-init with a
 game-style refill after every IRQ), IRQ counts and timing, the 8237 shadow,
 the `ports` syntax including `:realport`, the refusal of ranges that land on
 8380h-83FFh, and the safety rules above.
+
+## When DDMA falls back to PIO
+
+The report then shows `uploads by PIO` on the `ISA8888: gus card at ...` line,
+plus one of these:
+- `gus upload = ddma refused: this it8888vdma does not report DDMA config
+  settle`: an older driver. Install the current one.
+- `GUS DMA uploads stopped (<reason>): PIO uploads from now on.`: an upload
+  failed. The stats line shows `N fallbacks to PIO` and, for no TC,
+  `N without TC`.
+- `Using PIO uploads on this boot: no DDMA after a reinstall until a reboot`:
+  the driver was reinstalled after this boot started (dev_gus_doom.ps1).

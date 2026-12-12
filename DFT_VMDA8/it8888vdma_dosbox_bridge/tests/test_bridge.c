@@ -68,6 +68,8 @@ typedef struct sim {
 
   /* GF1 */
   uint8_t g_reg, g_ctrl, g_tc, g_irqstat;
+  uint8_t g_vsel, g_vctrl[32];
+  uint32_t g_vpos[32];  /* voice position (20-bit DRAM address) for 8A/8B reads */
   int g_dma_active;
   uint64_t g_last;
   uint8_t dram[65536];
@@ -192,6 +194,12 @@ static int b_port_read(void *c, uint16_t port, uint8_t *val) {
         s->tc_seen_unfinished = 1;
       s->g_tc = 0;
       s->g_irqstat &= 0x7F;
+    } else if ((p == 0x344 || p == 0x345) && (s->g_reg == 0x8A || s->g_reg == 0x8B)) {
+      uint32_t a = s->g_vpos[s->g_vsel & 31];
+      uint16_t w = s->g_reg == 0x8A ? (uint16_t)((a >> 7) & 0x1FFFu) : (uint16_t)((a & 0x7Fu) << 9);
+      *val = p == 0x344 ? (uint8_t)w : (uint8_t)(w >> 8);
+    } else if (p == 0x345 && s->g_reg == 0x80) {
+      *val = s->g_vctrl[s->g_vsel & 31];
     } else if (p == 0x347) {
       *val = s->gdram[(((uint32_t)(s->g_r44 >> 8) << 16) | s->g_r43) & 0xFFFFFu];
     } else {
@@ -257,6 +265,10 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
       s->g_stops++;
     if (p == 0x347)
       s->gdram[(((uint32_t)(s->g_r44 >> 8) << 16) | s->g_r43) & 0xFFFFFu] = val;
+    if (p == 0x342)
+      s->g_vsel = val;
+    if (p == 0x345 && s->g_reg == 0x00)
+      s->g_vctrl[s->g_vsel & 31] = val;
     if (p == 0x343)
       s->g_reg = val;
     else if (p == 0x345 && s->g_reg == 0x41) {
@@ -413,6 +425,7 @@ static int make_noskip, make_verify;
 static int make_batch;            /* backend has port_batch */
 static int make_batch_off;        /* gus batch = off */
 static uint32_t make_gap;
+static uint32_t make_watch;
 
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config cfg;
@@ -433,6 +446,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   cfg.gus_pio_noskip = make_noskip;
   cfg.gus_batch_off = make_batch_off;
   cfg.gus_reg_gap_us = make_gap;
+  cfg.gus_watch_ms = make_watch;
   cfg.gus_pio_verify = make_verify;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
@@ -1068,6 +1082,122 @@ static void test_gus_music_mix(void) {
   free(s);
 }
 /* Voice register writes are kept apart in real time; nothing else waits. */
+static void test_gus_dram_check(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  uint8_t v;
+  printf("GUS DRAM read check\n");
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  isa8888_io_write(br, 0x343, 0x44);  /* DRAM address bits 16-19 */
+  isa8888_io_write(br, 0x345, 0x04);
+  isa8888_io_write(br, 0x343, 0x43);  /* bits 0-15 */
+  isa8888_io_write(br, 0x344, 0x10);
+  isa8888_io_write(br, 0x345, 0x00);
+  isa8888_io_write(br, 0x347, 0x55);  /* poke 40010 */
+  v = isa8888_io_read(br, 0x347);
+  isa8888_get_stats(br, &st);
+  CHECK(v == 0x55 && st.dram_pokes == 1 && st.dram_reads == 1 && st.dram_reads_known == 1 &&
+        st.dram_read_mismatches == 0, "a peek of a poked byte matches");
+  s->gdram[0x40010] = 0xAA;           /* the card loses it */
+  v = isa8888_io_read(br, 0x347);
+  isa8888_get_stats(br, &st);
+  CHECK(v == 0xAA && st.dram_read_mismatches == 1, "a changed byte is counted (%u)",
+        st.dram_read_mismatches);
+  isa8888_io_write(br, 0x344, 0x11);  /* 40011: never written */
+  (void)isa8888_io_read(br, 0x347);
+  isa8888_get_stats(br, &st);
+  CHECK(st.dram_reads == 3 && st.dram_reads_known == 2 && st.dram_read_mismatches == 1,
+        "an unknown byte is not compared");
+  isa8888_destroy(br);
+  free(s);
+}
+
+static void test_gus_irq_poll(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  printf("GUS extra IRQ status poll\n");
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  isa8888_io_write(br, 0x240, 0x08);  /* mixctl: IRQs on */
+  isa8888_io_write(br, 0x342, 3);     /* the guest's voice and register selection */
+  isa8888_io_write(br, 0x343, 0x0D);
+  s->g_irqstat = 0x20;                /* a wave IRQ pending on the card */
+  isa8888_poll_irq(br);
+  isa8888_get_stats(br, &st);
+  CHECK(s->irq_raised == 1 && s->irq_line && st.irq_polls == 1,
+        "a wave IRQ is raised by the extra poll (%u raised)", s->irq_raised);
+  CHECK(s->last_port == 0x8246 && s->g_reg == 0x0D, "the poll reads only 2x6 and leaves reg select alone (%04X, %02X)", s->last_port, s->g_reg);
+  isa8888_poll_irq(br);
+  CHECK(s->irq_raised == 1, "not raised twice for one status");
+  isa8888_destroy(br);
+  free(s);
+}
+
+/* gus voice write: 16-bit value to voice v, register reg */
+static void gw16(isa8888_bridge *br, unsigned v, uint8_t reg, uint16_t val) {
+  isa8888_io_write(br, 0x342, (uint8_t)v);
+  isa8888_io_write(br, 0x343, reg);
+  isa8888_io_write(br, 0x344, (uint8_t)val);
+  isa8888_io_write(br, 0x345, (uint8_t)(val >> 8));
+}
+
+static void test_gus_voice_watch(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  printf("GUS streaming voice watch\n");
+  make_watch = 5;
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  make_watch = 0;
+  /* voice 0 streams D1920-D1A1F with rollover, like Duke 3D */
+  gw16(br, 0, 0x02, 0x1A32); gw16(br, 0, 0x03, 0x3E00);
+  gw16(br, 0, 0x04, 0x1A34); gw16(br, 0, 0x05, 0x3E00);
+  isa8888_io_write(br, 0x343, 0x0D); isa8888_io_write(br, 0x345, 0x44);
+  isa8888_io_write(br, 0x343, 0x00); isa8888_io_write(br, 0x345, 0x20);
+  isa8888_io_write(br, 0x342, 5);     /* the guest goes on with voice 5, reg 0D */
+  isa8888_io_write(br, 0x343, 0x0D);
+  s->g_vpos[0] = 0xD1980;             /* inside its buffer */
+  isa8888_poll_irq(br);
+  isa8888_get_stats(br, &st);
+  CHECK(st.watch_samples == 1 && st.watch_escapes == 0, "a voice inside its buffer is fine (%u, %u)",
+        st.watch_samples, st.watch_escapes);
+  CHECK(s->g_vsel == 5 && s->g_reg == 0x0D, "the guest's voice and register selection put back (%u, %02X)",
+        s->g_vsel, s->g_reg);
+  s->g_vpos[0] = 0x00400;             /* ran on, wrapped, into the patches */
+  s->now += 6000;
+  isa8888_poll_irq(br);
+  isa8888_get_stats(br, &st);
+  CHECK(st.watch_samples == 2 && st.watch_escapes == 1, "a voice far past its end is found (%u, %u)",
+        st.watch_samples, st.watch_escapes);
+  s->now += 1000;                     /* sooner than 5 ms: no sample */
+  isa8888_poll_irq(br);
+  isa8888_get_stats(br, &st);
+  CHECK(st.watch_samples == 2, "sampled every 5 ms only");
+  isa8888_io_write(br, 0x343, 0x00);  /* the guest loops the voice: not watched */
+  isa8888_io_write(br, 0x342, 0);
+  isa8888_io_write(br, 0x345, 0x28);
+  s->now += 6000;
+  isa8888_poll_irq(br);
+  isa8888_get_stats(br, &st);
+  CHECK(st.watch_samples == 2, "a looping voice is not watched");
+  isa8888_io_write(br, 0x344, 0x12);  /* half a 16-bit write: no sample now */
+  isa8888_io_write(br, 0x343, 0x00); isa8888_io_write(br, 0x345, 0x20);
+  isa8888_io_write(br, 0x344, 0x12);
+  s->now += 6000;
+  isa8888_poll_irq(br);
+  isa8888_get_stats(br, &st);
+  CHECK(st.watch_samples == 2, "no sample in the middle of a 16-bit write");
+  isa8888_io_write(br, 0x345, 0x00);  /* the write completes */
+  s->now += 6000;
+  isa8888_tick(br);                   /* the normal tick runs the watch too */
+  isa8888_tick(br);
+  isa8888_get_stats(br, &st);
+  CHECK(st.watch_samples == 3, "the tick samples as well (%u)", st.watch_samples);
+  isa8888_destroy(br);
+  free(s);
+}
+
 static void test_gus_reg_gap(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br;
@@ -1357,6 +1487,9 @@ int main(void) {
   test_gus_pio_sizes();
   test_gus_music_mix();
   test_gus_reg_gap();
+  test_gus_dram_check();
+  test_gus_irq_poll();
+  test_gus_voice_watch();
   test_gus_batch();
   test_sb_single();
   test_sb_autoinit();

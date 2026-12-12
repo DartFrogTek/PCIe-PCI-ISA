@@ -653,3 +653,320 @@ is the transfer itself. PIO took 6.7 ms per upload.
   said it "sounded great and ran fast".
 - Blocking per upload is now 4.1 ms, arm to finish, against 14 ms with the
   per-line commits.
+
+Doom with GUS music on DDMA (05:33, `-Music -Upload ddma -MaxUploads 0`):
+- 13,435 DDMA uploads, 7,759,671 bytes, including the 277-patch instrument
+  load. Patch uploads of about 4 KB reached TC on the first poll at 32-34 ms.
+- 0 without TC, 0 fallbacks, 0 skipped, retries=0.
+- 92% speed over the whole attract run (156.5 s emulated in 169.4 s real),
+  clean exit. The owner said the music sounded fine.
+
+Second Reality (05:39) and Scream Tracker 3 (05:43) with `-Upload ddma`
+both ran cleanly, at 95% and 99%. They made 0 DDMA transfers: both write
+their samples to GUS DRAM by port I/O, never by GF1 DMA.
+
+DDMA is now the default (05:47 build): `gus upload = ddma` in DOSBox-X, and
+`dev_gus_doom.ps1` defaults to `-Upload ddma` with no upload limit. PIO is
+the automatic fallback in three cases:
+- the driver lacks GET_FEATURES bit 2;
+- an upload fails;
+- the driver was reinstalled since boot. dev_gus_doom now switches to PIO
+  with a note, where it used to stop.
+The startup line reports the mode actually in use.
+
+### Apogee Sound System games for GUS DMA (2026-12-12)
+
+Second Reality and ST3 never use GUS DMA, so the owner asked me to fetch two
+shareware games whose sound driver (Apogee Sound System, GUSWAVE over the GUS
+SDK) streams digital sound into GUS DRAM by GF1 DMA. Freely distributable
+shareware releases only:
+
+| Game | File | Source | Size | SHA-256 |
+|---|---|---|---|---|
+| Duke Nukem 3D shareware 1.3D | 3dduke13.zip | https://archive.org/download/3dduke13SW/ (item `3dduke13SW`, file `Files/v1.3d (1998 Repack)/3dduke13SW.zip`) | 5,924,374 | c67efd179022bc6d9bde54f404c707cbcbdc15423c20be72e277bc2bdddf3d0e |
+| Rise of the Triad shareware 1.3 (The HUNT Begins) | 1rott13.zip | https://archive.org/download/RiseOfTheTriadDarkWar/1rott13.zip | 3,668,139 | eea67a85845d52fa0ee7272e3ae24b79769ed1e8bdff7b1360904078bc51ad1e |
+
+- Both sizes match classicdosgames.com's listings of the original Apogee
+  archives, and the SHA-1s match the archive.org metadata.
+- The `.SHR` inside each zip is a PKSFX zip. I extracted it directly into
+  `dosbox-x\isa8888-test\apps\duke3d\c\DUKE3D` and `apps\rott\c\ROTT`,
+  without running the DOS installer.
+
+Sound configuration:
+- Duke: `DUKE3D.CFG` was written by its own SETUP with the defaults (shipped
+  copy kept as `DUKE3D.ORG`). I then set FXDevice and MusicDevice to 9, the
+  Apogee `UltraSound` enum; SETUP's "none" is 13.
+- ROTT: `SOUND.ROT` was written by hand from `RT_CFG.C` in the GPL source:
+  Version 13, FXMode 1 and MusicMode 1 (UltraSound), 8 voices, 16-bit stereo.
+- Music uses the patch set already in `C:\ULTRASND`. The launcher sets
+  ULTRADIR. ULTRASND=240,1,1,5,5 comes from gus-doom.conf.
+
+Emulated runs (bridge disabled, DOSBox-X's GUS, `log misc=debug`): both
+games start, play their title and demos with sound, and use GUS DMA
+continuously:
+- Duke: 4168 DMA terminal counts in 35 s, about 1.2 MB, roughly 120 kicks/s
+  of about 290 bytes.
+- ROTT: 2079 terminal counts in 40 s, about 1.0 MB.
+- Kick values are 21h and A1h: IRQ on TC, 8-bit, with and without MSB
+  invert.
+
+`dev_gus_doom.ps1 -App duke3d` / `-App rott` run them at 60000 cycles.
+
+### Card runs of Duke 3D and ROTT, and the GUS DRAM read check (2026-12-12)
+
+The person ran both games on the card, using the 05:47 exe:
+
+- **Duke 3D:**
+  - 5216 DDMA uploads (1,299,756 bytes), with 0 missing TC and 0 fallbacks.
+  - Speed was 79%: 61.1 s emulated took 77.1 s real.
+  - The voice register gap waited 5.5 s in all.
+  - The person reports that the music "started right and went wrong later":
+    some instruments are wrong or play at the wrong time.
+- **ROTT:** startup stops with "SD_Startup: Not enough Ultrasound memory
+  available for GUSWAVE. Try initializing Sound FX before Music."
+
+What the traces show:
+- **Patch loads.** ROTT's patch load is 2079 DMA uploads, 1,040,081 bytes,
+  mostly 1 KB chunks. Each chunk is split 464 + 560 because the SDK's DOS
+  buffer at 0FE30 crosses the 64K page at 10000.
+  - The card trace has exactly twice that (2 × 1,040,081): ROTT started twice
+    and failed both times.
+  - The emulated run (DOSBox-X GUS, 1 MB) loads byte-for-byte the same amount.
+    So the same patch column of GUSMIDI.INI was picked, which means the same
+    memory size was detected.
+  - Yet emulated ROTT then starts: a screenshot shows the Apogee intro.
+  - So the guest reaches the same allocator state differently on the card.
+- **The bridge passes the DRAM path through.** The bridge does not touch
+  guest DRAM pokes or peeks (3x7), or the 43h/44h address: they pass
+  through. 42h passes through too, and upload data is read from guest memory
+  at kick time.
+- **Guess.** The GUS SDK's DRAM allocator (gf1mem in GF1_OSF.LIB, which
+  references gf1_peek/gf1_poke) seems to keep its block list in card DRAM. If
+  a peek through the bridge does not return what was put there, the free
+  space comes out wrong (ROTT). Blocks could also overlap, so sound-effect
+  uploads land on patch samples, which fits Duke's "went wrong later".
+- **Test.** The new bridge check below tests this.
+
+The DRAM read check (bridge, always on in GUS mode):
+- It remembers every guest poke and every upload, applying the MSB invert
+  for uploads.
+- It compares each guest peek with that and counts the peeks that differ.
+  The first 200 lines are logged: mismatches at WARN, and pokes and peeks at
+  256K boundaries (memory sizing).
+- It adds a stats line: "GUS DRAM pokes N, peeks N (N of bytes the guest had
+  written), N peeks gave a different value".
+- dev_gus_doom.ps1 prints the first mismatches and the sizing lines.
+- There is a unit test. DOSBox-X was rebuilt at 06:11.
+
+Result of the read check, and the real cause of the ROTT error (06:13 run, music only):
+- **No bad reads.** The run had effects on the PC speaker: the person's
+  SNDSETUP choice, which the launcher did not reset then. The check counted
+  9552 pokes and 158,076 peeks (158,068 of known bytes), and 0 peeks gave a
+  different value. Memory sizing probed 00000/40000/80000/C0000, and every
+  probe read back as put. So the read-back guess is wrong.
+- **The emulated screenshot was a mistake.** It came from a run at about
+  06:07, after SNDSETUP had saved PC-speaker effects at 06:06:38.
+- **DOSBox-X's own GUS fails the same way.** With SOUND.ROT back on
+  UltraSound, emulated ROTT stops with the same "Not enough Ultrasound memory
+  available for GUSWAVE" (screenshot at 8 s). So the card and the bridge are
+  not the cause.
+- **The cause is the patch set.** GUSMIDI_Init loads every patch of the
+  INI's memory column at once (1024K here: 1,040,081 bytes). After that,
+  GUSWAVE cannot get even one 896-byte buffer (gf1_malloc(GF1BSIZE)), and
+  the 1 MB DRAM is full. The INIs were sized for the 1993-96 Gravis patches,
+  and this C:\ULTRASND set's patches are bigger.
+- **Fix in the test copy.** GUSMIDI.INI's 1024K column is now the 768K
+  column, which loads about 15-25% fewer bytes. The shipped file is kept as
+  GUSMIDI.ORG. Emulated ROTT then starts: a screenshot shows the Apogee
+  intro.
+- **Launcher.** `-App rott` now writes SOUND.ROT from SOUND.GUS (all
+  UltraSound) and this GUSMIDI.INI on every run. `-App duke3d` sets
+  FXDevice and MusicDevice to 9. `-KeepGameConfig` leaves both games' files
+  alone. SOUND.SPK keeps the person's PC-speaker setup.
+- **Duke.** It also loads about 1.04 MB of patches, from 6.4 s to 7.3 s
+  emulated, before its effects start. It runs, but with the card nearly full.
+  Whether its "started right, went wrong later" also happens on DOSBox-X's
+  own GUS is the open question: an `-Emulated` run answers it.
+- **Script fixes.** dev_gus_doom.ps1 had a misplaced `elseif` that crashed
+  the report; it is fixed. A new `-ReportOnly` switch rewrites the report
+  from the existing log and trace into report-only.txt, without running
+  anything. It was exercised on the 06:13 files.
+
+ROTT on the card with the 768K patch choice (06:35): music and effects on the
+GUS, per the person "fine".
+- **Uploads.** 6359 DDMA uploads (1,929,472 bytes), 0 without TC, 80% speed.
+- **Read check.** The stats line counted 148 peeks that gave a different
+  value (of 133,611 peeks; 133,250 were of known bytes). The trace has none
+  of them: the shared 200-line budget was used up by 256K-boundary lines
+  first, a bug in the check.
+  - The fix: mismatch lines get their own 200-line budget, sizing lines 40.
+  - Each mismatch line now says whether the byte was last written by poke or
+    by upload, and gives the last upload's DRAM range.
+  - The report takes the count from the stats line.
+  - DOSBox-X was rebuilt at 06:44.
+- **Verdict.** Not decided yet: the next card run's trace will show the
+  pattern.
+
+Duke 3D on DOSBox-X's own GUS (-Emulated, 06:37): the person hears the same
+"started right, went wrong later". So the card and the bridge are not the
+cause.
+- **Patch load.** In emulation the shipped ULTRAMID.INI (Duke reads its own
+  copy; changing it changes the load) writes 1,043,596 of the 1,048,576 DRAM
+  bytes. The single effects buffer sits at FFC40-FFF9F, in space no patch
+  used, so there is no overwrite by DMA.
+- **The 768K choice.** It writes 855,383 bytes and leaves about 188 KB free.
+  The launcher now applies it on each run; the shipped file is kept as
+  ULTRAMID.ORG.
+- **What else it could be.** Whether the music problem was the full card is
+  for the person to hear. A full card leaves Duke one effects buffer, which
+  plausibly makes effects steal or cut voices. Another possibility is how
+  this Gravis 4.x-era patch set maps Duke's instruments.
+
+Duke 3D on the card with the 768K patch choice (06:48), and the "plays
+through every instrument" report:
+- **The 24% speed is an artifact.** The trace stops at 48.1 s real / 30.8 s
+  emulated, and the next line is "bridge stopped" at 130.6 s, with emulated
+  time unchanged. That 82 s is the quit-confirm dialog, with DOSBox-X
+  stopped.
+- **Real speed.**
+  - 6% during the patch load (5-15 s real): about 1700 uploads of 1 KB
+    chunks, 4-7 ms each.
+  - 76-84% in play (20-45 s real).
+- **In play (20-45 s real):**
+  - 4745 uploads, 190 a second, averaging 82 bytes.
+  - 5.4 s inside uploads: 21.6% of real time, which is the lost 20%.
+  - Each upload costs a whole 1 ms sleep plus a poll (1.14 ms average) for
+    about 0.7 ms of transfer.
+- **Over the whole run:** the voice register gap took 3.9 s and port
+  accesses 4.9 s.
+- **The 768K choice raised the upload rate.** With it, Duke gets more
+  effects buffers, so it uploads more often (190 a second, against 85 with
+  the shipped INI).
+- **Read check.** 48,996 peeks, 0 different this run.
+- **Hypothesis (a guess, consistent with the report).** The GF1 plays
+  effects from the small 896-byte GUSWAVE buffers in real time, and the
+  guest refills and redirects them from IRQs.
+  - When the guest is late, the voice plays stale data (echo) or runs on
+    through DRAM. With the emulator stopped (the dialog), it walks through
+    every patch.
+  - DOSBox-X's own GUS keeps time with the emulator, so it never sees a late
+    guest.
+- **Next test.** PIO uploads, at about 6 us a byte with no 1 ms floor
+  (82 bytes is about 0.5 ms; a 1 KB patch chunk about 6 ms against 8-9 ms
+  for DDMA), so Duke can keep up.
+
+Duke 3D on the card with PIO uploads (06:54):
+- **Speed and uploads.**
+  - 97-100% emulation speed in play.
+  - 10,338 PIO uploads, averaging 152 bytes and 758 us each.
+  - 0 bad reads out of 48,996 peeks.
+- **What the person hears.** "Distorted and weird", and "the instrument
+  thing" still happens. So falling behind real time is not the explanation:
+  the guest kept up here.
+- **The bridge's IRQ polling.** It polls the card's IRQ status every 2
+  emulated ms (status_poll_ticks 2). That is short next to the playback of a
+  100-200 byte buffer at 11-22 kHz (5-18 ms).
+- **Duke's digital sound itself.** dosbox-staging issue 1532 ("Duke Nukem 3D:
+  SFX produce static with GUS") explains how it works: Duke's driver mixes all
+  effects itself and streams the mix as stereo PCM through two GUS voices. It
+  also activates all 32 voices, which lowers the output rate below 22 kHz.
+  - Their conclusion is that GUS digital output is a poor path for this game
+    even in emulation. That matches the echo heard on DOSBox-X's own GUS.
+  - A VOGONS thread also reports Duke 3D and ROTT problems with non-original
+    patch sets.
+- **Not settled.** What the "every instrument" run-through is during play.
+  The next evidence is a run with `-IrqTrace`: voice control writes with
+  their loop and IRQ bits, stops read back from the card, and IRQ
+  raise/lower.
+
+Duke 3D traced run (06:57, PIO, -IrqTrace):
+- Duke streams through two voices, 0 and 1, with rollover on: reg 0D = 44,
+  reg 00 = 20. Each voice raises a wave IRQ about every 10 ms (median;
+  2,825 IRQs per voice).
+- The trace counts 5,373 handled wave IRQs. In real time, from the bridge
+  raising the IRQ to the guest's reg 0D write:
+  - median 0.63 ms
+  - p95 3.0 ms
+  - max 17.8 ms
+- Detection adds up to 2 emulated ms on top, because of the 2 ms tick poll
+  of 2x6.
+- The gap between IRQs on one voice reaches 97-99 ms in the worst cases.
+  Each of those stalls is roughly 9 missed buffers. With rollover set, the
+  voice plays on past its end into whatever lies next in DRAM, which would
+  explain the instrument run-through during play. This is a guess
+  consistent with the numbers.
+- What the bridge does not do:
+  - It never reads 8Fh itself. Its poll reads 2x6 only, so it cannot consume
+    a wave IRQ.
+  - Voice and register select writes are passed through synchronously and
+    in order. The 50 us gap delays writes but does not reorder them.
+- **Change:**
+  - New option `gus irq poll us` (launcher `-IrqPoll N`): an extra 2x6 poll
+    driven by a PIC event between ticks, minimum 50 us. Off by default.
+  - `-IrqTrace` now logs every voice register write (16-bit values whole)
+    and every voice register read.
+  - Unit test test_gus_irq_poll.
+
+Duke 3D run with -IrqPoll 250 (07:06):
+- The person heard no change: the same distortion and the same amount of
+  run-through. So late IRQ detection is not the cause. The run made 152,740
+  extra polls.
+- Duke's digital stream, decoded from the full voice register trace:
+  - Voice 0 rings D191F-D1C7F (864 bytes). Voice 1 rings D1CBF-D203F.
+  - Freq 01B6 with 24 active voices plays at 11,003 Hz, so one lap of a ring
+    is 78.5 ms.
+  - Each wave IRQ: the GF1 library refills the chunk just played (32-192
+    bytes; the data is for the next lap) and moves the end one chunk ahead.
+    It writes 0D = 44 (rollover) and 00 = 20.
+  - For the last chunk it writes end = ring end, 0D = 40, 00 = 28 (loop on),
+    so the voice wraps to the start. After the wrap it goes back to rollover.
+- PicoGUS (polpo/picogus main, sw/gus/gus-x.cpp WaveUpdate, SHA-256
+  d886fec5...) handles rollover like a GUS. A voice past its end with
+  rollover on and loop off keeps playing, and the IRQ repeats while
+  pos > end. So a late service normally catches up.
+  - With no service at all, for example when DOSBox-X is paused, the voice
+    plays through the rest of DRAM and on into the patches at 00000. That is
+    the quit-dialog run-through, and any GUS would do the same when the host
+    stops.
+- Why the voice runs through during play is not settled: the register writes
+  alone do not show where the voice really is.
+- **Change:** new `gus voice watch ms` (launcher `-VoiceWatch N`).
+  - Every N ms real time it reads the card position (8A/8B) and control
+    (80) of each voice the guest left running with rollover on and loop off.
+    It logs any voice found more than 1 KB past its end.
+  - With -IrqTrace it logs every sample.
+  - It restores the guest's voice and register selection, and skips a sample
+    while the guest is half way through a 16-bit register write.
+  - Unit test test_gus_voice_watch.
+
+Duke 3D, last run and where it stands (07:18, set aside for now):
+- The run-through was heard about 20 s in.
+- **Why that run has no positions.** The voice watch never ran. It was
+  called only from the extra poll (-IrqPoll), and that run used the normal
+  tick. My unit test called the extra poll, so it missed this.
+  - Fixed: gus_tick now goes through gus_poll_status, and the test covers
+    the tick.
+  - Exe rebuilt at 07:21 and not yet run on the card.
+- **Music voices are unlikely to be the run-through:**
+  - Every voice 0D write for voices 2-23 has the rollover bit clear.
+  - Their control writes are 00 (one-shot, no IRQ; the card stops the voice
+    at its end), 03 (stop), 08 (loop), 18 (bidirectional loop) and 20 (16
+    one-shots with IRQ and no rollover, which also stop at the end).
+  - Only voices 0 and 1 (00 = 20/28 with 0D = 44) can play past their end.
+- **Ruled out:**
+  - Data on the card: 0 of 48,996 peeks wrong, in every run.
+  - IRQ detection delay: -IrqPoll 250 made no difference.
+  - The bridge eating a wave IRQ: it never reads 8Fh.
+  - Write reordering: writes are synchronous and in order.
+  - PicoGUS rollover semantics: they match a GUS.
+- **Verdict: undetermined.**
+  - Most likely Duke's own GF1 digital streaming meeting real-time timing
+    on a real card. The rest of the evidence fits that, but it is a guess.
+  - The pause behaviour is normal for any GUS.
+  - dosbox-staging issue 1532 reports the same driver producing static on
+    an emulated GUS.
+- **Next experiment, when Duke is picked up again:**
+  `.\dev_gus_doom.ps1 -App duke3d -SkipSetup -Upload pio -VoiceWatch 5 -IrqTrace`
+  with the 07:21 or later exe. Note when the run-through is heard. The watch
+  lines show whether voice 0 or 1 is outside its ring (D191F-D1C7F,
+  D1CBF-D203F) at that moment.

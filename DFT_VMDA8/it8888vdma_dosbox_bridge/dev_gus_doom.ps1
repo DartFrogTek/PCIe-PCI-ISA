@@ -1,17 +1,21 @@
 # One-click GUS Doom test: card setup (once per boot) -> DOSBox-X -> report.
 # GUS mode only.  Double-click dev_gus_doom.bat (it elevates and runs this).
 #
-#   .\dev_gus_doom.ps1                   # Doom, GUS uploads by PIO, no limit
-#   .\dev_gus_doom.ps1 -Upload ddma      # uploads by DDMA, stops after 8
+#   .\dev_gus_doom.ps1                   # Doom, GUS uploads by DDMA (PIO fallback), no limit
+#   .\dev_gus_doom.ps1 -Upload pio       # uploads by PIO, never arms DMA
 #   .\dev_gus_doom.ps1 -MaxUploads 20    # stop uploading after 20
 #   .\dev_gus_doom.ps1 -Music            # GUS music too (needs a Gravis patch set,
 #                                        # see below)
 #   .\dev_gus_doom.ps1 -Music -Emulated  # same Doom + patches on DOSBox-X's own
 #                                        # emulated GUS: no card, no bridge (A/B)
 #   .\dev_gus_doom.ps1 -NoSkip -Verify   # write every byte; read small uploads back
-#   .\dev_gus_doom.ps1 -IrqTrace         # trace every GUS IRQ, 8Fh read, timer ack
+#   .\dev_gus_doom.ps1 -IrqTrace         # trace every GUS IRQ, 8Fh read, timer ack, voice register
+#   .\dev_gus_doom.ps1 -IrqPoll 250       # also read the card IRQ status every 250 us (emulated)
+#   .\dev_gus_doom.ps1 -VoiceWatch 5      # read streaming voice positions every 5 ms, log run-aways
 #   .\dev_gus_doom.ps1 -App st3          # Scream Tracker 3.21 instead of Doom (see apps\st3)
 #   .\dev_gus_doom.ps1 -App secondreality # Future Crew's Second Reality demo
+#   .\dev_gus_doom.ps1 -App duke3d       # Duke Nukem 3D shareware 1.3D (GUS sound by DMA, music)
+#   .\dev_gus_doom.ps1 -App rott         # Rise of the Triad shareware 1.3 (GUS sound by DMA, music)
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -30,15 +34,17 @@
 # 32-bit upload write 9.5 -> 6.1 us).  It lasts until reboot; the step is
 # idempotent, so it runs every time.  -KeepAspm skips it.
 param(
-    [ValidateSet("pio", "ddma")][string]$Upload = "pio",
-    [int]$MaxUploads = -1,   # -1: 0 (no limit) for pio, 8 for ddma
+    [ValidateSet("pio", "ddma")][string]$Upload = "ddma",  # ddma falls back to pio by itself (driver without DDMA settle, failed upload)
+    [int]$MaxUploads = 0,    # 0 = no limit
     [string]$Cycles = "60000",  # a number = fixed; or any DOSBox-X cycles value, e.g. "max" or "auto limit 80000"
     [switch]$NoDoom,
-    [ValidateSet("", "st3", "secondreality")][string]$App = "",  # a DOS program from isa8888-test\apps instead of Doom
+    [ValidateSet("", "st3", "secondreality", "duke3d", "rott")][string]$App = "",  # a DOS program from isa8888-test\apps instead of Doom
     [switch]$Music,
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated GUS on (no card access)
     [switch]$IrqTrace,      # isa8888 gus irq trace=true
     [int]$RegGap = -1,      # gus reg write gap us (default 50)
+    [int]$IrqPoll = 0,      # gus irq poll us (0 = off: only the 2 ms status poll)
+    [int]$VoiceWatch = 0,   # gus voice watch ms (0 = off): log streaming voices that run past their end
     [switch]$NoPioDword,    # gus pio dword=off: 16-bit address + data write per byte (old path)
     [switch]$NoBatch,       # gus batch=off: one driver call per port write (old path)
     [switch]$NoSkip,        # gus pio skip=false: write every upload byte
@@ -48,13 +54,14 @@ param(
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
     [switch]$NoPioWord,     # gus pio word=false: two byte writes per DRAM address
     [switch]$KeepAspm,      # do not turn the root port's ASPM off
+    [switch]$KeepGameConfig, # -App duke3d/rott: leave the game's sound config as it is (default: set it to UltraSound)
+    [switch]$ReportOnly,    # only write the report from the existing isa8888.log and trace.txt (runs nothing)
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
 # The -App programs ran at ~60-67% speed at 60000 cycles even on DOSBox-X's own emulated GUS
 # (2026-12-11): this PC can't emulate them that fast.  30000 is plenty for them (a fast 486).
-if ($App -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = "30000" }
-if ($MaxUploads -lt 0) { $MaxUploads = if ($Upload -eq "ddma") { 8 } else { 0 } }
+if ($App -in @("st3", "secondreality") -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = "30000" }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ctl    = Join-Path $here "..\it8888vdma_win10_predosbox\dist\Debug_x64\it8888ctl.exe"
@@ -65,7 +72,7 @@ $t      = "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test"
 $conf   = Join-Path $t "gus-doom.conf"
 $trace  = Join-Path $t "trace.txt"
 $log    = Join-Path $t "isa8888.log"
-$report = Join-Path $t "last-report.txt"
+$report = Join-Path $t $(if ($ReportOnly) { "report-only.txt" } else { "last-report.txt" })  # -ReportOnly never replaces the last run's report
 $mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $doomDir = Join-Path $t "doom"            # mounted as C: in the guest
 $ultra  = Join-Path $doomDir "ULTRASND"    # C:\ULTRASND in the guest
@@ -75,17 +82,72 @@ function Say([string]$s) { Write-Host $s; $out.Add($s) }
 function Finish {
     if ($DryRun) { Write-Host "`n(dry run: nothing was run, no report written)"; exit }
     $out | Set-Content -Encoding UTF8 $report
-    try { ($out -join "`r`n") | Set-Clipboard } catch {}
+    if (-not $ReportOnly) { try { ($out -join "`r`n") | Set-Clipboard } catch {} }
     Write-Host ""
-    Write-Host "Report copied to clipboard, paste it to Claude.  (Also saved as $report)"
+    Write-Host $(if ($ReportOnly) { "Report saved as $report" } else { "Report copied to clipboard, paste it to Claude.  (Also saved as $report)" })
     exit
 }
 function Stamp([string]$path) { (Get-Item $path).LastWriteTime.ToString("yyyyMMdd-HHmmss") }
+# The report: isa8888.log and trace.txt of the last run.
+function Write-Report {
+    Say ""
+    Say "--- isa8888.log, ISA8888 lines:"
+    if (Test-Path $log) { Select-String $log -Pattern "ISA8888" | ForEach-Object { Say $_.Line } }
+    if (Test-Path $trace) {
+        $tr = @(Get-Content $trace)
+        Say ""
+        Say "--- trace.txt: $($tr.Count) lines, $(@($tr | Select-String 'arming ch|GUS PIO #').Count) uploads. Warnings:"
+        $tr | Select-String "large upload" | Select-Object -First 10 | ForEach-Object { Say $_.Line }
+        $big = @($tr | Select-String "large upload done").Count
+        if ($big -gt 10) { Say "... $big large uploads in all" }
+        $vb = @($tr | Select-String " verify: ").Count
+        if ($vb) { Say "VERIFY: $vb mismatches, first ones:"; $tr | Select-String " verify: " | Select-Object -First 8 | ForEach-Object { Say $_.Line } }
+        elseif ($Verify) { Say "VERIFY: no mismatches" }
+        # GUS DRAM read check: guest peeks that did not return what the guest put there
+        # the count is the stats line in isa8888.log; the trace has the first 200 lines
+        $dm = "?"
+        if ((Test-Path $log) -and ((Get-Content $log -Raw) -match '(\d+) peeks gave a different value')) { $dm = $Matches[1] }
+        $dl = @($tr | Select-String "GUS DRAM read ").Count
+        Say "GUS DRAM read check: $dm peeks gave a different value ($dl logged in the trace), first ones:"
+        $tr | Select-String "GUS DRAM read " | Select-Object -First 12 | ForEach-Object { Say $_.Line }
+        # streaming voice watch (-VoiceWatch): voices found far past their end
+        $vw = @($tr | Select-String "GUS voice watch: .*past its end")
+        if ((Test-Path $log) -and ((Get-Content $log -Raw) -match 'GUS voice watch: (\d+) positions read, (\d+) found')) {
+            Say "Streaming voice watch: $($Matches[1]) positions read, $($Matches[2]) found a voice over 1 KB past its end. First ones:"
+            $vw | Select-Object -First 16 | ForEach-Object { Say $_.Line }
+        }
+        Say "GUS DRAM pokes and peeks at 256K boundaries (memory sizing), first ones:"
+        $tr | Select-String "GUS DRAM (poke|peek) " | Select-Object -First 16 | ForEach-Object { Say $_.Line }
+        $tr | Select-String "WARN|not started|slow to answer|no TC|NOT RESPONDING|retries=[1-9]|uploads stopped|refused" |
+            Select-Object -First 15 | ForEach-Object { Say $_.Line }
+        $dd = @($tr | Select-String "GUS DMA: (TC|no TC) ")
+        if ($dd.Count) { Say "DDMA uploads: $($dd.Count), first ones:"; $dd | Select-Object -First 10 | ForEach-Object { Say $_.Line } }
+        $pio = @($tr | ForEach-Object { if ($_ -match 'GUS PIO #\d+: (\d+) bytes.*: (\d+) changed, (\d+) port writes, (\d+) us') {
+            [pscustomobject]@{ n = [int]$Matches[1]; c = [int]$Matches[2]; w = [int]$Matches[3]; us = [int]$Matches[4] } } })
+        if ($pio.Count) {
+            $m = $pio | Measure-Object us -Average -Maximum
+            Say ("PIO: {0} uploads, {1:N0} us average, {2} us worst, {3:N0} of {4:N0} bytes changed, {5:N0} port writes per upload" -f $pio.Count, $m.Average, $m.Maximum, ($pio | Measure-Object c -Sum).Sum,
+                ($pio | Measure-Object n -Sum).Sum, ($pio | Measure-Object w -Average).Average)
+        }
+        $lastT = $tr | Where-Object { $_ -match '^\s*([\d.]+) \[emu\s+([\d.]+)\]' } | Select-Object -Last 1
+        if ($lastT -and $lastT -match '^\s*([\d.]+) \[emu\s+([\d.]+)\]') {
+            $real = [double]$Matches[1] / 1000; $emu = [double]$Matches[2] / 1000
+            if ($real -gt 0) {
+                $up = @($tr | Select-String 'GUS PIO #|arming ch').Count
+                Say ("Speed: {0:N1} s emulated in {1:N1} s real = {2:N0}%; {3:N0} uploads per emulated second" -f $emu, $real, (100 * $emu / $real), $(if ($emu -gt 0) { $up / $emu } else { 0 }))
+            }
+        }
+        Say "16-bit address writes $(if ($Emulated) { 'n/a (emulated GUS)' } elseif ($NoPioWord) { 'OFF' } else { 'on' })"
+        Say "--- trace.txt, last 40 lines (PIO upload lines left out):"
+        $tr | Where-Object { $_ -notmatch 'GUS PIO #' } | Select-Object -Last 40 | ForEach-Object { Say $_ }
+    }
+}
 
 Say "=== ISA8888 GUS Doom dev run $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')$(if ($DryRun) {' (DRY RUN)'}) ==="
 foreach ($p in @($ctl, $dosbox, $conf)) {
     if (-not (Test-Path $p)) { Say "MISSING: $p"; Finish }
 }
+if ($ReportOnly) { Say "(-ReportOnly: report from the existing files, nothing was run)"; Write-Report; Finish }
 
 # Previous run: a trace with no "bridge stopped" line never shut down cleanly.
 if (Test-Path $trace) {
@@ -102,7 +164,17 @@ if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyCont
 
 # Card setup, once per boot.
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")
-$done = (Test-Path $mark) -and ((Get-Content $mark -Raw).Trim() -eq $boot)
+# The boot marker is shared with dev_sb_setup.ps1 and pgus_set_sb_mode_safe.ps1:
+# "<boot time> <what>", what = gus, sb or pgus-mode (a marker with no word is
+# an older GUS one).  Only one setup per boot, and only the matching one.
+$markBoot = ""; $markWhat = ""
+if (Test-Path $mark) { $mw = ((Get-Content $mark -Raw).Trim() -split '\s+'); $markBoot = $mw[0]; $markWhat = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" }) }
+$done = ($markBoot -eq $boot)
+if ($done -and $markWhat -ne "gus" -and -not $Emulated) {
+    Say "This boot was set up by $(if ($markWhat -eq 'sb') { 'dev_sb_setup.ps1 (Sound Blaster mode)' } else { 'pgus_set_sb_mode_safe.ps1 (card mode switch)' }), not for GUS."
+    Say "No real-card GUS run this boot: shut down, power off fully, and boot again (-Emulated still works)."
+    Finish
+}
 # Was the it8888vdma driver (re)installed after this boot started?  The setup
 # cannot be repeated in the same boot (a second init froze the PC), and PnP
 # never re-runs `init` on a driver restart.  PIO kept working after such a
@@ -115,7 +187,7 @@ if (-not $Emulated) {
         $bootT = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
         if ($inst -and $inst -gt $bootT) {
             Say "NOTE: the it8888vdma driver was (re)installed at $inst, after this boot started ($bootT)."
-            if ($Upload -eq "ddma") { Say "Refusing -Upload ddma until a reboot (DDMA after a reinstall blue-screened on 2026-12-11)."; Finish }
+            if ($Upload -eq "ddma") { Say "Using PIO uploads on this boot: no DDMA after a reinstall until a reboot (it blue-screened on 2026-12-11)."; $Upload = "pio" }
             Say "PIO is known to keep working after a reinstall; reboot before any DDMA test."
         }
     }
@@ -148,7 +220,7 @@ if ($Emulated) {
         if ([Convert]::ToInt32($Matches[1], 16) -eq 0xFF) {
             Say "GUS status port reads 0xFF: the card is not answering. Stopping."; Finish
         }
-        $boot | Set-Content $mark
+        "$boot gus" | Set-Content $mark
     }
 }
 
@@ -245,6 +317,8 @@ if ($NoPioDword -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio dwo
 if ($NoBatch -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus batch=off"); Say "Batched uploads OFF (-NoBatch)" }
 if ($NoSkip -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio skip=false"); Say "Skip of unchanged bytes OFF (-NoSkip)" }
 if ($Verify -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio verify=true"); Say "Upload readback verify ON (-Verify)" }
+if ($VoiceWatch -gt 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus voice watch ms=$VoiceWatch"); Say "Streaming voice positions read every $VoiceWatch ms (-VoiceWatch)" }
+if ($IrqPoll -gt 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq poll us=$IrqPoll"); Say "GUS IRQ status also read every $IrqPoll us (-IrqPoll)" }
 if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace=true"); Say "GUS IRQ trace on" }
 if ($Emulated) {} elseif ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio word=false"); Say "16-bit address writes OFF (-NoPioWord)" }
 else { $dbArgs += @("-set", "isa8888 gus pio word=true"); Say "16-bit address writes on (default)" }
@@ -266,8 +340,51 @@ if ($App) {
             Say "Second Reality. Its setup screen should say Soundcard: Gravis Ultrasound (left/right arrows change it); Enter starts."
             Say "Expect a pause at the start while it loads ~330 KB of samples into the card. ESC quits."
         }
+        # Apogee Sound System games: digital sound streams into GUS DRAM by GF1 DMA
+        # (about 60-120 DMA uploads a second in emulated runs, 2026-12-12); music
+        # from the patch set in C:\ULTRASND (the Doom folder).
+        "duke3d" {
+            $appCmd = @("cd DUKE3D", "DUKE3D")
+            $gcfg = Join-Path $appDir "DUKE3D\DUKE3D.CFG"
+            if (-not $KeepGameConfig -and -not $DryRun) {
+                # FXDevice/MusicDevice 9 = UltraSound (the shipped defaults are in DUKE3D.ORG)
+                (Get-Content $gcfg) -replace '^(FXDevice\s*=\s*)\d+', '${1}9' -replace '^(MusicDevice\s*=\s*)\d+', '${1}9' |
+                    Set-Content -Encoding ascii $gcfg
+                # ULTRAMID.INI (Duke reads its own copy): the 1024K column uses the 768K patches.
+                # The shipped column fills the 1 MB card (1,043,596 of 1,048,576 bytes written,
+                # one 896-byte effects buffer left at FFC40, emulated 2026-12-12); the 768K one
+                # writes 855,383 bytes and leaves ~188 KB.  Shipped file: ULTRAMID.ORG.
+                $udir = Join-Path $appDir "DUKE3D"
+                $ini = Get-Content (Join-Path $udir "ULTRAMID.ORG") | ForEach-Object {
+                    if ($_ -match '^\d') { $f = $_ -split ','; $f[4] = $f[3]; $f -join ',' } else { $_ } }
+                $ini | Set-Content -Encoding ascii (Join-Path $udir "ULTRAMID.INI")
+            }
+            Say "Duke Nukem 3D shareware. DUKE3D.CFG$(if ($KeepGameConfig) { ' (kept as it is)' } else { ' (set to UltraSound)' }), 9 = UltraSound: $((Select-String $gcfg -Pattern '^(FX|Music)Device' | ForEach-Object { $_.Line.Trim() }) -join ', ')"
+            if (-not $KeepGameConfig) { Say "ULTRAMID.INI: 1 MB uses the 768K patch choice, so the effects have card memory left (shipped file: ULTRAMID.ORG)." }
+            Say "The title and demos play with sound and music. Space or Enter starts a game, Esc opens the menu, Quit there ends it."
+        }
+        "rott" {
+            $appCmd = @("cd ROTT", "ROTT")
+            $gdir = Join-Path $appDir "ROTT"
+            $gcfg = Join-Path $gdir "SOUND.ROT"
+            if (-not $KeepGameConfig -and -not $DryRun) {
+                # SOUND.GUS: SNDSETUP's own file with FX and music on UltraSound (SOUND.SPK: PC speaker effects)
+                Copy-Item (Join-Path $gdir "SOUND.GUS") $gcfg -Force
+                # GUSMIDI.INI: the 1024K column uses the 768K patches.  With this patch set
+                # the shipped 1024K column fills the card (1,040,081 bytes) and GUSWAVE
+                # then has no room, on DOSBox-X's own GUS too (2026-12-12).  Shipped file: GUSMIDI.ORG.
+                $ini = Get-Content (Join-Path $gdir "GUSMIDI.ORG") | ForEach-Object {
+                    if ($_ -match '^\d') { $f = $_ -split ','; $f[4] = $f[3]; $f -join ',' } else { $_ } }
+                $ini | Set-Content -Encoding ascii (Join-Path $gdir "GUSMIDI.INI")
+            }
+            Say "Rise of the Triad shareware. SOUND.ROT$(if ($KeepGameConfig) { ' (kept as it is)' } else { ' (set to UltraSound)' }), 1 = UltraSound, 10 = PC speaker: $((Select-String $gcfg -Pattern '^(FX|Music)Mode' | ForEach-Object { $_.Line -replace '\s+', ' ' }) -join ', ')"
+            if (-not $KeepGameConfig) { Say "GUSMIDI.INI: 1 MB uses the 768K patch choice, so the effects have card memory left (shipped file: GUSMIDI.ORG)." }
+            Say "The title and demos play with sound and music. Any key for the menu, Esc backs out, Quit ends it."
+        }
     }
-    $dbArgs += @("-c", "mount d $appDir", "-c", "d:", "-c", $appCmd)
+    $dbArgs += @("-c", "mount d $appDir", "-c", "d:")
+    if ($App -in @("duke3d", "rott") -and -not $Music) { $dbArgs += @("-c", "SET ULTRADIR=C:\ULTRASND") }
+    foreach ($ac in @($appCmd)) { $dbArgs += @("-c", $ac) }
 } elseif (-not $NoDoom) { $dbArgs += @("-c", "doom -config $doomCfg") }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
@@ -278,41 +395,5 @@ $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t 
 $p.WaitForExit()
 Say "DOSBox-X exited (code $($p.ExitCode))."
 
-# Report.
-Say ""
-Say "--- isa8888.log, ISA8888 lines:"
-if (Test-Path $log) { Select-String $log -Pattern "ISA8888" | ForEach-Object { Say $_.Line } }
-if (Test-Path $trace) {
-    $tr = @(Get-Content $trace)
-    Say ""
-    Say "--- trace.txt: $($tr.Count) lines, $(@($tr | Select-String 'arming ch|GUS PIO #').Count) uploads. Warnings:"
-    $tr | Select-String "large upload" | Select-Object -First 10 | ForEach-Object { Say $_.Line }
-    $big = @($tr | Select-String "large upload done").Count
-    if ($big -gt 10) { Say "... $big large uploads in all" }
-    $vb = @($tr | Select-String " verify: ").Count
-    if ($vb) { Say "VERIFY: $vb mismatches, first ones:"; $tr | Select-String " verify: " | Select-Object -First 8 | ForEach-Object { Say $_.Line } }
-    elseif ($Verify) { Say "VERIFY: no mismatches" }
-    $tr | Select-String "WARN|not started|slow to answer|no TC|NOT RESPONDING|retries=[1-9]|uploads stopped|refused" |
-        Select-Object -First 15 | ForEach-Object { Say $_.Line }
-    $dd = @($tr | Select-String "GUS DMA: (TC|no TC) ")
-    if ($dd.Count) { Say "DDMA uploads: $($dd.Count), first ones:"; $dd | Select-Object -First 10 | ForEach-Object { Say $_.Line } }
-    $pio = @($tr | ForEach-Object { if ($_ -match 'GUS PIO #\d+: (\d+) bytes.*: (\d+) changed, (\d+) port writes, (\d+) us') {
-        [pscustomobject]@{ n = [int]$Matches[1]; c = [int]$Matches[2]; w = [int]$Matches[3]; us = [int]$Matches[4] } } })
-    if ($pio.Count) {
-        $m = $pio | Measure-Object us -Average -Maximum
-        Say ("PIO: {0} uploads, {1:N0} us average, {2} us worst, {3:N0} of {4:N0} bytes changed, {5:N0} port writes per upload" -f $pio.Count, $m.Average, $m.Maximum, ($pio | Measure-Object c -Sum).Sum,
-            ($pio | Measure-Object n -Sum).Sum, ($pio | Measure-Object w -Average).Average)
-    }
-    $lastT = $tr | Where-Object { $_ -match '^\s*([\d.]+) \[emu\s+([\d.]+)\]' } | Select-Object -Last 1
-    if ($lastT -and $lastT -match '^\s*([\d.]+) \[emu\s+([\d.]+)\]') {
-        $real = [double]$Matches[1] / 1000; $emu = [double]$Matches[2] / 1000
-        if ($real -gt 0) {
-            $up = @($tr | Select-String 'GUS PIO #|arming ch').Count
-            Say ("Speed: {0:N1} s emulated in {1:N1} s real = {2:N0}%; {3:N0} uploads per emulated second" -f $emu, $real, (100 * $emu / $real), $(if ($emu -gt 0) { $up / $emu } else { 0 }))
-        }
-    }
-    Say "16-bit address writes $(if ($Emulated) { 'n/a (emulated GUS)' } elseif ($NoPioWord) { 'OFF' } else { 'on' })"
-    Say "--- trace.txt, last 40 lines (PIO upload lines left out):"
-    $tr | Where-Object { $_ -notmatch 'GUS PIO #' } | Select-Object -Last 40 | ForEach-Object { Say $_ }
-}
+Write-Report
 Finish

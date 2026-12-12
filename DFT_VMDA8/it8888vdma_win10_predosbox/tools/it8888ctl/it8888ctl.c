@@ -9162,6 +9162,529 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
   free(wr);
   return rc ? 1 : (bad_total ? 3 : 0);
 }
+/* =====================================================================
+ * sb-step-test (added 2026-12-12): the PicoGUS in Sound Blaster mode, one
+ * deliberate step at a time (SB_DDMA_PLAN.md in it8888vdma_dosbox_bridge).
+ *
+ *   stage 2  DSP reset and version, port I/O only.  Stops cleanly, with
+ *            nothing more sent, when no SB DSP answers (card still in GUS
+ *            mode, or the SB window cfg58 not set).
+ *   stage 3  forced 8-bit IRQ (DSP F2h), mixer 82h read before and after
+ *            the acknowledge (a read of 2xEh).  Port I/O only.
+ *   stage 4  one single-cycle 8-bit DMA tone (DSP 14h), nothing on the bus
+ *            while it plays.
+ *   stage 5  as 4, reading 2xEh every poll= ms while it plays (DSP I/O on a
+ *            live DDMA transfer).
+ *   stage 6  count= single-cycle blocks back to back.
+ *   stage 7  auto-init (48h + 1Ch) for seconds=, re-armed in segments the
+ *            way the DOSBox-X bridge does.
+ *
+ * Rules, as ddma-step-test: every step is logged and flushed to disk BEFORE
+ * it runs; a read-only preflight first; the DDMA window is touched only by
+ * DDMA_ARM / DDMA_START / DDMA_FINISH, which settle (driver feature 2); stop
+ * at the first card access that takes 20 ms or more and at an IT8888 config
+ * read of all ones, never retry.  After a started transfer every stop path
+ * finishes the channel first, then resets the DSP to drop its DREQ.
+ * ===================================================================== */
+#define SBST_SLOW_MS 20.0
+
+static const char *const sbst_what[8] = {
+  NULL, NULL,
+  "DSP reset and version (port I/O only; stops if no SB DSP answers)",
+  "forced IRQ (DSP F2h) and its acknowledge (port I/O only)",
+  "one single-cycle DMA tone, nothing on the bus while it plays",
+  "one single-cycle DMA tone, reading 2xEh every poll= ms while it plays",
+  "single-cycle DMA blocks back to back (count=)",
+  "auto-init DMA (48h + 1Ch) for seconds=, re-armed in segments like the bridge",
+};
+
+static int sbst_dead;  /* a slow or refused access was seen: stop */
+
+static double sbst_ms(void) {
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return (double)(t.QuadPart - ddst_t0.QuadPart) * 1000.0 / (double)ddst_qpf.QuadPart;
+}
+
+/* One timed card access.  A refusal or 20 ms or more stops the test. */
+static int sbst_in(HANDLE h, uint16_t port, uint8_t *v) {
+  double t0 = sbst_ms(), dt;
+  if (port_in8(h, port, v)) { ddst_say("read %04X refused by the driver: stopping", port); sbst_dead = 1; return 1; }
+  dt = sbst_ms() - t0;
+  if (dt >= SBST_SLOW_MS) { ddst_say("SLOW: read %04X took %.1f ms (= %02X): stopping", port, dt, *v); sbst_dead = 1; return 1; }
+  return 0;
+}
+static int sbst_out(HANDLE h, uint16_t port, uint8_t v) {
+  double t0 = sbst_ms(), dt;
+  if (port_out8(h, port, v)) { ddst_say("write %04X = %02X refused by the driver: stopping", port, v); sbst_dead = 1; return 1; }
+  dt = sbst_ms() - t0;
+  if (dt >= SBST_SLOW_MS) { ddst_say("SLOW: write %04X = %02X took %.1f ms: stopping", port, v, dt); sbst_dead = 1; return 1; }
+  return 0;
+}
+
+/* DSP write: wait for 2xCh bit 7 clear (at most 50 ms), then write. */
+static int sbst_dsp_write(HANDLE h, uint16_t b, uint8_t v, const char *what) {
+  double t0 = sbst_ms();
+  uint8_t s = 0xFF;
+  ddst_say("DSP write %02X (%s): wait for %04X bit 7 clear, then write it", v, what, (unsigned)(b + 0x0C));
+  for (;;) {
+    if (sbst_in(h, (uint16_t)(b + 0x0C), &s)) return 1;
+    if (!(s & 0x80)) break;
+    if (sbst_ms() - t0 > 50.0) { ddst_say("DSP write %02X: %04X stayed %02X for 50 ms (DSP not ready): stopping", v, (unsigned)(b + 0x0C), s); return 1; }
+  }
+  return sbst_out(h, (uint16_t)(b + 0x0C), v);
+}
+
+/* DSP read: wait for 2xEh bit 7 set (at most 100 ms), then read 2xAh. */
+static int sbst_dsp_read(HANDLE h, uint16_t b, uint8_t *v, const char *what) {
+  double t0 = sbst_ms();
+  uint8_t s = 0;
+  ddst_say("DSP read (%s): wait for %04X bit 7 set, then read %04X", what, (unsigned)(b + 0x0E), (unsigned)(b + 0x0A));
+  for (;;) {
+    if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) return 1;
+    if (s & 0x80) break;
+    if (sbst_ms() - t0 > 100.0) { ddst_say("DSP read: no data within 100 ms (%04X = %02X)", (unsigned)(b + 0x0E), s); return 2; }
+  }
+  if (sbst_in(h, (uint16_t)(b + 0x0A), v)) return 1;
+  ddst_say("DSP read: %02X", *v);
+  return 0;
+}
+
+/* DSP reset: 2x6h = 1, 1 ms, 0, then AAh must come back.  0 = AAh came,
+   4 = no SB DSP (nothing more must be sent), 1 = access problem. */
+static int sbst_dsp_reset(HANDLE h, uint16_t b) {
+  uint8_t v = 0;
+  int r;
+  ddst_say("DSP reset: %04X = 01", (unsigned)(b + 6));
+  if (sbst_out(h, (uint16_t)(b + 6), 0x01)) return 1;
+  Sleep(1);
+  ddst_say("DSP reset: %04X = 00", (unsigned)(b + 6));
+  if (sbst_out(h, (uint16_t)(b + 6), 0x00)) return 1;
+  r = sbst_dsp_read(h, b, &v, "reset answer, AAh expected");
+  if (r == 1) return 1;
+  if (r == 2 || v != 0xAA) {
+    ddst_say("NO SB DSP: the reset answer was %s instead of AA. The card is probably not in SB mode "
+             "(or cfg58 does not map 220h): nothing more is sent to it.", r == 2 ? "missing" : (v == 0xFF ? "FF (nothing on the bus)" : "wrong"));
+    return 4;
+  }
+  return 0;
+}
+
+/* Mixer register read (2x4h = index, 2x5h = data). */
+static int sbst_mixer(HANDLE h, uint16_t b, uint8_t idx, uint8_t *v) {
+  ddst_say("mixer: %04X = %02X, read %04X", (unsigned)(b + 4), idx, (unsigned)(b + 5));
+  if (sbst_out(h, (uint16_t)(b + 4), idx) || sbst_in(h, (uint16_t)(b + 5), v)) return 1;
+  ddst_say("mixer %02Xh = %02X", idx, *v);
+  return 0;
+}
+
+/* After any stop with a transfer started: finish the channel first (driver
+   path, settled), then reset the DSP so the card drops DREQ. */
+static void sbst_emergency(HANDLE h, uint16_t b) {
+  IT8888_DDMA_FINISH_RESULT fr;
+  DWORD r;
+  ddst_say("stop path: DDMA_FINISH (mask, master clear, config read)");
+  memset(&fr, 0, sizeof(fr));
+  ioctl(h, IOCTL_IT8888_DDMA_FINISH, NULL, 0, &fr, sizeof(fr), &r);
+  ddst_say("stop path:   finish cfg04=%08X retries=%u%s", fr.CfgCmdStatus, fr.ReadRetries,
+           fr.CfgCmdStatus == 0xFFFFFFFFu ? " - IT8888 NOT RESPONDING: touch nothing, reboot" : "");
+  if (fr.CfgCmdStatus == 0xFFFFFFFFu) return;
+  ddst_say("stop path: DSP reset (2x6h = 1, 0) so the card drops its DREQ");
+  port_out8(h, (uint16_t)(b + 6), 0x01);
+  Sleep(1);
+  port_out8(h, (uint16_t)(b + 6), 0x00);
+}
+
+static int sbst_arm(HANDLE h, unsigned ch, uint32_t n, const char *tag) {
+  IT8888_DDMA_REQUEST q;
+  IT8888_DDMA_STATUS st;
+  DWORD r;
+  memset(&q, 0, sizeof(q));
+  q.Channel = (uint8_t)ch; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = 0; q.Count = n;
+  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
+  ddst_say("%s DDMA_ARM ch%u count %u (master clear, address/count/command/mode; channel stays masked)", tag, ch, (unsigned)n);
+  if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &st, sizeof(st), &r)) { ddst_say("%s DDMA_ARM failed", tag); return 1; }
+  ddst_say("%s DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)", tag);
+  if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &st, sizeof(st), &r)) { ddst_say("%s DDMA_START failed", tag); return 2; }
+  return 0;
+}
+
+static int sbst_finish(HANDLE h, const char *tag) {
+  IT8888_DDMA_FINISH_RESULT fr;
+  IT8888_CFG_ACCESS ca;
+  DWORD r;
+  ddst_say("%s throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)", tag);
+  memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+  DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+  memset(&fr, 0, sizeof(fr));
+  ioctl(h, IOCTL_IT8888_DDMA_FINISH, NULL, 0, &fr, sizeof(fr), &r);
+  ddst_say("%s   finish: cfg04=%08X retries=%u cfg54=%08X auto_finish=%u%s", tag, fr.CfgCmdStatus, fr.ReadRetries,
+           fr.Cfg54Before, fr.AutoFinishCount, fr.CfgCmdStatus == 0xFFFFFFFFu ? " - IT8888 NOT RESPONDING: stop, reboot" : "");
+  return fr.CfgCmdStatus == 0xFFFFFFFFu ? 1 : 0;
+}
+
+/* Wait `ms` from `from`, either off the bus or reading 2xEh every poll_ms
+   (each read timed; lines not flushed one by one). */
+static int sbst_wait(HANDLE h, uint16_t b, double from, double ms, unsigned poll_ms, const char *tag) {
+  unsigned polls = 0;
+  uint8_t s;
+  if (!poll_ms) {
+    ddst_say("%s nothing on the bus for %.0f ms", tag, from + ms - sbst_ms());
+    while (sbst_ms() < from + ms) Sleep(1);
+    return 0;
+  }
+  ddst_say("%s reading %04X every %u ms for %.0f ms (lines not flushed one by one)", tag, (unsigned)(b + 0x0E), poll_ms, from + ms - sbst_ms());
+  ddst_flush = 0;
+  while (sbst_ms() < from + ms) {
+    if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) { ddst_flush = 1; return 1; }
+    polls++;
+    Sleep(poll_ms);
+  }
+  ddst_flush = 1;
+  ddst_say("%s %u reads of %04X, the last %02X", tag, polls, (unsigned)(b + 0x0E), s);
+  return 0;
+}
+
+/* Read-only preflight.  1 = refuse. */
+static int sbst_preflight(HANDLE h, unsigned ch, int need_dma, unsigned force, uint32_t need_bytes) {
+  char m[256];
+  int re = ddst_reinstalled(m, sizeof(m)), ok = 1;
+  uint32_t f;
+  IT8888_INFO inf;
+  IT8888_CFG_ACCESS c58 = {0x58, 4, 0, 0}, c5c = {0x5C, 4, 0, 0}, c60 = {0x60, 4, 0, 0};
+  DWORD r;
+  ddst_say("preflight: %s", m);
+  f = ddst_features(h);
+  if ((f & 3u) != 3u && !force) { ddst_say("preflight: FAIL - driver features %08X lack the config settle bits 00000003 (install the settle driver)", f); ok = 0; }
+  if (re == 1 && !force) { ddst_say("preflight: FAIL - the driver was reinstalled after this boot started: reboot first"); ok = 0; }
+  if (re < 0 && !force) { ddst_say("preflight: FAIL - cannot tell when the driver was installed (force=1 to run anyway)"); ok = 0; }
+  memset(&inf, 0, sizeof(inf));
+  cfg_settle(h);
+  if (!ioctl(h, IOCTL_IT8888_GET_INFO, NULL, 0, &inf, sizeof(inf), &r) ||
+      !ioctl(h, IOCTL_IT8888_CFG_READ, &c58, sizeof(c58), &c58, sizeof(c58), &r) ||
+      !ioctl(h, IOCTL_IT8888_CFG_READ, &c5c, sizeof(c5c), &c5c, sizeof(c5c), &r) ||
+      !ioctl(h, IOCTL_IT8888_CFG_READ, &c60, sizeof(c60), &c60, sizeof(c60), &r)) {
+    ddst_say("preflight: FAIL - cannot read the IT8888 config");
+    return 1;
+  }
+  ddst_say("preflight: cmd/status=%08X cfg40=%08X cfg44=%08X cfg48=%08X cfg4C=%08X cfg50=%08X cfg54=%08X cfg58=%08X cfg5C=%08X cfg60=%08X ddma ch%u base=%04X started=%u",
+           inf.PciCommandStatus, inf.Cfg40, inf.Cfg44, inf.Cfg48, inf.Cfg4C, inf.Cfg50, inf.Cfg54,
+           (unsigned)c58.Value, (unsigned)c5c.Value, (unsigned)c60.Value, ch, inf.DdmaBase[ch], inf.Started);
+  if (inf.PciCommandStatus == 0xFFFFFFFFu || (uint32_t)c58.Value == 0xFFFFFFFFu) { ddst_say("preflight: FAIL - config reads all ones: the IT8888 is not answering, reboot"); return 1; }
+  if ((inf.PciCommandStatus & 0x7) != 0x7) { ddst_say("preflight: FAIL - IT8888 command register lacks I/O, memory or bus master"); ok = 0; }
+  if (inf.Cfg40 != 0x83918381u || inf.Cfg44 != 0x83B183A1u || inf.Cfg48 != 0x83D30000u ||
+      inf.Cfg4C != 0x83F383E3u || inf.Cfg50 != 0x01FFF023u || inf.Cfg54 != 0x8C003F3Fu) {
+    ddst_say("preflight: FAIL - cfg40-54 differ from what init writes (83918381 83B183A1 83D30000 83F383E3 01FFF023 8C003F3F)"); ok = 0; }
+  if ((uint32_t)c58.Value != 0xE4008220u) { ddst_say("preflight: FAIL - cfg58 is not E4008220 (SB 220h-22Fh at 8220h): run dev_sb_setup.ps1 once this boot"); ok = 0; }
+  if (!inf.Started) { ddst_say("preflight: FAIL - driver not started"); ok = 0; }
+  if (need_dma) {
+    IT8888_DMA_INFO di;
+    if (inf.DdmaBase[ch] != 0x8390) { ddst_say("preflight: FAIL - unexpected DDMA base %04X for ch%u (8390 expected)", inf.DdmaBase[ch], ch); ok = 0; }
+    memset(&di, 0, sizeof(di));
+    if (!ioctl(h, IOCTL_IT8888_DMA_INFO, NULL, 0, &di, sizeof(di), &r) || di.Size < need_bytes ||
+        di.LogicalAddress == 0 || di.LogicalAddress + di.Size > 0x01000000ull) {
+      ddst_say("preflight: FAIL - no DMA buffer below 16 MB of at least %u bytes: run `it8888ctl dma-alloc-low 65536` first", (unsigned)need_bytes);
+      ok = 0;
+    } else {
+      ddst_say("preflight: DMA buffer %u bytes at 0x%llx", di.Size, (unsigned long long)di.LogicalAddress);
+    }
+  }
+  if (!ok) return 1;
+  ddst_say("preflight: OK");
+  return 0;
+}
+
+/* 8-bit unsigned square wave, `hz` at `rate`, amplitude +-40h around 80h. */
+static void sbst_tone(uint8_t *d, uint32_t n, uint32_t rate, uint32_t hz) {
+  uint32_t half = rate / (2u * hz), i;
+  if (!half) half = 1;
+  for (i = 0; i < n; ++i) d[i] = ((i / half) & 1u) ? 0xC0 : 0x40;
+}
+
+/* pgus-check (added 2026-12-12): read-only PicoGUS control-port check for
+ * pgus_set_sb_mode_safe.ps1.  Knock (CCh to ctrl), select, read: protocol,
+ * firmware string, boot mode, SB port/type/IRQ/DMA.  Every access is timed
+ * and logged (flushed) before it runs; a refused access or one of 20 ms or
+ * more stops at once (exit 1).  Exit 4 if the card looks absent (protocol
+ * or the whole firmware string reads FFh).  Writes nothing but the knock and
+ * the register selects, which change no setting (picogus.cpp v4.1.1
+ * select_picogus only resets the string read index). */
+static int pgck_sel(HANDLE h, uint16_t ctrl, uint8_t cmd, const char *what) {
+  ddst_say("select %02X (%s): write %04X = CC, then %04X = %02X", cmd, what, ctrl, ctrl, cmd);
+  if (sbst_out(h, ctrl, 0xCC)) return 1;
+  return sbst_out(h, ctrl, cmd);
+}
+static int pgck_rd(HANDLE h, uint16_t port, uint8_t *v, const char *what) {
+  ddst_say("read %04X (%s)", port, what);
+  if (sbst_in(h, port, v)) return 1;
+  ddst_say("  %04X = %02X", port, *v);
+  return 0;
+}
+static int cmd_pgus_check(HANDLE h, int ac, char **av) {
+  uint16_t ctrl = 0x81D0;
+  char logpath[MAX_PATH] = "", fw[48];
+  uint8_t proto = 0, mode = 0, lo = 0, hi = 0, type = 0, irq = 0, dma = 0, c = 0;
+  unsigned i, n = 0, ff = 0;
+  int a, rc = 1;
+  static const char *const mn[8] = {"invalid", "GUS", "AdLib", "MPU", "PSG", "SB", "USB", "NE2000"};
+  for (a = 2; a < ac; ++a) {
+    if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
+    else if (!strncmp(av[a], "ctrl=", 5)) ctrl = (uint16_t)u32(av[a] + 5);
+    else { fprintf(stderr, "pgus-check [ctrl=0x81D0] [log=path]\n"); return 2; }
+  }
+  if (ctrl != 0x81D0) { fprintf(stderr, "ctrl must be 0x81D0 (cfg60 = E20081D0)\n"); return 2; }
+  if (!logpath[0]) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(logpath, sizeof(logpath), "pgus-check-%04u%02u%02u-%02u%02u%02u.log", st.wYear, st.wMonth, st.wDay,
+             st.wHour, st.wMinute, st.wSecond);
+  }
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
+  ddst_flush = 1;
+  sbst_dead = 0;
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  ddst_say("pgus-check: read-only PicoGUS control port check at %04X (log %s, flushed before every step)", ctrl, logpath);
+  memset(fw, 0, sizeof(fw));
+  if (pgck_sel(h, ctrl, 0x01, "protocol") || pgck_rd(h, (uint16_t)(ctrl + 2), &proto, "protocol")) goto out;
+  if (proto == 0xFF) { ddst_say("protocol reads FF: no PicoGUS answers at %04X (cfg60 not E20081D0?)", ctrl); rc = 4; goto out; }
+  if (pgck_sel(h, ctrl, 0x02, "firmware string")) goto out;
+  for (i = 0; i < sizeof(fw) - 1; ++i) {
+    if (pgck_rd(h, (uint16_t)(ctrl + 2), &c, "firmware string byte")) goto out;
+    if (c == 0) break;
+    if (c == 0xFF) ff++;
+    fw[n++] = (c >= 32 && c < 127) ? (char)c : '.';
+  }
+  if (n && ff == n) { ddst_say("firmware string is all FF: no PicoGUS answers"); rc = 4; goto out; }
+  if (pgck_sel(h, ctrl, 0x03, "boot mode") || pgck_rd(h, (uint16_t)(ctrl + 2), &mode, "boot mode")) goto out;
+  if (pgck_sel(h, ctrl, 0x06, "SB port") || pgck_rd(h, (uint16_t)(ctrl + 1), &lo, "SB port low") ||
+      pgck_rd(h, (uint16_t)(ctrl + 2), &hi, "SB port high")) goto out;
+  if (pgck_sel(h, ctrl, 0x31, "SB type") || pgck_rd(h, (uint16_t)(ctrl + 2), &type, "SB type")) goto out;
+  if (pgck_sel(h, ctrl, 0x32, "SB IRQ") || pgck_rd(h, (uint16_t)(ctrl + 2), &irq, "SB IRQ")) goto out;
+  if (pgck_sel(h, ctrl, 0x33, "SB DMA") || pgck_rd(h, (uint16_t)(ctrl + 2), &dma, "SB DMA")) goto out;
+  rc = 0;
+out:
+  /* Machine-readable summary for the script (also in the log). */
+  ddst_say("PGUS protocol=%u", proto);
+  ddst_say("PGUS fwstring=%s", fw);
+  ddst_say("PGUS bootmode=%u (%s)", mode, mode < 8 ? mn[mode] : "?");
+  ddst_say("PGUS sbport=%03X sbtype=%u sbirq=%u sbdma=%u", (unsigned)(lo | (hi << 8)), type, irq, dma);
+  ddst_say("end: pgus-check %s", rc == 0 ? "OK, nothing written" : rc == 4 ? "NO CARD ANSWERING, nothing written" : "STOPPED on an error, nothing written");
+  CloseHandle(ddst_log);
+  ddst_log = INVALID_HANDLE_VALUE;
+  return rc;
+}
+static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
+  unsigned stage = 2, ch = 1, force = 0, poll_ms = 1, poll_set = 0, count = 8, seconds = 10, rate_req = 11025, hz = 440;
+  uint32_t bytes = 2048;
+  uint16_t b = 0x8220;
+  char logpath[MAX_PATH] = "";
+  uint8_t tc, v = 0;
+  uint32_t rate;
+  int i, rc = 0, started = 0;
+  IT8888_DMA_WRITE *wr = NULL;
+  DWORD r;
+
+  if (ac > 2 && (!strcmp(av[2], "list") || !strcmp(av[2], "help"))) {
+    puts("sb-step-test [stage 2..7] [base=0x8220] [rate=11025] [bytes=2048] [count=8] [seconds=10]\n"
+         "             [poll=1] [hz=440] [ch=1] [log=path] [force=0|1]\n"
+         "PicoGUS in SB mode (IRQ 5, DMA 1) behind the IT8888. Needs this boot's init, bridge-iowin and\n"
+         "dev_sb_setup.ps1 (cfg58 = E4008220); stages 4-7 also `dma-alloc-low 65536`.\n"
+         "Run with DOSBox-X closed. One stage per run; after a freeze, reboot and read the log's last line.");
+    for (i = 2; i <= 7; ++i) printf("  stage %d: %s\n", i, sbst_what[i]);
+    return 0;
+  }
+  if (ac > 2 && !strchr(av[2], '=')) stage = (unsigned)u32(av[2]);
+  if (stage < 2 || stage > 7) { fprintf(stderr, "stage must be 2..7 (sb-step-test list)\n"); return 2; }
+  for (i = 2; i < ac; ++i) {
+    const char *a = av[i], *val = strchr(a, '=');
+    if (!val) continue;
+    val++;
+    if (!strncmp(a, "base=", 5)) b = (uint16_t)u32(val);
+    else if (!strncmp(a, "rate=", 5)) rate_req = (unsigned)u32(val);
+    else if (!strncmp(a, "bytes=", 6)) bytes = u32(val);
+    else if (!strncmp(a, "count=", 6)) count = (unsigned)u32(val);
+    else if (!strncmp(a, "seconds=", 8)) seconds = (unsigned)u32(val);
+    else if (!strncmp(a, "poll=", 5)) { poll_ms = (unsigned)u32(val); poll_set = 1; }
+    else if (!strncmp(a, "hz=", 3)) hz = (unsigned)u32(val);
+    else if (!strncmp(a, "ch=", 3)) ch = (unsigned)u32(val);
+    else if (!strncmp(a, "force=", 6)) force = (unsigned)u32(val);
+    else if (!strncmp(a, "log=", 4)) strncpy(logpath, val, sizeof(logpath) - 1);
+    else { fprintf(stderr, "unknown option %s\n", a); return 2; }
+  }
+  /* Refuse what is known to freeze or makes no sense. */
+  if (ch != 1) { fprintf(stderr, "ch must be 1 (the PicoGUS SB DMA channel; nothing drives the other DREQs)\n"); return 2; }
+  if (b != 0x8220) { fprintf(stderr, "base must be 0x8220 (cfg58 = E4008220 maps SB 220h there)\n"); return 2; }
+  if (rate_req < 4000 || rate_req > 22050) { fprintf(stderr, "rate 4000..22050 (8-bit mono, DSP time constant)\n"); return 2; }
+  if (bytes < 64 || bytes > 16384) { fprintf(stderr, "bytes 64..16384\n"); return 2; }
+  if (count < 1 || count > 100) { fprintf(stderr, "count 1..100\n"); return 2; }
+  if (seconds < 1 || seconds > 60) { fprintf(stderr, "seconds 1..60\n"); return 2; }
+  if (poll_ms > 50) { fprintf(stderr, "poll 0..50 ms\n"); return 2; }
+  if (hz < 50 || hz > 4000) { fprintf(stderr, "hz 50..4000\n"); return 2; }
+  if (stage == 7 && 8u * bytes + 2048u > 65536u) { fprintf(stderr, "stage 7: bytes at most 7936 (8 blocks + 2 KB slack in the 64 KB buffer)\n"); return 2; }
+  if (stage != 5 && !(stage == 7 && poll_set)) poll_ms = 0;    /* 5 polls; 7 only with poll= */
+  tc = (uint8_t)(256u - 1000000u / rate_req);
+  rate = 1000000u / (256u - tc);
+
+  if (!logpath[0]) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(logpath, sizeof(logpath), "sb-step-%u-%04u%02u%02u-%02u%02u%02u.log", stage, st.wYear,
+             st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
+  ddst_flush = 1;
+  sbst_dead = 0;
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  {
+    IT8888_IRQ_STATUS is;
+    memset(&is, 0, sizeof(is));
+    ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &is, sizeof(is), &r);
+    ddst_say("sb-step-test stage %u: %s", stage, sbst_what[stage]);
+    ddst_say("settings: base=%04X ch=%u rate=%u (time constant %02X = %u Hz) bytes=%u count=%u seconds=%u poll=%u ms hz=%u; driver IRQ count %u",
+             b, ch, rate_req, tc, (unsigned)rate, (unsigned)bytes, count, seconds, poll_ms, hz, is.IrqCount);
+    ddst_say("log: %s (flushed before every step; after a freeze the last line is the step that hung)", logpath);
+  }
+  if (sbst_preflight(h, ch, stage >= 4, force, stage == 7 ? 8u * bytes + 2048u : bytes)) {
+    ddst_say("preflight failed: nothing was sent to the card");
+    ddst_say("end: stage %u refused by the preflight (nothing sent)", stage);
+    CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE;
+    return 1;
+  }
+
+  /* Every stage starts with the SB check: first a plain read of 2xEh, then
+     the DSP reset.  Without AAh nothing more is sent. */
+  ddst_say("check: read %04X (DSP read status) once", (unsigned)(b + 0x0E));
+  if (sbst_in(h, (uint16_t)(b + 0x0E), &v)) { rc = 1; goto out; }
+  ddst_say("check:   %04X = %02X", (unsigned)(b + 0x0E), v);
+  rc = sbst_dsp_reset(h, b);
+  if (rc) goto out;
+  if (sbst_dsp_write(h, b, 0xE1, "version")) { rc = 1; goto out; }
+  {
+    uint8_t maj = 0, min = 0;
+    if (sbst_dsp_read(h, b, &maj, "version major") || sbst_dsp_read(h, b, &min, "version minor")) { rc = 1; goto out; }
+    ddst_say("DSP version %u.%02u (%s)", maj, min,
+             maj == 1 ? "SB 1.x" : maj == 2 ? "SB 2.0" : maj == 3 ? "SB Pro" : maj == 4 ? "SB16" : "unexpected");
+  }
+  if (stage == 2) goto out;
+
+  if (stage == 3) {
+    IT8888_IRQ_STATUS i0, i1;
+    uint8_t m0 = 0, m1 = 0, m2 = 0, s = 0;
+    memset(&i0, 0, sizeof(i0)); memset(&i1, 0, sizeof(i1));
+    sbst_mixer(h, b, 0x82, &m0);        /* SB Pro/16 IRQ status; older types may not answer */
+    if (sbst_dead) { rc = 1; goto out; }
+    ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &i0, sizeof(i0), &r);
+    if (sbst_dsp_write(h, b, 0xF2, "raise the 8-bit IRQ")) { rc = 1; goto out; }
+    Sleep(10);
+    ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &i1, sizeof(i1), &r);
+    ddst_say("driver IRQ count %u -> %u (%s)", i0.IrqCount, i1.IrqCount,
+             i1.IrqCount != i0.IrqCount ? "an ISA IRQ reached the host" : "no IRQ reached the host: expected, the bridge synthesizes it");
+    if (sbst_mixer(h, b, 0x82, &m1)) { rc = 1; goto out; }
+    ddst_say("acknowledge: read %04X", (unsigned)(b + 0x0E));
+    if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) { rc = 1; goto out; }
+    if (sbst_mixer(h, b, 0x82, &m2)) { rc = 1; goto out; }
+    ddst_say("mixer 82h before %02X, after F2h %02X, after the acknowledge %02X: %s", m0, m1, m2,
+             ((m1 & 1) && !(m2 & 1)) ? "8-bit IRQ raised and acknowledged" :
+             (m1 == 0xFF ? "no mixer answer (older SB type): judge by no hang" : "IRQ bit did not behave as expected (note it, not fatal)"));
+    goto out;
+  }
+
+  /* DMA stages. */
+  wr = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wr));
+  if (!wr) { rc = 1; goto out; }
+  {
+    uint32_t n = stage == 7 ? 8u * bytes + 2048u : bytes;
+    sbst_tone(wr->Data, n, rate, hz);
+    wr->Offset = 0; wr->Count = n;
+    ddst_say("DMA_WRITE %u bytes of a %u Hz square wave into the host buffer", (unsigned)n, hz);
+    if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r)) { rc = 1; goto out; }
+  }
+  if (sbst_dsp_write(h, b, 0xD1, "speaker on") || sbst_dsp_write(h, b, 0x40, "set time constant") ||
+      sbst_dsp_write(h, b, tc, "time constant")) { rc = 1; goto out; }
+
+  if (stage >= 4 && stage <= 6) {
+    unsigned blk, nblk = stage == 6 ? count : 1;
+    double ms = (double)bytes * 1000.0 / (double)rate;
+    for (blk = 1; blk <= nblk && !rc; ++blk) {
+      char tag[16];
+      double t0;
+      uint8_t m = 0, s = 0;
+      snprintf(tag, sizeof(tag), "#%u", blk);
+      i = sbst_arm(h, ch, bytes, tag);
+      if (i) { if (i == 2) sbst_emergency(h, b); rc = 1; break; }
+      started = 1;
+      if (sbst_dsp_write(h, b, 0x14, "8-bit single-cycle DMA output") ||
+          sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "length-1 low") ||
+          sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "length-1 high: the card starts asking for data")) { rc = 1; break; }
+      t0 = sbst_ms();
+      ddst_say("%s playing %u bytes, %.1f ms at %u Hz", tag, (unsigned)bytes, ms, (unsigned)rate);
+      if (sbst_wait(h, b, t0, ms + 5.0, poll_ms, tag)) { rc = 1; break; }
+      if (sbst_finish(h, tag)) { rc = 1; started = 0; break; }
+      started = 0;
+      if (!poll_ms) {
+        if (sbst_mixer(h, b, 0x82, &m)) { rc = 1; break; }
+        ddst_say("%s block end IRQ %s (mixer 82h = %02X)", tag, m == 0xFF ? "unknown (no mixer)" : (m & 1) ? "pending: the card finished the block" : "NOT pending", m);
+      }
+      ddst_say("%s acknowledge: read %04X", tag, (unsigned)(b + 0x0E));
+      if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) { rc = 1; break; }
+      if (!poll_ms && m != 0xFF && !(m & 1)) {
+        ddst_say("%s the card did not report the block done: DSP reset to drop any DREQ, stopping", tag);
+        sbst_dsp_reset(h, b);
+        rc = 1; break;
+      }
+    }
+  } else {
+    /* Stage 7: auto-init.  The DSP block is `bytes`; the host buffer holds 8
+       blocks + 2 KB slack; each segment is armed for all of it and finished
+       after 8 blocks of time, then armed again (the card waits on DREQ in
+       between, as with the bridge). */
+    uint32_t seg = 8u * bytes, armed = seg + 2048u;
+    double seg_ms = (double)seg * 1000.0 / (double)rate, t0;
+    unsigned nseg = (unsigned)((seconds * 1000.0 + seg_ms - 1.0) / seg_ms), k;
+    uint8_t s = 0;
+    if (sbst_dsp_write(h, b, 0x48, "set block size") ||
+        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "block-1 low") ||
+        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "block-1 high")) { rc = 1; goto out; }
+    for (k = 1; k <= nseg && !rc; ++k) {
+      char tag[16];
+      snprintf(tag, sizeof(tag), "seg %u/%u", k, nseg);
+      i = sbst_arm(h, ch, armed, tag);
+      if (i) { if (i == 2) sbst_emergency(h, b); rc = 1; started = 0; break; }
+      started = 1;
+      if (k == 1 && sbst_dsp_write(h, b, 0x1C, "8-bit auto-init DMA output: the card starts asking")) { rc = 1; break; }
+      t0 = sbst_ms();
+      if (k == nseg) {
+        if (sbst_dsp_write(h, b, 0xDA, "exit auto-init after the current block")) { rc = 1; break; }
+      }
+      if (sbst_wait(h, b, t0, k == nseg ? (double)bytes * 1000.0 / rate + 5.0 : seg_ms, poll_ms, tag)) { rc = 1; break; }
+      if (sbst_finish(h, tag)) { rc = 1; started = 0; break; }
+      started = 0;
+    }
+    if (!rc) {
+      ddst_say("acknowledge: read %04X", (unsigned)(b + 0x0E));
+      if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) rc = 1;
+    }
+  }
+  if (!rc && !sbst_dead) sbst_dsp_write(h, b, 0xD3, "speaker off");
+
+out:
+  if (started) sbst_emergency(h, b);
+  if (rc == 4)
+    ddst_say("end: stage %u: NO SB DSP at %04X, nothing more was sent (card not in SB mode?), no freeze", stage, b);
+  else
+    ddst_say("end: stage %u %s", stage, rc ? "STOPPED on an error (see above)" : "done, no freeze");
+  CloseHandle(ddst_log);
+  ddst_log = INVALID_HANDLE_VALUE;
+  free(wr);
+  return rc;
+}
+
 /*
  * ddma-precheck [label] [rp=B:D.F] (added 2026-12-12): READ-ONLY snapshot of
  * the PCIe root port, the IT8893E PCIe-PCI bridge and the IT8888G before any
@@ -10364,7 +10887,7 @@ done:
   return 0;
 }
 static void usage(void) {
-  puts("it8888ctl commands:\n info io-timing ddma-step-test ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
+  puts("it8888ctl commands:\n info io-timing ddma-step-test sb-step-test pgus-check ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
        "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
        "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test gus-ddma-wav-stream\n irq-status "
        "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
@@ -10388,6 +10911,10 @@ int main(int ac, char **av) {
     rc = cmd_ddma_precheck(h, ac, av);
   else if (IS("ddma-step-test"))
     rc = cmd_ddma_step_test(h, ac, av);
+  else if (IS("sb-step-test"))
+    rc = cmd_sb_step_test(h, ac, av);
+  else if (IS("pgus-check"))
+    rc = cmd_pgus_check(h, ac, av);
   else if (IS("io-timing"))
     rc = cmd_io_timing(h, ac, av);
   else if (IS("dumpcfg"))

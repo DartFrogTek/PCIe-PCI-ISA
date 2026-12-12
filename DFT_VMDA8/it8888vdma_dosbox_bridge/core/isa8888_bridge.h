@@ -105,6 +105,7 @@ typedef struct isa8888_config {
      base+102h..105h.  The PicoGUS misses voice stops written in a burst
      (2026-12-11, attract-mode drone).  0 = off; DOSBox-X default 50 (100 and 50 both proven drone-free). */
   uint32_t gus_reg_gap_us;
+  uint32_t gus_watch_ms;   /* GUS: sample rollover voice positions every this many ms (0 = off) */
   /* GUS PIO uploads in batches of port writes (one driver call per batch)
      when the backend has port_batch.  1 = off (gus batch = off). */
   int gus_batch_off;
@@ -194,6 +195,13 @@ typedef struct isa8888_stats {
   uint32_t ddma_fallbacks; /* switches from DDMA to PIO uploads after a failure */
   uint32_t gus_skips;      /* GUS DMA requests not run (limit, bad 8237 state, ...): guest gets TC without data */
   uint32_t irqs_raised;    /* IRQs raised to the guest (polled card status and bridge latches) */
+  uint32_t irq_polls;      /* GUS: extra status polls (gus irq poll us) */
+  uint32_t watch_samples;  /* GUS voice watch: positions read */
+  uint32_t watch_escapes;  /* GUS voice watch: a rollover voice over 1 KB past its end */
+  uint32_t dram_pokes;     /* GUS: guest DRAM pokes (3x7 writes) */
+  uint32_t dram_reads;     /* GUS: guest DRAM peeks (3x7 reads) */
+  uint32_t dram_reads_known;     /* of those, at bytes the guest had poked or uploaded */
+  uint32_t dram_read_mismatches; /* of those, the card gave a different value */
   uint64_t dma_bytes;
   uint32_t pio_uploads;   /* GUS uploads done by PIO */
   uint64_t pio_bytes;     /* bytes the guest uploaded */
@@ -239,6 +247,9 @@ void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked);
 
 /* Call about once per emulated millisecond. */
 void isa8888_tick(isa8888_bridge *br);
+/* GUS: one extra card IRQ status poll (call it between ticks for a faster
+   wave IRQ; the host decides how often). */
+void isa8888_poll_irq(isa8888_bridge *br);
 
 /* Stop everything now (emulator reset, pause or exit). */
 void isa8888_quiesce(isa8888_bridge *br);
@@ -246,6 +257,8 @@ void isa8888_quiesce(isa8888_bridge *br);
 /* 1 once the IT8888 stopped answering; all I/O is refused from then on. */
 int isa8888_is_dead(const isa8888_bridge *br);
 void isa8888_get_stats(const isa8888_bridge *br, isa8888_stats *out);
+/* 1 while GUS uploads go by DDMA (0 after a refusal at start or a fallback). */
+int isa8888_gus_uploads_ddma(const isa8888_bridge *br);
 
 #ifdef __cplusplus
 }

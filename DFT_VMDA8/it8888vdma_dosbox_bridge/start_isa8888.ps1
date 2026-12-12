@@ -31,6 +31,9 @@ param(
     [string]$Ctl = "..\it8888vdma_win10_predosbox\dist\Debug_x64\it8888ctl.exe"
 )
 $ErrorActionPreference = "Stop"
+# 2026-12-12: -Card sb is retired.  The person remembers the earlier SB freeze
+# at this script; the SB procedure uses dev_sb_setup.ps1 (SB_STEP_TEST_REVIEW.md).
+if ($Card -eq "sb") { throw "start_isa8888.ps1 -Card sb is retired: use dev_sb_setup.ps1 (see SB_STEP_TEST_REVIEW.md). Nothing was run." }
 if (-not (Test-Path $Ctl)) { throw "Missing $Ctl" }
 function Run { & $Ctl @args; if ($LASTEXITCODE -ne 0) { throw "it8888ctl $($args -join ' ') failed" } }
 

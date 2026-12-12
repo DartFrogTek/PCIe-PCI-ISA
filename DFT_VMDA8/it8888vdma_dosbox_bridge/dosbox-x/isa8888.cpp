@@ -24,6 +24,7 @@
 #include "mem.h"
 #include "paging.h"
 #include "pic.h"
+#include "pic.h"
 #include "dma.h"
 #include "timer.h"
 #include "setup.h"
@@ -41,6 +42,7 @@ static struct {
     bool backend_open = false;
     bool dma_hooked = false;
     bool tick_added = false;
+    int irq_poll_us = 0;      /* gus irq poll us (0 = off) */
     bool dead_reported = false;
     FILE *trace = NULL;
     double trace_t0 = 0.0;
@@ -146,6 +148,14 @@ static void isa8888_hook_dma(void) {
     c->Register_Callback(isa8888_dma_callback);
 }
 
+/* gus irq poll us: an extra card IRQ status poll every this many us of
+   emulated time, between the 1 ms ticks. */
+static void isa8888_poll_event(Bitu /*val*/) {
+    if (!isa.br || isa.irq_poll_us <= 0) return;
+    isa8888_poll_irq(isa.br);
+    PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
+}
+
 static void isa8888_tick_handler(void) {
     if (!isa.br) return;
     isa8888_hook_dma();
@@ -159,6 +169,7 @@ static void isa8888_tick_handler(void) {
 /* ---- lifetime ---- */
 
 static void isa8888_stop(void) {
+    PIC_RemoveEvents(isa8888_poll_event);
     if (isa.tick_added) {
         TIMER_DelTickHandler(isa8888_tick_handler);
         isa.tick_added = false;
@@ -180,6 +191,15 @@ static void isa8888_stop(void) {
                 (unsigned)st.ddma_arms, (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts,
                 (unsigned)st.ddma_fallbacks, (unsigned)st.gus_skips,
                 (unsigned)st.irqs_raised, (unsigned)isa8888_win32_watchdog_count(&isa.be));
+        if (st.watch_samples)
+            LOG_MSG("ISA8888: GUS voice watch: %u positions read, %u found a voice over 1 KB past its end",
+                    (unsigned)st.watch_samples, (unsigned)st.watch_escapes);
+        if (st.irq_polls)
+            LOG_MSG("ISA8888: %u extra GUS IRQ status polls (gus irq poll us)", (unsigned)st.irq_polls);
+        if (st.dram_pokes || st.dram_reads)
+            LOG_MSG("ISA8888: GUS DRAM pokes %u, peeks %u (%u of bytes the guest had written), %u peeks gave a different value",
+                    (unsigned)st.dram_pokes, (unsigned)st.dram_reads,
+                    (unsigned)st.dram_reads_known, (unsigned)st.dram_read_mismatches);
         if (st.pio_uploads)
             LOG_MSG("ISA8888: %u GUS uploads by PIO (%llu bytes, %llu changed and written)",
                     (unsigned)st.pio_uploads, (unsigned long long)st.pio_bytes,
@@ -238,6 +258,10 @@ static void isa8888_start(Section *sec) {
     isa.cfg.gus_pio_dword = section->Get_bool("gus pio dword") ? 1 : 0;
     isa.cfg.gus_irq_trace = section->Get_bool("gus irq trace") ? 1 : 0;
     isa.cfg.gus_reg_gap_us = (uint32_t)section->Get_int("gus reg write gap us");
+    {
+        const int wm = section->Get_int("gus voice watch ms");
+        isa.cfg.gus_watch_ms = wm > 0 ? (uint32_t)wm : 0;
+    }
     isa.cfg.gus_pio_noskip = section->Get_bool("gus pio skip") ? 0 : 1;
     isa.cfg.gus_pio_verify = section->Get_bool("gus pio verify") ? 1 : 0;
     isa.cfg.gus_upload_ddma = std::string(section->Get_string("gus upload")) == "ddma" ? 1 : 0;
@@ -320,8 +344,14 @@ static void isa8888_start(Section *sec) {
     isa8888_hook_dma();
     TIMER_AddTickHandler(isa8888_tick_handler);
     isa.tick_added = true;
+    isa.irq_poll_us = kind == ISA8888_CARD_GUS ? section->Get_int("gus irq poll us") : 0;
+    if (isa.irq_poll_us > 0) {
+        if (isa.irq_poll_us < 50) isa.irq_poll_us = 50;
+        PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
+        LOG_MSG("ISA8888: GUS IRQ status also polled every %d us", isa.irq_poll_us);
+    }
     LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
-            kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa.cfg.gus_upload_ddma ? ", uploads by DDMA" : ", uploads by PIO") : "");
+            kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ? ", uploads by DDMA" : ", uploads by PIO") : "");
 }
 
 static void ISA8888_ShutDown(Section * /*sec*/) { isa8888_stop(); }
@@ -396,11 +426,12 @@ void ISA8888_AddConfigSection(void) {
 
     {
         const char *uploads[] = { "pio", "ddma", 0 };
-        Pstring = secprop->Add_string("gus upload", Property::Changeable::OnlyAtStart, "pio");
+        Pstring = secprop->Add_string("gus upload", Property::Changeable::OnlyAtStart, "ddma");
         Pstring->Set_values(uploads);
         Pstring->Set_help("How a GUS DMA upload reaches the card's DRAM:\n"
-                          "  pio   the CPU writes it byte by byte, no DDMA (default; slower, but never arms DMA)\n"
-                          "  ddma  real IT8888 DDMA (locked the PC at Doom's upload rate on 2026-12-11)");
+                          "  ddma  real IT8888 DDMA (default; proven 2026-12-12). Needs an it8888vdma that reports\n"
+                          "        DDMA config settle; otherwise, and after any failed upload, the bridge uses pio.\n"
+                          "  pio   the CPU writes it byte by byte, never arms DMA");
     }
 
     {
@@ -453,6 +484,14 @@ void ISA8888_AddConfigSection(void) {
     Pstring = secprop->Add_string("trace file", Property::Changeable::OnlyAtStart, "");
     Pstring->Set_help("Write every bridge message and each DMA step to this file, flushed to disk\n"
                       "line by line, so it survives a hard freeze. Empty = off.");
+
+    Pint = secprop->Add_int("gus voice watch ms", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("GUS: every this many ms (real time), read the card position of each voice left running\n"
+                   "with rollover and no loop, and log any that ran over 1 KB past its end. 0 (default) = off.");
+
+    Pint = secprop->Add_int("gus irq poll us", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("GUS: also read the card's IRQ status every this many us of emulated time (min 50),\n"
+                   "so a voice IRQ reaches the game sooner. 0 (default) = only the 'status poll ms' poll.");
 
     Pint = secprop->Add_int("status poll ms", Property::Changeable::OnlyAtStart, 2);
     Pint->Set_help("GUS: read the card's IRQ status port every this many ms of emulated time.\n"
