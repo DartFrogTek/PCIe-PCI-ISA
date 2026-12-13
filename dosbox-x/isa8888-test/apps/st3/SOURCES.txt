@@ -1,0 +1,4 @@
+Scream Tracker 3.21 by Sami Tammilehto / Future Crew. Freeware (ST3.DOC section 1.3: free to distribute, no money involved).
+Downloaded 2026-12-11 from https://files.scene.org/get/resources/music/trackers/scrmt321.zip
+File: download\scrmt321.zip, 183556 bytes, SHA-256 B24A25FAFF9EE424E95B8F3DA5C3ED25CCA37CCA5FB6E81B8F61F30C29C49C6E
+Unpacked unchanged into c\ (the DOS drive D: in -App st3). Example song: ARMANI.S3M.

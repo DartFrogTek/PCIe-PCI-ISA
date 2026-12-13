@@ -1,0 +1,30 @@
+
+P_Init: Checking cmd-line parameters...
+Playing demo demo1.lmp.
+V_Init: allocate screens.
+M_LoadDefaults: Load system defaults.
+	default file: doomsb.cfg
+Z_Init: Init zone memory allocation daemon. 
+DPMI memory: 0xd72000, 0x800000 allocated for zone
+W_Init: Init WADfiles.
+	adding doom1.wad
+	couldn't open demo1.lmp
+	shareware version.
+M_Init: Init miscellaneous info.
+R_Init: Init DOOM refresh daemon - [                   ]...................
+P_Init: Init Playloop state.
+I_Init: Setting up machine state.
+I_StartupDPMI
+I_StartupMouse
+I_StartupJoystick
+I_StartupKeyboard
+I_StartupSound
+I_StartupTimer()
+  calling DMX_Init
+D_CheckNetGame: Checking network game status.
+startskill 2  deathmatch: 0  startmap: 1  startepisode: 1
+player 1 of 1 (1 nodes)
+S_Init: Setting up sound.
+HU_Init: Setting up heads up display.
+ST_Init: Init status bar.
+timed 5026 gametics in 5221 realtics

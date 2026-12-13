@@ -1,0 +1,4 @@
+Second Reality by Future Crew (1993). Freeware (README.1ST: freely distributable without modifications, no money charged).
+Downloaded 2026-12-11 from https://files.scene.org/get/parties/1993/assembly93/demo/2nd_real.zip
+File: download\2nd_real.zip, 2122910 bytes, SHA-256 9DFDB9C312D736003CC363B151B6F366C481B3BD3BB78233CFFF72AE677C5C95
+Unpacked unchanged into c\ (the DOS drive D: in -App secondreality).

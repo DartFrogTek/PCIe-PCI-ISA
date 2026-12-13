@@ -1,0 +1,5 @@
+      0.000 [emu      0.900] bridge starting (first column: real ms since start)
+     10.838 [emu      0.900] opening the it8888vdma driver
+     17.422 [emu      0.900] creating the bridge (allocates the DMA buffer if DMA is on)
+ 142243.467 [emu 140432.000] GUS: stopping all voices and putting the GF1 in reset
+ 142253.698 [emu 140432.000] bridge stopped

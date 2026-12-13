@@ -1,0 +1,82 @@
+﻿=== ISA8888 GUS Doom dev run 2026-12-12 07:15:00 ===
+(-ReportOnly: report from the existing files, nothing was run)
+
+--- isa8888.log, ISA8888 lines:
+Logging: opened logfile 'C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\isa8888.log' successfully. All further logging will go to this file.
+ISA8888: GUS uploads: batched port writes (it8888vdma PORT_BATCH)
+ISA8888: GUS uploads: one 32-bit write per changed byte (gus pio dword)
+ISA8888: guest ports 240-24F -> real 8240-824F
+ISA8888: guest ports 340-347 -> real 8340-8347
+ISA8888: GUS IRQ status also polled every 250 us
+ISA8888: gus card at 240h, IRQ 5, DMA 1, uploads by PIO
+ISA8888: 442471 port reads, 2069352 port writes, 0 DDMA transfers (0 bytes, 0 without TC, 0 fallbacks to PIO), 0 GUS DMA requests skipped, 21593 IRQs raised to the guest, 0 watchdog finishes
+ISA8888: 152740 extra GUS IRQ status polls (gus irq poll us)
+ISA8888: GUS DRAM pokes 20400, peeks 48996 (48988 of bytes the guest had written), 0 peeks gave a different value
+ISA8888: 9340 GUS uploads by PIO (1499831 bytes, 1207217 changed and written)
+ISA8888: GUS port batches: 6040 calls, 1273713 port writes, 7314041 us in all
+ISA8888: GUS voice register gap: 106622 waits, 4292692 us in all
+ISA8888: port access time: 13978704 us total, 5 us average, 9372 us slowest
+
+--- trace.txt: 267476 lines, 9340 uploads. Warnings:
+GUS DRAM read check: 0 peeks gave a different value (0 logged in the trace), first ones:
+GUS DRAM pokes and peeks at 256K boundaries (memory sizing), first ones:
+   7129.213 [emu   6440.766] GUS DRAM peek 00000 -> 40 (never written)
+   7129.320 [emu   6440.777] GUS DRAM poke 00000 = 55 (a 256K boundary: memory sizing?)
+   7129.408 [emu   6440.787] GUS DRAM peek 00000 -> 55 (as put there)
+   7129.444 [emu   6440.792] GUS DRAM poke 00000 = 00 (a 256K boundary: memory sizing?)
+   7129.526 [emu   6440.803] GUS DRAM peek 00000 -> 00 (as put there)
+   7129.563 [emu   6440.808] GUS DRAM poke 00000 = AA (a 256K boundary: memory sizing?)
+   7129.641 [emu   6440.818] GUS DRAM peek 00000 -> AA (as put there)
+   7129.676 [emu   6440.823] GUS DRAM poke 00000 = FF (a 256K boundary: memory sizing?)
+   7129.757 [emu   6440.833] GUS DRAM peek 00000 -> FF (as put there)
+   7129.794 [emu   6440.838] GUS DRAM poke 00000 = 40 (a 256K boundary: memory sizing?)
+   7129.886 [emu   6440.849] GUS DRAM poke 00000 = 00 (a 256K boundary: memory sizing?)
+   7130.390 [emu   6440.926] GUS DRAM peek 40000 -> A0 (never written)
+   7130.456 [emu   6440.936] GUS DRAM poke 40000 = 55 (a 256K boundary: memory sizing?)
+   7130.550 [emu   6440.947] GUS DRAM peek 40000 -> 55 (as put there)
+   7130.588 [emu   6440.952] GUS DRAM poke 40000 = 00 (a 256K boundary: memory sizing?)
+   7130.663 [emu   6440.962] GUS DRAM peek 40000 -> 00 (as put there)
+PIO: 9340 uploads, 785 us average, 9387 us worst, 1,207,217 of 1,499,831 bytes changed, 136 port writes per upload
+Speed: 38.2 s emulated in 47.5 s real = 80%; 245 uploads per emulated second
+16-bit address writes on
+--- trace.txt, last 40 lines (PIO upload lines left out):
+  45625.124 [emu  38177.033] GUS IRQ raise: status A0 (was 20)
+  45625.194 [emu  38177.040] GUS voice  0 reg 04 = 1A37
+  45625.269 [emu  38177.042] GUS voice  0 reg 05 = 3E00
+  45625.335 [emu  38177.046] GUS voice  0 reg 0D = 44 (4060 us after the last)
+  45625.390 [emu  38177.048] GUS voice  0 reg 0D = 44 (55 us after the last)
+  45625.451 [emu  38177.050] GUS voice  0 reg 00 = 20 (61 us after the last)
+  45625.506 [emu  38177.052] GUS voice  0 reg 00 = 20 (55 us after the last)
+  45625.566 [emu  38177.057] GUS reg 8F read: E0 (voice 0)
+  45625.595 [emu  38177.061] GUS IRQ raise: status 20 (was A0)
+  45626.409 [emu  38177.130] GUS IRQ raise: status A0 (was 20)
+  45626.445 [emu  38177.138] GUS voice  0 reg 04 = 1A37
+  45626.510 [emu  38177.139] GUS voice  0 reg 05 = 3E00
+  45626.575 [emu  38177.143] GUS voice  0 reg 0D = 44 (1069 us after the last)
+  45626.629 [emu  38177.145] GUS voice  0 reg 0D = 44 (55 us after the last)
+  45626.690 [emu  38177.147] GUS voice  0 reg 00 = 20 (60 us after the last)
+  45626.745 [emu  38177.149] GUS voice  0 reg 00 = 20 (55 us after the last)
+  45626.822 [emu  38177.156] GUS IRQ raise: status 20 (was A0)
+  45626.847 [emu  38177.200] GUS IRQ lower (was 20)
+  45627.144 [emu  38177.555] GUS IRQ raise: status 80 (was 00)
+  45627.177 [emu  38177.562] GUS voice  0 reg 04 = 1A37
+  45627.243 [emu  38177.564] GUS voice  0 reg 05 = 3E00
+  45627.327 [emu  38177.568] GUS voice  0 reg 0D = 44 (582 us after the last)
+  45627.382 [emu  38177.570] GUS voice  0 reg 0D = 44 (55 us after the last)
+  45627.442 [emu  38177.572] GUS voice  0 reg 00 = 20 (60 us after the last)
+  45627.496 [emu  38177.574] GUS voice  0 reg 00 = 20 (55 us after the last)
+  45627.574 [emu  38177.581] GUS IRQ lower (was 80)
+  45628.376 [emu  38181.700] GUS IRQ raise: status 20 (was 00)
+  45628.421 [emu  38181.712] GUS reg 8F read: 61 (voice 1, wave)
+  45629.076 [emu  38181.733] GUS IRQ raise: status A0 (was 20)
+  45629.112 [emu  38181.740] GUS voice  1 reg 04 = 1A3A
+  45629.177 [emu  38181.741] GUS voice  1 reg 05 = FE00
+  45629.242 [emu  38181.745] GUS voice  1 reg 0D = 44 (1745 us after the last)
+  45629.299 [emu  38181.748] GUS voice  1 reg 0D = 44 (58 us after the last)
+  45629.360 [emu  38181.749] GUS voice  1 reg 00 = 20 (61 us after the last)
+  45629.415 [emu  38181.752] GUS voice  1 reg 00 = 20 (55 us after the last)
+  45629.475 [emu  38181.757] GUS reg 8F read: E1 (voice 1)
+  45629.496 [emu  38181.760] GUS IRQ raise: status 20 (was A0)
+  45629.573 [emu  38181.950] GUS IRQ lower (was 20)
+  47500.779 [emu  38186.000] GUS: stopping all voices and putting the GF1 in reset
+  47507.972 [emu  38186.000] bridge stopped

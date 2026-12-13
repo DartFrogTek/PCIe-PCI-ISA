@@ -1,0 +1,11 @@
+      0.000 [emu      0.900] bridge starting (first column: real ms since start)
+     14.953 [emu      0.900] opening the it8888vdma driver
+     21.139 [emu      0.900] SB: reading the IT8888 I/O windows (cfg58, 5C, 60)
+     27.131 [emu      0.900] SB: cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220
+     38.808 [emu      0.900] SB: rule 6 guard read port 822C
+     44.513 [emu      0.900] creating the bridge (allocates the DMA buffer if DMA is on)
+   2697.477 [emu   2045.201] SB ring: armed once for the session after the guest's time constant (40h A6): 32768-byte ring on channel 1, guard read + gate first; no DDMA call after this until exit
+   2704.114 [emu   2045.209] SB ring: transfer 1: DSP 14h, single cycle, 12 bytes at 11111 Hz; guest 8237 ch 1: 4EDA0h, 12 bytes (now at +0), single
+   2708.628 [emu   2046.046] SB ring: transfer 2: DSP 1Ch, auto-init, 128 bytes a block at 11111 Hz; guest 8237 ch 1: 4EDA0h, 4096 bytes (now at +0), auto-init
+ 156933.870 [emu 155125.000] SB ring exit: DAh, block-end IRQ 1025 us later (mixer 82h = 71): the card has stopped asking; finish
+ 156939.708 [emu 155125.000] bridge stopped
