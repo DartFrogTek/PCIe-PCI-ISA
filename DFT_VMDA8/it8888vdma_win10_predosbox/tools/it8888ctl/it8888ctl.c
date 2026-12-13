@@ -10798,6 +10798,162 @@ static int sbst_apo_version(HANDLE h, uint16_t b) {
   return 0;
 }
 
+/* mode=scloop (2026-12-13): Scream Tracker 3 and Second Reality on SB 2.0, as
+   the DOSBox-X bridge passes them on (SB_STEP_TEST_REVIEW.md sections 39-40).
+   One new thing per step, all with the session ring armed after the 40h and
+   a read of base+0 after every card write:
+     step=1  20000 Hz plain auto-init session (256-byte blocks, DAh stop): only
+             the rate is new (a DMA byte every 50 us instead of 90 us)
+     step=2  three 14h 04 00 (5 bytes, single cycle) at 8000 Hz on the armed
+             ring, each waiting for its block-end IRQ (the programs' detection)
+     step=3  14h E8 FD (65001 bytes) at 20000 Hz, re-issued once at its IRQ;
+             the second one ends by itself; idle exit (about 6.5 s of tone)
+     step=4  the same, the second one stopped 1 s in by the bridge's exit:
+             DSP reset on the live channel, 2 ms, read base+Ch, finish
+     step=5  ST3's restart: the first stopped 1 s in by the program's reset
+             (AAh read), D3h, reset, D3h, reset, D1h, 40h, 14h E8 FD; that one
+             ends by itself; idle exit
+   PicoGUS v4.1.1 sbdsp.cpp (read): a single cycle's last byte raises the IRQ,
+   clears dma_enabled and chains no request, so DREQ is low (506-511); a DSP
+   reset (value 1, 1138-1148) and D0h call sbdsp_dma_disable (307-314), which
+   clears dma_enabled and dma_pending but never cancels the request the PIO
+   already holds, in single cycle as in auto-init: one more DACK, which the
+   live ring gives within microseconds. */
+static int scl_states(HANDLE h, uint16_t b, const char *when) {
+  uint8_t m = 0, sc = 0, se = 0;
+  if (sbst_in(h, (uint16_t)(b + 5), &m) || sbst_in(h, (uint16_t)(b + 0x0C), &sc) || sbst_in(h, (uint16_t)(b + 0x0E), &se)) return 1;
+  ddst_say("scloop: states %s: mixer 82h = %02X (%s), %04X = %02X (bit 7 %s), %04X = %02X (bit 7 %s; this read also acknowledges any 8-bit IRQ)",
+           when, m, m == 0xFF ? "no mixer answer" : (m & 1) ? "an 8-bit block-end IRQ was pending" : "no block-end IRQ pending",
+           (unsigned)(b + 0x0C), sc, (sc & 0x80) ? "set: DSP busy" : "clear: DSP ready",
+           (unsigned)(b + 0x0E), se, (se & 0x80) ? "set: a byte waits" : "clear: nothing to read");
+  return 0;
+}
+/* Mixer 82h bit 0 from 25 ms before the expected block end (sleeping before
+   that), every 1 ms (0.1 ms for short blocks), until 0.5 % + 100 ms late. */
+static int scl_wait_irq(HANDLE h, uint16_t b, double t0, double exp_ms, double *seen) {
+  double lim = exp_ms * 1.005 + 100.0, step = exp_ms < 20.0 ? 0.1 : 1.0, t;
+  *seen = -1.0;
+  while (sbst_ms() < t0 + exp_ms - 25.0) Sleep(1);
+  ddst_flush = 0;
+  while ((t = sbst_ms()) < t0 + lim) {
+    uint8_t m = 0;
+    double until;
+    if (sbst_mix82(h, b, &m)) { ddst_flush = 1; return 1; }
+    if (m != 0xFF && (m & 1)) { *seen = sbst_ms() - t0; sbst_last_irq_t = sbst_ms(); break; }
+    until = t + step;
+    while (sbst_ms() < until) YieldProcessor();
+  }
+  ddst_flush = 1;
+  return 0;
+}
+/* The bridge's exit with a single cycle still playing (ses_exit): reset on
+   the live channel, a read of base+0 after each write, 2 ms. */
+static int scl_bridge_reset(HANDLE h, uint16_t b) {
+  uint8_t s = 0;
+  ddst_say("scloop: DSP reset on the live channel, as the bridge's exit does it: %04X = 01, read %04X, %04X = 00, read %04X, then 2 ms for the card's last request (the live ring serves it)",
+           (unsigned)(b + 6), (unsigned)b, (unsigned)(b + 6), (unsigned)b);
+  if (sbst_out(h, (uint16_t)(b + 6), 0x01) || sbst_in(h, b, &s)) return 1;
+  sbst_spin_ms(0.01);
+  if (sbst_out(h, (uint16_t)(b + 6), 0x00) || sbst_in(h, b, &s)) return 1;
+  sbst_spin_ms(2.0);
+  return 0;
+}
+static int scl_finish(HANDLE h, uint16_t b, int *started) {
+  uint8_t s = 0;
+  int rc;
+  ddst_say("scloop: read %04X so the last card access before the finish is a read", (unsigned)(b + 0x0C));
+  if (sbst_in(h, (uint16_t)(b + 0x0C), &s)) return 1;
+  rc = sbst_finish(h, "scloop") ? 1 : 0;
+  *started = 0;
+  if (!rc) {
+    ddst_say("scloop acknowledge: read %04X", (unsigned)(b + 0x0E));
+    if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) rc = 1;
+  }
+  return rc;
+}
+/* No block-end IRQ: the card may still be asking: the bridge's stop. */
+static int scl_no_irq(HANDLE h, uint16_t b, int *started, const char *what, double lim) {
+  ddst_say("scloop: %s: NO block-end IRQ within %.0f ms: the card may still be playing; stopping it with a DSP reset on the live channel", what, lim);
+  if (scl_bridge_reset(h, b)) return 1;
+  sbst_live = 0;
+  if (scl_states(h, b, "after the stop")) return 1;
+  scl_finish(h, b, started);
+  return 1;
+}
+static int sbst_scloop(HANDLE h, uint16_t b, unsigned step, uint32_t rate, uint8_t tc, int *started) {
+  const uint32_t n = 65001u;
+  const double exp_ms = (double)n * 1000.0 / (double)rate;
+  double irq_ms[2] = {-1.0, -1.0};
+  unsigned k;
+  uint8_t s = 0;
+  sbst_raw = 1; sbst_raw_w = 0; sbst_ww = 0; sbst_live_writes = 0;
+  ddst_say("scloop step %u: the ring is armed (after 40h %02X, %u Hz, as the bridge does); from now on every card write is followed by a read of %04X",
+           step, tc, (unsigned)rate, (unsigned)b);
+  if (step == 2) {
+    ddst_say("scloop probes: three 14h 04 00 (5 bytes, single cycle) at %u Hz on the armed ring, each waiting for its block-end IRQ, as Scream Tracker 3 and Second Reality detect the card; no D1h (speaker off, silent, as in the programs)",
+             (unsigned)rate);
+    for (k = 1; k <= 3; ++k) {
+      double t0, seen, e = 5000.0 / (double)rate;
+      if (sbst_dsp_write(h, b, 0x14, "8-bit single-cycle DMA output") || sbst_dsp_write(h, b, 0x04, "length-1 low (5 bytes)") ||
+          sbst_dsp_write(h, b, 0x00, "length-1 high: the card takes 5 bytes from the ring")) return 1;
+      t0 = sbst_ms();
+      sbst_live = 1;
+      if (scl_wait_irq(h, b, t0, e, &seen)) return 1;
+      if (seen < 0.0) return scl_no_irq(h, b, started, "probe", e * 1.005 + 100.0);
+      sbst_live = 0; /* the single cycle's end drops DREQ (sbdsp.cpp 506-511) */
+      if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) return 1;
+      ddst_say("probe %u: block-end IRQ %.3f ms after the length byte (5 bytes at %u Hz = %.3f ms; the card raises it when it takes the last byte); acknowledged (read %04X)",
+               k, seen, (unsigned)rate, e, (unsigned)(b + 0x0E));
+      Sleep(5);
+    }
+  } else {
+    unsigned tr;
+    ddst_say("scloop step %u: %s", step,
+             step == 3 ? "14h E8 FD (65001 bytes) at 20000 Hz, re-issued once at its IRQ; the second one ends by itself; idle exit" :
+             step == 4 ? "14h E8 FD at 20000 Hz, re-issued once at its IRQ; the second one stopped 1 s in by the bridge's exit (DSP reset on the live channel)" :
+                         "ST3's restart: 14h E8 FD stopped 1 s in by the program's reset, D3h, reset, D3h, reset, D1h, 40h, 14h E8 FD; that one ends by itself");
+    ddst_say("scloop: the ring holds a steady tone of whole periods, so the card's laps over it are seamless; no refill");
+    if (sbst_dsp_write(h, b, 0xD1, "speaker on (after the startup reset, before the tone)")) return 1;
+    for (tr = 1; tr <= 2; ++tr) {
+      double t0, seen;
+      if (sbst_dsp_write(h, b, 0x14, "8-bit single-cycle DMA output") || sbst_dsp_write(h, b, 0xE8, "length-1 low") ||
+          sbst_dsp_write(h, b, 0xFD, "length-1 high: 65001 bytes, the card starts asking")) return 1;
+      t0 = sbst_ms();
+      sbst_live = 1;
+      ddst_say("transfer %u: playing 65001 bytes, %.1f ms expected at %u Hz", tr, exp_ms, (unsigned)rate);
+      if ((step == 4 && tr == 2) || (step == 5 && tr == 1)) {
+        while (sbst_ms() < t0 + 1000.0) Sleep(5);
+        if (step == 4) {
+          if (scl_bridge_reset(h, b)) return 1;
+          sbst_live = 0;
+          if (scl_states(h, b, "2 ms after the bridge's reset")) return 1;
+          return scl_finish(h, b, started);
+        }
+        ddst_say("scloop ST3 restart (channel live, card in the transfer): the program's DSP reset, D3h, reset, D3h, reset, D1h, 40h %02X, then 14h E8 FD again", tc);
+        if (sbst_apo_reset(h, b, "ST3's, mid-transfer, channel live")) return 1;
+        sbst_live = 0; /* the reset ended the transfer; its last request was served by the live ring */
+        if (sbst_dsp_write(h, b, 0xD3, "speaker off") || sbst_apo_reset(h, b, "ST3's, again") ||
+            sbst_dsp_write(h, b, 0xD3, "speaker off") || sbst_apo_reset(h, b, "ST3's, third") ||
+            sbst_dsp_write(h, b, 0xD1, "speaker on") || sbst_dsp_write(h, b, 0x40, "set time constant (no re-arm)") ||
+            sbst_dsp_write(h, b, tc, "time constant")) return 1;
+        continue;
+      }
+      if (scl_wait_irq(h, b, t0, exp_ms, &seen)) return 1;
+      if (seen < 0.0) return scl_no_irq(h, b, started, "long single cycle", exp_ms * 1.005 + 100.0);
+      sbst_live = 0; /* the single cycle's end drops DREQ */
+      if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) return 1;
+      irq_ms[tr - 1] = seen;
+      ddst_say("transfer %u: block-end IRQ %.1f ms after the length byte; expected %.1f ms (65001 bytes at %u Hz): card clock %+.0f ppm against the host; acknowledged (read %04X)",
+               tr, seen, exp_ms, (unsigned)rate, (exp_ms / seen - 1.0) * 1e6, (unsigned)(b + 0x0E));
+      if (tr == 1) ddst_say("transfer 1: 14h E8 FD again at once, as the programs do from their IRQ handler (the card waits idle in between, DREQ low)");
+    }
+    if (irq_ms[0] > 0.0 && irq_ms[1] > 0.0)
+      ddst_say("scloop: both transfers %.1f / %.1f ms (expected %.1f each)", irq_ms[0], irq_ms[1], exp_ms);
+  }
+  if (scl_states(h, b, "with the card idle (its last single cycle ended by itself)")) return 1;
+  return scl_finish(h, b, started);
+}
+
 static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   unsigned cardoff = 0;
   unsigned warm = 0;          /* warm=1: the PC restarted after a wedge but the card kept power */
@@ -10807,6 +10963,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   unsigned session = 0;      /* stage 7 mode=autoinit session=1: the DOSBox-X session ring's bus traffic */
   unsigned apogee = 0;       /* stage 7 mode=autoinit: 1 start, 2 stop, 3 restart (the Apogee Sound System's pattern) */
   unsigned apowait = 300;    /* apogee=stop|restart: ms off the bus after the game's reset */
+  unsigned scl = 0, scl_mode = 0; /* mode=scloop step=1..5 (Scream Tracker 3 / Second Reality) */
   unsigned bytes_set = 0, rate_set = 0;
   unsigned ackdelay = 0;     /* session=1: microseconds from seeing the card IRQ to the 2xEh read */
   unsigned mixer = 1;        /* session=1 mixer=0: no mixer 82h reads; block ends from the clock */
@@ -10816,6 +10973,8 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   unsigned oplnote = 0;       /* 1: an audible note on channel 0 during the opl= bursts (stage 7 session=1, stage 11) */
   unsigned oplread = 0;      /* 1: a status read of base+0 after each OPL write (the bridge answers status itself) */
   unsigned repeat = 10;      /* stage 8: rounds */
+  unsigned mixdump = 0;      /* stage 2 mixdump=1: read the PicoGUS mixer registers (card idle, no DMA) */
+  unsigned mixset_n = 0; uint8_t mixset_r[16], mixset_v[16]; /* stage 2 mixset=RR:VV,...: write these first, card idle */
   unsigned wgap = 0;         /* OPL: us between select and data */
   unsigned oplgap = 0;       /* OPL: us after each data write (with wgap: every write this far apart, no read) */
   unsigned oplro = 0;        /* oplreadonly=N: N status reads of base+0 a second instead of OPL writes */
@@ -10859,6 +11018,8 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
          "             session=1: a steady high note keyed on 2 s before the ring, held through it and 2 s after);\n"
          "             stage 10 also takes oplread=\n"
          "             with wgap= and oplread=0: every write that far apart and no read at all)\n"
+         "sb-step-test 2 mixdump=1 [mixset=RR:VV,...]   (card idle, no DMA: DSP reset, then the PicoGUS mixer registers read and\n"
+         "                compared with their reset values; mixset= writes registers first, e.g. mixset=22:FF,04:AA)\n"
          "sb-step-test 2 warm=1   (first card access after a plain restart that followed a wedge: clears the card-state\n"
          "             marker only if it ends clean; run 'alive' first)\n"
          "sb-step-test 7 mode=autoinit session=1 oplreadonly=N   (N status reads of base+0 a second in the same bursts,\n"
@@ -10868,6 +11029,11 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
          "             armed, 2x D0h/D3h/reset/reset/E1h/40h, D0h/D3h/40h A5/D1h, 48h FF 00 (256-byte blocks), 1Ch at 10989 Hz.  start: DAh stop;\n"
          "             stop: the game's D0h/D3h/D0h/D3h/reset, apowait ms, states, read, finish; restart: that stop, then\n"
          "             40h/48h/1Ch again for 5 s and the DAh stop.  A read of base+0 after every card write once armed)\n"
+         "sb-step-test 7 mode=scloop step=1..5   (Scream Tracker 3 / Second Reality as the bridge passes them; ring\n"
+         "             armed after 40h, a read of base+0 after every card write; 1: 20000 Hz auto-init, 256-byte blocks,\n"
+         "             DAh stop [seconds=10]; 2: three 14h 04 00 probes at 8000 Hz; 3: 14h E8 FD at 20000 Hz re-issued at\n"
+         "             its IRQ, the second ends by itself; 4: the second stopped 1 s in by a DSP reset on the live channel;\n"
+         "             5: ST3's restart (reset, D3h, reset, D3h, reset, D1h, 40h, 14h) then one to its end)\n"
          "sb-step-test ... guardgap=ms   (rule 6: off-bus wait from the guard read to the config/DDMA call, 0..100, default 10)\n"
          "sb-step-test 5|7 pollus=N   (read 2xEh every N us, 50..50000, spin-wait: pollus=1000 is really 1 ms)\n"
          "PicoGUS in SB mode (IRQ 5, DMA 1) behind the IT8888. Needs this boot's init, bridge-iowin and\n"
@@ -10907,7 +11073,9 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
     else if (!strncmp(a, "mode=", 5)) {
       mode7_set = 1;
       if (!strcmp(val, "segments")) mode7 = 0; else if (!strcmp(val, "autoinit")) mode7 = 1; else if (!strcmp(val, "fastrearm")) mode7 = 2;
-      else { fprintf(stderr, "mode=segments, mode=autoinit or mode=fastrearm\n"); return 2; } }
+      else if (!strcmp(val, "scloop")) { mode7 = 1; scl_mode = 1; }
+      else { fprintf(stderr, "mode=segments, mode=autoinit, mode=fastrearm or mode=scloop\n"); return 2; } }
+    else if (!strncmp(a, "step=", 5)) scl = (unsigned)u32(val);
     else if (!strncmp(a, "refill=", 7)) { refill = (unsigned)u32(val); refill_set = 1; }
     else if (!strncmp(a, "via=", 4)) {
       via_set = 1;
@@ -10932,10 +11100,23 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       if (sscanf(val, "%lf-%lf", &winlo, &winhi) != 2 || winlo < 0.0 || winhi <= winlo || winhi > 100.0) { fprintf(stderr, "oplwin=lo-hi in ms after the last card IRQ, e.g. oplwin=3-8\n"); return 2; } }
     else if (!strncmp(a, "cardoff=", 8)) cardoff = (unsigned)u32(val);
     else if (!strncmp(a, "warm=", 5)) warm = (unsigned)u32(val);
+    else if (!strncmp(a, "mixdump=", 8)) mixdump = (unsigned)u32(val);
+    else if (!strncmp(a, "mixset=", 7)) {
+      const char *q = val;
+      while (*q) {
+        unsigned rr, vv; int n = 0;
+        if (mixset_n >= 16 || sscanf(q, "%x:%x%n", &rr, &vv, &n) != 2 || rr > 0xFF || vv > 0xFF) { fprintf(stderr, "mixset=RR:VV[,RR:VV...] in hex, at most 16, e.g. mixset=22:FF,04:AA\n"); return 2; }
+        if (rr == 0x80 || rr == 0x81 || rr == 0x82) { fprintf(stderr, "mixset: %02X is the card's IRQ/DMA select or IRQ status: not written by this tool\n", rr); return 2; }
+        mixset_r[mixset_n] = (uint8_t)rr; mixset_v[mixset_n] = (uint8_t)vv; mixset_n++;
+        q += n; if (*q == ',') q++; else if (*q) { fprintf(stderr, "mixset=RR:VV[,RR:VV...]\n"); return 2; }
+      }
+    }
     else if (!strncmp(a, "log=", 4)) strncpy(logpath, val, sizeof(logpath) - 1);
     else { fprintf(stderr, "unknown option %s\n", a); return 2; }
   }
   /* Refuse what is known to freeze or makes no sense. */
+  if ((mixdump || mixset_n) && stage != 2) { fprintf(stderr, "mixdump=1 and mixset= belong to stage 2 (DSP reset and version, no DMA, card idle)\n"); return 2; }
+  if (mixdump > 1) { fprintf(stderr, "mixdump=1\n"); return 2; }
   if (ch != 1) { fprintf(stderr, "ch must be 1 (the PicoGUS SB DMA channel; nothing drives the other DREQs)\n"); return 2; }
   if (b != 0x8220) { fprintf(stderr, "base must be 0x8220 (cfg58 = E4008220 maps SB 220h there)\n"); return 2; }
   if (rate_req < 4000 || rate_req > 22050) { fprintf(stderr, "rate 4000..22050 (8-bit mono, DSP time constant)\n"); return 2; }
@@ -10952,6 +11133,16 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   } else if (apowait != 300) { fprintf(stderr, "apowait= belongs to apogee=stop or apogee=restart\n"); return 2; }
   if (session > 1 || (session && (stage != 7 || mode7 != 1))) { fprintf(stderr, "session=1 belongs to stage 7 mode=autoinit only\n"); return 2; }
   if (session && (irqtime || pollus || poll_set || !refill)) { fprintf(stderr, "session=1 does its own polling and refill: no irqtime=, poll=, pollus= or refill=0\n"); return 2; }
+  if (scl_mode || scl) {
+    if (!scl_mode || stage != 7 || scl < 1 || scl > 5) { fprintf(stderr, "mode=scloop step=1..5 (stage 7; sb-step-test list)\n"); return 2; }
+    if (apogee || session || opl || oplro || irqtime || !mixer || pollwrite || ackdelay || oplnote || pollus || poll_set || refill_set || via_set) {
+      fprintf(stderr, "mode=scloop does its own session, polling and refill: no apogee=, session=, opl=, irqtime=, mixer=0, pollwrite=, ackdelay=, poll=, refill= or via=\n"); return 2; }
+    if (scl >= 2 && (bytes_set || rate_set)) { fprintf(stderr, "mode=scloop step=2..5 fix rate (8000 / 20000 Hz) and length; bytes= and rate= belong to step=1\n"); return 2; }
+    session = 1;
+    if (!bytes_set) bytes = 256;
+    if (!rate_set) rate_req = scl == 2 ? 8000 : 20000;
+    if (scl >= 2) refill = 0; /* a steady tone of whole periods over the ring: no refill */
+  }
   if (pollwrite > 1) { fprintf(stderr, "pollwrite=0|1\n"); return 2; }
   if (mixer > 1 || (!mixer && (!session || ackdelay))) { fprintf(stderr, "mixer=0 belongs to session=1 (and not with ackdelay=)\n"); return 2; }
   if (ackdelay > 20000u || (ackdelay && !session)) { fprintf(stderr, "ackdelay=0..20000 (us), with session=1 only\n"); return 2; }
@@ -11134,6 +11325,55 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
     ddst_say("opl: %u register writes (address + data), longest OPL access %.3f ms", sbst_opl_w, sbst_opl_maxms);
     goto out;
   }
+  if (stage == 2 && (mixdump || mixset_n)) {
+    /* 2026-12-13 (ST3 silent on the card, then every tone silent): the
+       PicoGUS v4.1.1 mixer (sbdsp.cpp sbmixer_read/sbmixer_write).  Card
+       idle, no channel armed: the same access pattern as the bridge's start
+       (index write, data write, a read after it) and the 82h poll setup.
+       Reads have no side effect in the firmware (sbmixer_read only returns
+       values).  A DSP reset does not touch the mixer (DSP_Reset_EventHandler,
+       sbdsp_reset); register 00h resets it (sbmixer_reset). */
+    static const struct { uint8_t r, def; const char *what; } mx[] = {
+      {0x00, 0x00, "mixer reset (write any value resets the mixer)"},
+      {0x02, 0x00, "SB Pro master alias (a write chains to 22h)"},
+      {0x04, 0xEE, "voice (PCM) volume, SB Pro nibbles L/R"},
+      {0x0A, 0x00, "mic (stored only)"},
+      {0x0C, 0x00, "input/filter (stored only)"},
+      {0x0E, 0x00, "output/stereo (stored only in v4.1.1)"},
+      {0x22, 0xFF, "MASTER volume (scales PCM and OPL)"},
+      {0x26, 0xEE, "FM (OPL) volume"},
+      {0x28, 0xEE, "CD volume"},
+      {0x2E, 0x00, "line volume"},
+      {0x30, 0xF8, "SB16 master L"}, {0x31, 0xF8, "SB16 master R"},
+      {0x32, 0xE8, "SB16 voice L"},  {0x33, 0xE8, "SB16 voice R"},
+      {0x34, 0xE8, "SB16 FM L"},     {0x35, 0xE8, "SB16 FM R"},
+      {0x36, 0xE8, "SB16 CD L"},     {0x37, 0xE8, "SB16 CD R"},
+      {0x38, 0x00, "SB16 line L"},   {0x39, 0x00, "SB16 line R"},
+      {0x3C, 0x06, "SB16 output switches"},
+      {0x80, 0xF2, "IRQ select (IRQ 5)"}, {0x81, 0x02, "DMA select (DMA 1)"}, {0x82, 0x70, "IRQ status (no IRQ pending)"},
+    };
+    unsigned i, k, odd = 0;
+    uint8_t mv = 0;
+    for (k = 0; k < mixset_n && !rc; ++k) {
+      ddst_say("mixset: %04X = %02X, %04X = %02X, read %04X", (unsigned)(b + 4), mixset_r[k], (unsigned)(b + 5), mixset_v[k], (unsigned)(b + 5));
+      if (sbst_out(h, (uint16_t)(b + 4), mixset_r[k]) || sbst_out(h, (uint16_t)(b + 5), mixset_v[k]) || sbst_in(h, (uint16_t)(b + 5), &mv)) { rc = 1; break; }
+      ddst_say("mixset: %02Xh written %02X, reads back %02X", mixset_r[k], mixset_v[k], mv);
+    }
+    if (!rc && mixdump) {
+      ddst_say("mixer dump (PicoGUS v4.1.1 values after a mixer reset in brackets; the bridge writes 26h=FF and 04h=AA at a DOSBox-X start, which gives 34/35=F8 and 32/33=A8):");
+      for (i = 0; i < sizeof(mx) / sizeof(mx[0]) && !rc; ++i) {
+        if (sbst_out(h, (uint16_t)(b + 4), mx[i].r) || sbst_in(h, (uint16_t)(b + 5), &mv)) { rc = 1; break; }
+        ddst_say("  mixer %02Xh = %02X  [%02X]%s  %s", mx[i].r, mv, mx[i].def, mv == mx[i].def ? "   " : " * ", mx[i].what);
+        if (mv != mx[i].def) odd++;
+      }
+      if (!rc) {
+        ddst_say("mixer dump: %u of %u registers differ from the reset values (marked *)", odd, (unsigned)(sizeof(mx) / sizeof(mx[0])));
+        ddst_say("  silent PCM and OPL together: look at 22h/30h/31h (master); PCM only: 04h/32h/33h; OPL only: 26h/34h/35h");
+      }
+    }
+    if (!rc && sbst_in(h, (uint16_t)(b + 0x0C), &mv)) rc = 1; /* the last card access is a read */
+    goto out;
+  }
   if (stage == 2) {
     if (probe == 2 && sbpr_check(h, "the whole stage 2")) { rc = 1; goto out; }
     if (cfgafter_set) rc = sbpr_after(h, cfgafter);
@@ -11179,6 +11419,11 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
     if (sbst_apo_reset(h, b, "startup") || sbst_apo_version(h, b) ||
         sbst_dsp_write(h, b, 0x40, "set time constant (the game's first 40h: the bridge arms after it)") ||
         sbst_dsp_write(h, b, 0xD2, "time constant D2 (21739 Hz)")) { rc = 1; goto out; }
+  } else if (scl >= 2) {
+    ddst_say("scloop step %u: startup as the programs do it (card idle, no channel armed): DSP reset, then 40h %02X (%u Hz): the bridge arms its session ring right after it",
+             scl, tc, (unsigned)rate);
+    if (sbst_apo_reset(h, b, "startup") || sbst_dsp_write(h, b, 0x40, "set time constant (the bridge arms after it)") ||
+        sbst_dsp_write(h, b, tc, "time constant")) { rc = 1; goto out; }
   } else if (sbst_dsp_write(h, b, 0xD1, "speaker on") || sbst_dsp_write(h, b, 0x40, "set time constant") ||
       sbst_dsp_write(h, b, tc, "time constant")) { rc = 1; goto out; }
 
@@ -11274,10 +11519,19 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       if (winhi > 0.0) ddst_say("opl: oplwin=%.1f-%.1f: bursts only %.1f to %.1f ms after the last card IRQ seen (block %.3f ms); the rate is kept by larger bursts", winlo, winhi, winlo, winhi, blk_ms);
       sbst_opl_w = 0; sbst_opl_maxms = 0.0;
     }
-    if (apogee && sbst_mix_prime(h, b)) { rc = 1; goto out; }
+    if ((apogee || scl) && sbst_mix_prime(h, b)) { rc = 1; goto out; }
     i = sbst_arm_ai(h, ch, L, (int)via, "ring");
     if (i) { if (i == 2) sbst_emergency(h, b, ch, 2); rc = 1; goto out; }
     started = 1;
+    if (scl >= 2) {
+      if (sbst_scloop(h, b, scl, rate, tc, &started)) rc = 1;
+      goto scl_end;
+    }
+    if (scl == 1) {
+      sbst_raw = 1; sbst_raw_w = 0; sbst_ww = 0;
+      ddst_say("scloop step 1: the ring is armed (after 40h %02X, %u Hz); a plain auto-init session with %u-byte blocks and the DAh stop; only the rate is new; every card write now followed by a read of %04X",
+               tc, (unsigned)rate, (unsigned)bytes, (unsigned)b);
+    }
     if (apogee) {
       sbst_raw = 1; sbst_raw_w = 0; sbst_ww = 0;
       ddst_say("apogee: the ring is armed (after 40h D2, as the bridge does); from now on every card write is followed by a read of %04X", (unsigned)b);
@@ -11561,6 +11815,7 @@ apo_again:
       }
 apo_end:;
     }
+scl_end:
     sbst_raw = 0;
   } else if (mode7 == 2) {
     /* Stage 7 mode=fastrearm: as mode=segments, but each segment holds whole
@@ -11670,12 +11925,14 @@ apo_end:;
   }
 
 out:
-  if (apogee)
-    ddst_say("apogee: %u card writes while the ring was armed, %u of them right after another card write with no read between (expected 0, with oplread=2 or no opl=)",
-             sbst_raw_w, sbst_ww);
+  if (apogee || scl)
+    ddst_say("%s: %u card writes while the ring was armed, %u of them right after another card write with no read between (expected 0, with oplread=2 or no opl=)",
+             apogee ? "apogee" : "scloop", sbst_raw_w, sbst_ww);
   if (stage == 7 && mode7 == 1)
     ddst_say("card writes while the card was asking (auto-init ring, from 1Ch to its last block end): %u (expected %s%s)%s",
-             sbst_live_writes, apogee == 2 ? "6: D0h, D3h, D0h, D3h and the reset's two writes" : apogee == 3 ? "7: the stop's 6, then DAh" : "1: DAh, the auto-init exit", sbst_live ? "; the stop ended early, so the count stops here" : "",
+             sbst_live_writes, apogee == 2 ? "6: D0h, D3h, D0h, D3h and the reset's two writes" : apogee == 3 ? "7: the stop's 6, then DAh" :
+             (scl == 2 || scl == 3) ? "0: every 14h was sent with the card idle" : scl == 4 ? "2: the bridge's reset, 01 and 00" :
+             scl == 5 ? "2: ST3's reset, 01 and 00" : "1: DAh, the auto-init exit", sbst_live ? "; the stop ended early, so the count stops here" : "",
              sbst_pollwrite ? "; pollwrite=1: every mixer poll wrote the index" : "");
   if (oplro)
     ddst_say("oplreadonly: %u status reads of %04X in %u bursts%s; %u bursts started late; longest read %.3f ms",

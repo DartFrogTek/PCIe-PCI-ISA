@@ -12,6 +12,11 @@
 #   .\dev_sb.ps1 -Game rott     #   music on the card (as -CardOpl); Rise of the Triad shareware.
 #                                #   Game configs written by sb_games.ps1 (and put back after).
 #                                #   UNPROVEN: run sim\simrun.ps1 -Game first.
+#   .\dev_sb.ps1 -Program st3   # any program profile in testkit\programs (doom, duke3d, rott, st3,
+#                                #   secondreality ...) on the card profile -Card (testkit\cards,
+#                                #   default sb20-picogus): ports, IRQ/DMA, BLASTER, bridge options,
+#                                #   the program's config, commands and steps from the profiles;
+#                                #   pass checks at the end of the report.  run_test.ps1 calls this.
 #   .\dev_sb.ps1 -Segments       # the older segments (sb ring=false) instead of the session ring
 #   .\dev_sb.ps1 -TimeIrq        # session ring with guest IRQs from the host clock only
 #                                #   (sb irq from card=false; default: the card's block IRQ)
@@ -41,18 +46,20 @@
 # mixer: choose "Sound Blaster" (not Pro/16) in a game's setup.
 param(
     [ValidateSet("doom", "duke3d", "rott")][string]$Game = "doom",
+    [string]$Program = "",  # a program profile (testkit\programs); -Game X is -Program X
+    [string]$Card = "sb20-picogus",  # a card profile (testkit\cards) of kind sb
     [string]$Cycles = "30000",
     [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
     [switch]$CardOpl,       # music on the card's OPL: isa8888 ports=220-22f,388-38b:8220, DOSBox-X OPL off
     [switch]$OplAllWrites,  # with -CardOpl: isa8888 sb opl all writes=true (no skipping of unchanged OPL values; reads after writes stay)
-    [int]$MusicVol = 15,    # Doom music_volume 0-15 (was 8: the card's music was far below the effects)
-    [int]$SfxVol = 8,       # Doom sfx_volume 0-15
+    [int]$MusicVol = 15,    # Doom music_volume 0-15 (was 8: the card's music was far below the effects); Duke3D/ROTT MusicVolume 0-255 (default: the file's)
+    [int]$SfxVol = 8,       # Doom sfx_volume 0-15; Duke3D/ROTT FXVolume 0-255 (default: the file's)
     [int]$MixerFm = -1,     # -CardOpl: card mixer 26h (FM volume) written once at start, card idle; -1 leave, 255 = FFh loudest
     [int]$MixerVoice = -1,  # card mixer 04h (voice volume) the same way; -1 leave
     [int]$OplLog = 0,
     [int]$DspLog = 0,       # log the game's first N DSP commands and resets (isa8888 sb dsp log; each line about 3 ms, so keep it small)       # -CardOpl: log the game's first N OPL writes to isa8888.log (slows startup; 0 = none)
     [string]$DoomArgs = "",  # extra Doom arguments, e.g. "-playdemo demo2" or "-warp 1 3"
-    [switch]$NoSfx,         # with -CardOpl: Doom snd_sfxdevice 0 (no SB digital sound, so no SB DMA at all): music only
+    [switch]$NoSfx,         # music only, no SB DMA at all: Doom snd_sfxdevice 0 (with -CardOpl), Duke3D FXDevice 13, ROTT FXMode 0
     [switch]$Ring,          # accepted for old command lines: the session ring is the default now
     [switch]$Segments,      # isa8888 sb ring=false
     [switch]$TimeIrq,       # isa8888 sb irq from card=false
@@ -64,16 +71,33 @@ param(
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
-# Other games: music on the card's OPL (emulated OPL with -Emulated).
-if ($Game -ne "doom") {
+if ($Program -and $PSBoundParameters.ContainsKey('Game')) { Write-Host "-Game or -Program, not both." -ForegroundColor Red; exit 2 }
+if (-not $Program) { $Program = $Game }
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "testkit\testkit.ps1")
+$cardP = Get-TestCard $Card
+if ($cardP.Kind -ne "sb") { Write-Host "dev_sb.ps1 runs Sound Blaster cards; card $Card is '$($cardP.Kind)' (run_test.ps1 picks the runner)." -ForegroundColor Red; exit 2 }
+$progP = Get-TestProgram $Program
+if ($Program -ne "doom" -and -not $PSBoundParameters.ContainsKey('Cycles') -and $progP.Cycles) { $Cycles = $progP.Cycles }
+# Other programs: the card's OPL is mapped (emulated OPL with -Emulated).
+if ($Program -ne "doom") {
     if ($Emulated) { $Music = [switch]$true } else { $CardOpl = [switch]$true }
-    if ($NoSfx -or $DoomArgs -or $PSBoundParameters.ContainsKey('MusicVol') -or $PSBoundParameters.ContainsKey('SfxVol')) {
-        Write-Host "-NoSfx, -DoomArgs, -MusicVol and -SfxVol are Doom's; the other games keep their own volumes." -ForegroundColor Red; exit 2 }
+    $gameLevels = @{}
+    if ($Program -in @("duke3d", "rott")) {
+        # 2026-12-13: their own MusicVolume / FXVolume (0-255) and effects device off
+        if ($PSBoundParameters.ContainsKey('MusicVol')) { $gameLevels.MusicVol = $MusicVol }
+        if ($PSBoundParameters.ContainsKey('SfxVol'))   { $gameLevels.SfxVol = $SfxVol }
+        if ($NoSfx) { $gameLevels.NoSfx = [switch]$true }
+        foreach ($v in $gameLevels.Values) { if ($v -is [int] -and ($v -lt 0 -or $v -gt 255)) { Write-Host "-MusicVol/-SfxVol 0-255 for $Program" -ForegroundColor Red; exit 2 } }
+        $MusicVol = 15; $SfxVol = 8; $NoSfx = [switch]$false   # the Doom checks below
+    } elseif ($NoSfx -or $PSBoundParameters.ContainsKey('MusicVol') -or $PSBoundParameters.ContainsKey('SfxVol')) {
+        Write-Host "-NoSfx, -MusicVol and -SfxVol: Doom, Duke3D and ROTT only." -ForegroundColor Red; exit 2 }
+    if ($DoomArgs) { Write-Host "-DoomArgs is Doom's." -ForegroundColor Red; exit 2 }
 }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ctl    = Join-Path $here "..\it8888vdma_win10_predosbox\dist\Debug_x64\it8888ctl.exe"
 $ctlDev = Join-Path $here "..\it8888vdma_win10_predosbox\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe"
+$cardMark = Join-Path (Split-Path -Parent $ctlDev) "sb-card-dirty.txt"  # as it8888ctl and dev_sb_setup.ps1
 $dosbox = "C:\Users\Neptune\Documents\GitHub\dosbox-x\bin\x64\Release SDL2\dosbox-x.exe"
 $t      = "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test"
 $conf   = Join-Path $t "sb-doom.conf"
@@ -82,8 +106,8 @@ $log    = Join-Path $t "isa8888.log"
 $report = Join-Path $t $(if ($ReportOnly) { "report-only.txt" } else { "last-report.txt" })
 $mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $doomDir = Join-Path $t "doom"
-. (Join-Path $here "sb_games.ps1")
-$gameName = @{ doom = "Doom"; duke3d = "Duke3D"; rott = "ROTT" }[$Game]
+$gameName = $progP.Title
+$tk = $null
 
 $out = New-Object System.Collections.Generic.List[string]
 function Say([string]$s) { Write-Host $s; $out.Add($s) }
@@ -100,10 +124,16 @@ function Write-Report {
     Say ""
     Say "--- isa8888.log, ISA8888 and Sound Blaster lines:"
     if (Test-Path $log) {
-        Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Where-Object { $_.Line -notmatch '^ISA8888: (trace|SB OPL [0-9]|SB DSP [0-9])' } |
+        Select-String -Path $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Where-Object { $_.Line -notmatch '^ISA8888: (trace|SB OPL [0-9]|SB DSP [0-9])' } |
             Select-Object -First 80 | ForEach-Object { Say $_.Line }
+        if (-not $Emulated) {
+            $tkRun = if ($tk) { $tk } else { [pscustomobject]@{ Program = $progP; ExpectDsp = @($progP.Devices[$cardP.Kind].ExpectDsp) } }
+            Say ""
+            Say "--- pass checks: $gameName on $($cardP.Name), card run:"
+            Test-TestRun -Lines @(Select-String -Path $log -Pattern '^ISA8888:' | ForEach-Object { $_.Line }) -Card $cardP -Run $tkRun | ForEach-Object { Say $_ }
+        }
         # the bridge's trace of the last 256 accesses, written when it stops on a slow access
-        $trl = @(Select-String $log -Pattern '^ISA8888: trace')
+        $trl = @(Select-String -Path $log -Pattern '^ISA8888: trace')
         if ($trl.Count) { Say ""; Say "--- bridge trace ($($trl.Count) lines):"; $trl | ForEach-Object { Say $_.Line } }
     }
     if (Test-Path $trace) {
@@ -150,12 +180,20 @@ if ($Emulated) {
     Say "EMULATED SB 2.0 (A/B reference): the bridge is off, the card is not touched."
 } else {
     if ($bootType -gt 0) { Say "This power-on was a Windows Fast Startup resume (boot type $bootType): do a full shutdown and boot. (-Emulated still works.)"; Finish }
-    if ($markBoot -ne $boot -or $markWhat -ne "sb") {
+    if ($markBoot -ne $boot -or $markWhat -ne $cardP.SetupMarker) {
         Say "This boot is not set up for SB (marker: '$markBoot $markWhat', this boot: $boot)."
         Say "Run .\dev_sb_setup.ps1 once after a full power-on (card already in SB mode), then this. (-Emulated still works.)"
         Finish
     }
     Say "Boot set up for SB by dev_sb_setup.ps1 ($boot)."
+    # The card-state marker it8888ctl writes, also written by this script after a
+    # card run whose bridge did not reach its ring exit (E_Exit, crash, kill).
+    if (Test-Path $cardMark) {
+        Say "Card-state marker present: $((Get-Content $cardMark -Raw).Trim())"
+        Say "An earlier SB run did not end cleanly; the card may still hold its DMA request. Nothing was run."
+        Say "Report this to Claude; the way back is in dev_sb_setup.ps1's message (warm=1 after a restart, cardoff=1 after a power-off)."
+        Finish
+    }
     $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' } | Select-Object -First 1
     if ($dev) {
         $inst = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_InstallDate -ErrorAction SilentlyContinue).Data
@@ -187,8 +225,10 @@ if ($Emulated) {
 # AdLib music was about 20 dB below its effects): the -CardOpl defaults now, unless given.
 if ($CardOpl) {
     # 12:59: -SfxVol 8 sounded best (demo2); the rest left for a later volume tool
-    if (-not $PSBoundParameters.ContainsKey('MixerFm'))    { $MixerFm = 255 }
-    if (-not $PSBoundParameters.ContainsKey('MixerVoice')) { $MixerVoice = 170 }
+    # the card profile's Levels: one output balance for every program (sb20-picogus: FM 255, voice 170)
+    $cl = if ($cardP.Levels) { $cardP.Levels } else { @{} }
+    if (-not $PSBoundParameters.ContainsKey('MixerFm') -and $cl.ContainsKey('MixerFm'))       { $MixerFm = [int]$cl.MixerFm }
+    if (-not $PSBoundParameters.ContainsKey('MixerVoice') -and $cl.ContainsKey('MixerVoice')) { $MixerVoice = [int]$cl.MixerVoice }
 }
 if ($MusicVol -lt 0 -or $MusicVol -gt 15 -or $SfxVol -lt 0 -or $SfxVol -gt 15 -or $MixerFm -lt -1 -or $MixerFm -gt 255 -or $MixerVoice -lt -1 -or $MixerVoice -gt 255) { Write-Host "-MusicVol/-SfxVol 0-15, -MixerFm/-MixerVoice -1..255" -ForegroundColor Red; exit 2 }
 if (($OplAllWrites -or $NoSfx) -and -not $CardOpl) { Write-Host "-OplAllWrites and -NoSfx go with -CardOpl." -ForegroundColor Red; exit 2 }
@@ -196,7 +236,7 @@ if ($CardOpl -and ($Music -or $Emulated)) { Write-Host "-CardOpl is the card's o
 $anyMusic = $Music -or $CardOpl
 $cfgName = $(if ($anyMusic) { "DOOMSBM.CFG" } else { "DOOMSB.CFG" })
 $cfgPath = Join-Path $doomDir $cfgName
-if (-not $DryRun -and $Game -eq "doom") {
+if (-not $DryRun -and $Program -eq "doom") {
     (Get-Content (Join-Path $doomDir "DEFAULT.ORG")) `
         -replace '^(snd_sfxdevice\s+)\d+', $(if ($NoSfx) { '${1}0' } else { '${1}3' }) `
         -replace '^(snd_musicdevice\s+)\d+', $(if ($anyMusic) { '${1}2' } else { '${1}0' }) `
@@ -206,8 +246,12 @@ if (-not $DryRun -and $Game -eq "doom") {
         -replace '^(snd_sbirq\s+)\d+', '${1}5' `
         -replace '^(snd_sbdma\s+)\d+', '${1}1' | Set-Content -Encoding ascii $cfgPath
 }
-$sbGame = $null
-if ($Game -ne "doom") { $sbGame = Set-SbGameConfig -Game $Game -Tests $t -DryRun:$DryRun; Say "Wrote $($sbGame.What)." }
+$tk = Start-TestProgram -Program $progP -Card $cardP -Tests $t -DryRun:$DryRun -Levels $(if ($gameLevels) { $gameLevels } else { @{} })
+if ($Program -ne "doom") {
+    if ($tk.Native) { Say "$gameName on a '$($cardP.Kind)' card has no setup in its profile."; Finish }
+    Say "$($tk.What)."
+    foreach ($st in $tk.Steps) { Say "Step for you: $st" }
+}
 else { Say "Wrote $cfgPath ($(if ($NoSfx) { 'snd_sfxdevice 0 = no sound effects (-NoSfx: no SB DMA at all)' } else { 'snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1' }), music_volume $MusicVol, sfx_volume $SfxVol, snd_musicdevice $(if ($CardOpl) { '2 = AdLib on the card''s OPL' } elseif ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))." }
 
 foreach ($f in @($trace, $log)) {
@@ -227,7 +271,7 @@ $dbArgs = @("-conf", $conf,
             "-set", "log logfile=$log",
             "-set", "cpu cycles=$(if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles })",
             "-set", "isa8888 trace file=$trace",
-            "-set", "isa8888 ports=$(if ($CardOpl) { '220-22f,388-38b:8220' } else { '220-22f' })",
+            "-set", "isa8888 ports=$(if ($CardOpl) { $cardP.Ports } else { ($cardP.Ports -split ',')[0] })",
             "-set", "isa8888 sb opl log=$(if ($CardOpl) { $OplLog } else { 0 })",
             "-set", "isa8888 sb dsp log=$DspLog",
             "-set", "isa8888 sb opl all writes=$(if ($OplAllWrites) { 'true' } else { 'false' })",
@@ -241,22 +285,26 @@ if ($Emulated) {
                  "-set", "sblaster irq=5", "-set", "sblaster dma=1",
                  "-set", "sblaster oplmode=$(if ($Music) { 'opl2' } else { 'none' })")
 } else {
-    $dbArgs += @("-set", "sblaster sbtype=none", "-set", "sblaster sbbase=2a0",
-                 "-set", "sblaster oplmode=$(if ($Music) { 'opl2' } else { 'none' })",
-                 "-set", "isa8888 sb ring=$(if ($Segments) { 'false' } else { 'true' })",
-                 "-set", "isa8888 sb irq from card=$(if ($TimeIrq) { 'false' } else { 'true' })",
-                 "-set", "isa8888 sb lag us=$(if ($Lag) { '11520' } else { '0' })",
-                 # 2026-12-13: every card write followed by a read of 8220 (OPL as
-                 # select, read, data, read: 600 000 clean during DMA); stated here
-                 # so a conf file cannot turn it off by accident
-                 "-set", "isa8888 sb opl read after write=true",
-                 "-set", "isa8888 sb read after write during transfer=true",
-                 # card runs: DOSBox-X itself makes no sound at all (no host audio output,
-                 # no PC speaker), so anything heard comes from the PicoGUS
-                 "-set", "mixer nosound=true", "-set", "speaker pcspeaker=false")
+    # From the card profile (sb20-picogus: sblaster off at 2A0h, mixer nosound, no PC
+    # speaker, session ring, IRQs from the card, no lag), with this script's switches on top.
+    $dbx = [ordered]@{}; foreach ($k in $cardP.Dosbox.Keys) { $dbx[$k] = $cardP.Dosbox[$k] }
+    if ($Music) { $dbx['sblaster oplmode'] = 'opl2' }
+    $brg = [ordered]@{}; foreach ($k in $cardP.Bridge.Keys) { if ($k -notlike 'sb mixer *') { $brg[$k] = $cardP.Bridge[$k] } }
+    if ($Segments) { $brg['sb ring'] = 'false' }
+    if ($TimeIrq)  { $brg['sb irq from card'] = 'false' }
+    if ($Lag)      { $brg['sb lag us'] = '11520' }
+    # 2026-12-13: every card write followed by a read of 8220 (OPL as select, read,
+    # data, read: 600 000 clean during DMA); forced here, so neither a conf file nor
+    # a card profile can turn it off by accident
+    $brg['sb opl read after write'] = 'true'
+    $brg['sb read after write during transfer'] = 'true'
+    foreach ($k in $dbx.Keys) { $dbArgs += @("-set", "$k=$($dbx[$k])") }
+    foreach ($k in $brg.Keys) { $dbArgs += @("-set", "isa8888 $k=$($brg[$k])") }
 }
+# the program's own DOSBox-X settings (e.g. dos ems=true for ST3 and Second Reality)
+if ($tk) { foreach ($k in @($tk.Dosbox.Keys)) { $dbArgs += @("-set", "$k=$($tk.Dosbox[$k])") } }
 if ($DoomArgs -notmatch '^[A-Za-z0-9 _.-]*$') { Write-Host "-DoomArgs: letters, digits, spaces, - _ . only" -ForegroundColor Red; exit 2 }
-if ($sbGame) { foreach ($c in $sbGame.Commands) { $dbArgs += @("-c", $c) } }
+if ($Program -ne "doom") { foreach ($c in $tk.Commands) { $dbArgs += @("-c", $c) } }
 elseif (-not $NoDoom) { $dbArgs += @("-c", ("doom -config $($cfgName.ToLower()) " + $DoomArgs).Trim()) }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
@@ -267,6 +315,32 @@ if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()
 Say "DOSBox-X exited (code $($p.ExitCode))."
-if ($sbGame) { Say (Restore-SbGameConfig $sbGame) }
-Write-Report
+# 2026-12-13 (ST3 E_Exit in the simulator): DOSBox-X's E_Exit calls exit(1)
+# directly, past its exit functions; the bridge now also stops from an atexit
+# handler.  If the ring was armed and the log has no ring exit line, the card
+# was left mid-session: leave the card-state marker so no card run (tool or
+# DOSBox-X) starts until the card is cleared.
+# 2026-12-13 (Second Reality card run): a wrong Select-String call threw here
+# and the script stopped with no marker decision and no report.  Now any
+# error in this check counts as "not known good": the marker is written.
+if (-not $Emulated) { try {
+  if (-not (Test-Path $log)) { throw "no log at $log" }
+    $armedL = Select-String -Path $log -SimpleMatch -Quiet -Pattern "SB ring: armed once", "SB ring: LATE arm"
+    $exitL  = Select-String -Path $log -SimpleMatch -Quiet -Pattern "SB ring exit:"
+    $eexit  = @(Select-String -Path $log -SimpleMatch -Pattern "E_Exit:" | ForEach-Object { $_.Line })
+    if ($eexit.Count) { Say "DOSBox-X stopped on an error: $($eexit[0])" }
+    if ($armedL -and -not $exitL) {
+        "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') dev_sb ${gameName}: ring armed, no ring exit in the log (DOSBox-X exit code $($p.ExitCode)), log $log" |
+            Set-Content -Encoding ascii $cardMark
+        Say "THE BRIDGE DID NOT REACH ITS RING EXIT: the card may still be in a transfer. Card-state marker written ($cardMark); no SB card run starts until it is cleared. Report this to Claude."
+    } elseif ($armedL -and $p.ExitCode -ne 0) {
+        Say "Exit code $($p.ExitCode), but the bridge's ring exit is in the log (it stopped the card)."
+    }
+} catch {
+    "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') dev_sb ${gameName}: the post-run card-state check failed ($($_.Exception.Message)); log $log" |
+        Set-Content -Encoding ascii $cardMark
+    Say "THE POST-RUN CARD-STATE CHECK FAILED ($($_.Exception.Message)): card-state marker written ($cardMark) to be safe. Report this to Claude."
+} }
+try { $rs = Stop-TestProgram $tk; if ($rs) { Say $rs } } catch { Say "putting the program's configs back failed: $($_.Exception.Message)" }
+try { Write-Report } catch { Say "the run report failed: $($_.Exception.Message)" }
 Finish

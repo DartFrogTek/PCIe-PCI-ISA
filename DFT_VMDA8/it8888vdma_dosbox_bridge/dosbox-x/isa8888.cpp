@@ -12,6 +12,7 @@
  *        it8888_public.h   (all in src/hardware/)
  */
 #include <stdio.h>
+#include <stdlib.h> /* atexit */
 #include <string.h>
 #include <string>
 #ifdef _WIN32
@@ -54,6 +55,10 @@ static struct {
     IO_WriteHandleObject wr[ISA8888_MAX_RANGES];
     /* sim position metric (sim_oracle) */
     uint64_t pe_n, pe_64, pe_128, pe_256, pe_burst; int64_t pe_sum, pe_min, pe_max;
+    uint64_t tap_used, tap_miss; /* oracle bytes from the bridge's 8237 tap; card bytes not yet passed by the guest's 8237 view */
+    /* the card's ring offset against the bridge's clock (tap by ring slot) */
+    int64_t off_min, off_max, off_t_min, off_t_max; uint64_t off_n, off_xfers, off_moved; int64_t off_moved_max; bool off_in; uint64_t off_unused_;
+    uint32_t off_id, off_logged; uint64_t off_k0, off_kn; int64_t off_first, off_last, off_prev; uint64_t off_same;
     /* sim stall injection: the emulator stops in the tick handler, outside
        any card access, while the simulated card plays on */
     uint32_t stall_ms, stall_every_ms, stalls; double stall_last;
@@ -105,7 +110,28 @@ static void host_mem_read(void *, uint32_t phys, uint8_t *dst, uint32_t n) {
    current transfer, from guest memory as it is now. */
 static double wall_ms(void);
 static void trace_line(const char *msg, bool commit);
-static int sim_oracle(void *, uint64_t k) {
+static void sim_off_end(void) {
+    if (!isa.off_in) return;
+    const int64_t w = isa.off_t_max - isa.off_t_min;
+    /* each transfer's offset (2026-12-13, ST3: -56..+64 and "moved 56 within
+       a transfer", when transfers were told apart by k going down) */
+    /* only transfers whose offset differs from the one before, or that moved
+       (the offset changes at a DSP reset or masked start, by the card's ppm
+       times the time into the transfer; a plain re-issue keeps it) */
+    const bool same = isa.off_xfers > 1u && w == 0 && isa.off_first == isa.off_prev;
+    if (same) isa.off_same++;
+    isa.off_prev = isa.off_last;
+    if (!same && isa.off_logged < 40u) {
+        isa.off_logged++;
+        LOG_MSG("ISA8888: SIM ring offset, transfer %u: card bytes %llu..%llu compared, offset %+lld at the first, %+lld at the last (%+lld..%+lld)",
+                (unsigned)isa.off_id, (unsigned long long)isa.off_k0, (unsigned long long)isa.off_kn,
+                (long long)isa.off_first, (long long)isa.off_last, (long long)isa.off_t_min, (long long)isa.off_t_max);
+    }
+    if (w > 2) isa.off_moved++;
+    if (w > isa.off_moved_max) isa.off_moved_max = w;
+    isa.off_in = false;
+}
+static int sim_oracle(void *, uint64_t k, uint32_t slot) {
     if (isa.cfg.dma < 0) return -1;
     DmaChannel *c = GetDMAChannel((uint8_t)isa.cfg.dma);
     if (c == NULL || c->masked) return -1;
@@ -121,6 +147,57 @@ static int sim_oracle(void *, uint64_t k) {
     if (wnow - pe_wall > 0.2) { pe_wall = wnow; pe_k0 = k; }
     const bool burst = k - pe_k0 > 33u;
     if (burst) isa.pe_burst++;
+    /* 2026-12-13 (Second Reality, Scream Tracker 3): with the session ring the
+       reference is the bridge's 8237 tap: each byte as guest memory held it
+       when the guest's emulated 8237 moved past it, which is when a real SB +
+       8237 would have fetched it.  Reading guest memory now (below) is wrong
+       for a program that mixes into the part of its buffer the 8237 has just
+       passed (the next lap) and for a single-cycle transfer that starts in the
+       middle of a looping 8237 buffer: 530926 of 570813 bytes "differed". */
+    if (isa.br && isa.cfg.sb_tap) {
+        uint64_t view = 0;
+        int64_t off = 0;
+        /* 2026-12-13: by ring slot.  Looked up by k, a card that sits a few
+           bytes behind the bridge's clock (ST3: 243, then 79 after the reset
+           fix; SR: 1) played the right bytes a little later, and 70 % of
+           them "differed".  By slot, the data is compared exactly (a stale
+           lap still differs); the offset is reported on its own. */
+        const int tb = isa8888_sb_ring_tap_slot(isa.br, k + lag, slot, &off, &view);
+        if (tb != -2) {
+            const uint32_t id = isa8888_sb_ring_xfer_id(isa.br);
+            if (!isa.off_in || id != isa.off_id) { /* a new transfer (the bridge's count, not k going down) */
+                sim_off_end();
+                isa.off_in = true; isa.off_xfers++;
+                isa.off_id = id;
+                isa.off_k0 = k;
+                isa.off_first = off;
+                isa.off_t_min = isa.off_t_max = off;
+            }
+            isa.off_kn = k;
+            isa.off_last = off;
+            if (off < isa.off_t_min) isa.off_t_min = off;
+            if (off > isa.off_t_max) isa.off_t_max = off;
+            if (!isa.off_n || off < isa.off_min) isa.off_min = off;
+            if (!isa.off_n || off > isa.off_max) isa.off_max = off;
+            isa.off_n++;
+        }
+        if (tb != -2) {
+            if (!burst) {
+                const int64_t e = (int64_t)k - (int64_t)view;
+                isa.pe_n++;
+                isa.pe_sum += e;
+                if (e > isa.pe_max) isa.pe_max = e;
+                if (e < isa.pe_min) isa.pe_min = e;
+                const int64_t a = e < 0 ? -e : e;
+                if (a >= 256) isa.pe_256++;
+                else if (a >= 128) isa.pe_128++;
+                else if (a >= 64) isa.pe_64++;
+            }
+            if (tb < 0) { isa.tap_miss++; return -1; }
+            isa.tap_used++;
+            return tb;
+        }
+    }
     if (c->autoinit && len >= 256u && !burst) {
         /* 2026-12-13: where the guest's 8237 says the transfer is, against the
            card's own byte k.  A game that writes "the block after the one
@@ -282,6 +359,7 @@ static void isa8888_tick_handler(void) {
 
 /* ---- lifetime ---- */
 
+static void isa8888_close_bridge(void);
 static void isa8888_stop(void) {
     PIC_RemoveEvents(isa8888_poll_event);
     if (isa.tick_added) {
@@ -297,6 +375,13 @@ static void isa8888_stop(void) {
         isa.rd[i].Uninstall();
         isa.wr[i].Uninstall();
     }
+    isa8888_close_bridge();
+}
+
+/* The bridge's own shutdown: exit report, isa8888_destroy (the ring exit and
+   the DDMA finish), backend close, trace.  No DOSBox-X structure is touched,
+   so it also runs from the atexit handler below. */
+static void isa8888_close_bridge(void) {
     if (isa.br) {
         isa8888_stats st;
         isa8888_get_stats(isa.br, &st);
@@ -358,8 +443,10 @@ static void isa8888_stop(void) {
             if (total)
                 LOG_MSG("ISA8888: SB DSP commands from the game: %s; %u unknown to the bridge (marked ?)", list.c_str(), unk);
             if (st.sb_ring_arms)
-                LOG_MSG("ISA8888: SB session: %u transfers started, %u time constant changes (no re-arm), %u DSP resets by the game while the ring was armed",
-                        (unsigned)st.sb_ses_starts, (unsigned)st.sb_rate_changes, (unsigned)st.sb_ses_resets);
+                LOG_MSG("ISA8888: SB session: %u transfers started, %u time constant changes (no re-arm), %u DSP resets by the game while the ring was armed; "
+                        "%u single-cycle transfers longer than the guest's looping 8237 buffer, %u started with the guest's channel masked",
+                        (unsigned)st.sb_ses_starts, (unsigned)st.sb_rate_changes, (unsigned)st.sb_ses_resets,
+                        (unsigned)st.sb_ses_sc_loop, (unsigned)st.sb_ses_masked_start);
         }
         if (st.sb_irq_card)
             LOG_MSG("ISA8888: SB card IRQs against the bridge's clock: estimate minus block end %+d to %+d bytes; %u seen after a stall or a held poll (position kept from the clock), "
@@ -418,9 +505,9 @@ static void isa8888_stop(void) {
                     "data writes came in %u 1 ms slices, at most %u in one 1 ms slice, at most %u in one 10 ms slice",
                     (unsigned)ss.opl_addr_writes, (unsigned)ss.opl_data_writes, (unsigned)ss.opl_timer_writes, (unsigned)ss.opl_status_reads,
                     (unsigned)ss.opl_ticks, (unsigned)ss.opl_max_per_tick, (unsigned)ss.opl_max_per_10ms);
-        LOG_MSG("ISA8888: SIM card speaker (SB 2.0 rule: D1h on, D3h and DSP reset off): %u D1h, %u D3h; %llu of %llu bytes played with the speaker OFF%s",
+        LOG_MSG("ISA8888: SIM card speaker (SB 2.0 rule: D1h on, D3h and DSP reset off): %u D1h, %u D3h; %llu of %llu bytes played with the speaker OFF after the first D1h%s; %llu before it (detection transfers, silent on any SB 2.0)",
                 (unsigned)ss.speaker_ons, (unsigned)ss.speaker_offs, (unsigned long long)ss.played_muted, (unsigned long long)ss.played,
-                ss.played_muted ? " (silent on the PicoGUS)" : "");
+                ss.played_muted ? " (silent on the PicoGUS)" : "", (unsigned long long)ss.played_muted_early);
         LOG_MSG("ISA8888: SIM card: %u card writes while it played, %u of them right after another card write with no read between (the wedge pattern)",
                 (unsigned)ss.writes_playing, (unsigned)ss.ww_playing);
         if (isa.pe_n)
@@ -428,6 +515,16 @@ static void isa8888_stop(void) {
                     "|error| 64-127: %llu, 128-255: %llu, 256 or more: %llu (a game writing the next block sees stale data beyond its lead); %u injected emulator stalls, %llu bytes played in catch-up bursts not counted",
                     (unsigned long long)isa.pe_n, (double)isa.pe_sum / (double)isa.pe_n, (long long)isa.pe_min, (long long)isa.pe_max,
                     (unsigned long long)isa.pe_64, (unsigned long long)isa.pe_128, (unsigned long long)isa.pe_256, (unsigned)isa.stalls, (unsigned long long)isa.pe_burst);
+        sim_off_end();
+        if (isa.off_n)
+            LOG_MSG("ISA8888: SIM ring offset: the card's byte k came from the bridge's transfer byte k%+lld..k%+lld (%llu bytes, %llu transfers); "
+                    "within one transfer it moved at most %lld bytes (%llu transfers moved more than 2; %llu kept the offset of the transfer before, so only the others are listed above): a constant offset is latency, not wrong data",
+                    (long long)isa.off_min, (long long)isa.off_max, (unsigned long long)isa.off_n, (unsigned long long)isa.off_xfers,
+                    (long long)isa.off_moved_max, (unsigned long long)isa.off_moved, (unsigned long long)isa.off_same);
+        if (isa.tap_used || isa.tap_miss)
+            LOG_MSG("ISA8888: SIM reference from the bridge's 8237 tap (guest memory when the guest's 8237 passed each byte): %llu bytes; "
+                    "%llu card bytes not compared (the guest's 8237 view had not reached them yet)",
+                    (unsigned long long)isa.tap_used, (unsigned long long)isa.tap_miss);
         if (ss.held)
             LOG_MSG("ISA8888: SIM card (sim ack wait): %llu sample times (%.1f s) spent holding for an acknowledgement",
                     (unsigned long long)ss.held, (double)ss.held / 11111.0);
@@ -443,6 +540,23 @@ static void isa8888_stop(void) {
         fclose(isa.trace);
         isa.trace = NULL;
     }
+}
+
+/* 2026-12-13 (Scream Tracker 3 in the simulator: "E_Exit: Ran out of
+   CacheBlocks"): DOSBox-X's E_Exit shows its message box, then calls exit(1),
+   past the exit functions, so ISA8888_ShutDown never ran and a card session
+   would have been left armed with the card in a transfer.  exit() still runs
+   atexit handlers: this one stops the bridge the normal way (ring exit, DDMA
+   finish).  After a normal shutdown isa.br is NULL and it does nothing.  While
+   the message box is up the emulator is stopped and the card plays on from the
+   ring (old data) until OK is pressed.  A crash or a kill runs no handler:
+   dev_sb.ps1 then finds no "SB ring exit" line and writes the card-state marker. */
+static bool isa8888_atexit_added = false;
+static void isa8888_atexit(void) {
+    if (!isa.br && !isa.backend_open) return;
+    LOG_MSG("ISA8888: DOSBox-X is exiting past its exit functions (E_Exit or exit()): stopping the bridge from atexit");
+    trace_line("atexit: DOSBox-X exiting past its exit functions; stopping the bridge");
+    isa8888_close_bridge();
 }
 
 static void isa8888_start(Section *sec) {
@@ -536,6 +650,7 @@ static void isa8888_start(Section *sec) {
 
     char err[160];
     isa.sim = std::string(section->Get_string("backend")) == "sim";
+    isa.cfg.sb_tap = isa.sim ? 1u : 0u; /* the oracle's reference: bytes as the guest's 8237 passed them */
     if (isa.sim) {
         /* No driver, no hardware: the simulated card in isa8888_backend_sim.c. */
         isa8888_sim_opts so;
@@ -655,6 +770,10 @@ static void isa8888_start(Section *sec) {
                 r.guest_first, r.guest_last, r.host_first, (unsigned)(r.host_first + count - 1));
     }
     isa.dead_reported = false;
+    if (!isa8888_atexit_added) {
+        atexit(isa8888_atexit);
+        isa8888_atexit_added = true;
+    }
     isa8888_hook_dma();
     TIMER_AddTickHandler(isa8888_tick_handler);
     isa.tick_added = true;
@@ -672,6 +791,8 @@ static void isa8888_start(Section *sec) {
 }
 
 static void ISA8888_ShutDown(Section * /*sec*/) { isa8888_stop(); }
+
+
 
 static void ISA8888_OnReset(Section * /*sec*/) {
     isa8888_stop();

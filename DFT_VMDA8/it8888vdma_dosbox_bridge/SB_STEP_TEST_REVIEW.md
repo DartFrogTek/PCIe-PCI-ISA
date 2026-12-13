@@ -3230,3 +3230,390 @@ Both games played music (the card's OPL) and sound effects (SB DMA) on the PicoG
 Levels, for later (with the audio cable and the level tool): in both games the music is low and the sound effects much too loud. This was with mixer FM = FFh and voice = AAh, the Doom defaults. It is the same kind of problem as Doom's, but stronger. A guess: the Apogee games mix 8 voices at full scale into 8-bit samples, so the voice level they need is lower than Doom's. Measure it before changing any default.
 
 No "SB OPL exit: key off" line in either run: the games keyed their notes off themselves. `sb_opl_silence` runs in `isa8888_destroy` on every exit path, after the ring stops, the card-idle path included. It prints only when the bridge's register shadow still shows a channel keyed on (B0h-B8h bit 5, or the BDh drum bits), and it is skipped only if the bridge is dead or never wrote the OPL. Neither was the case here. Never kill DOSBox-X during a card run: then none of this exit code runs.
+
+## 39. Scream Tracker 3.21 and Second Reality on SB 2.0: static review (code only, 2026-12-13)
+
+Both are already in `dosbox-x\isa8888-test\apps`, downloaded on 2026-12-11 for the GUS work. Each `SOURCES.txt` gives the URL and SHA-256:
+- ST3 3.21: files.scene.org `scrmt321.zip`, freeware (ST3.DOC 1.3).
+- Second Reality: files.scene.org `2nd_real.zip`, freeware (README.1ST).
+
+Labels: **doc** = read in the program's own files; **src** = PicoGUS v4.1.1 or bridge source; **guess** = my memory, to be checked by the first simulator run with `-DspLog`.
+
+| Question | Scream Tracker 3.21 | Second Reality |
+|---|---|---|
+| SB types | doc: -s1 and -s5 are both listed as "Sound Blaster" (guess: SB and SB Pro); -s2 is GUS; autodetect by default | doc: chosen on its SETUP screen (SB, SB Pro, GUS, no sound) |
+| Card settings | doc: -a port, -i IRQ, -c DMA; BLASTER is not needed when they are given (guess) | SETUP screen (guess: no BLASTER) |
+| Mixing rate | doc: -m### (SB only); default and maximum not stated | doc: chosen on SETUP; offered values unknown (guess: up to about 44 kHz with SB Pro) |
+| Above 22 kHz on SB 2.0 | guess: high-speed 90h/91h at some threshold | guess: same family (PSI wrote both players) |
+| Auto-init or single-cycle | guess: 48h + 1Ch auto-init on DSP 2.xx | guess: the same |
+| DMA buffer | doc: -b forces a 512/1024/2048-byte SB buffer | unknown |
+| 8237 reprogrammed during play | guess: no (auto-init) | guess: no |
+| OPL | doc: 9 AdLib channels (A1-A9) if a song uses FM instruments; guess: probes the OPL at startup | guess: none (module player) |
+| EMS | doc: samples kept in EMS | doc: SB needs 1 MB of EMS |
+| Stop | guess: F8 = D0h or a DSP reset; quit = DSP reset | guess: DSP reset at Esc |
+
+What the pieces do today:
+
+- **Bridge.** Already handled: 14h, 1Ch, 48h, 90h/91h, D0h/D4h/DAh and a DSP reset. On 90h/91h it sets "high speed" and stops parsing DSP writes until a DSP reset, as a real SB 2.0 does. The writes still reach the card (src). The session ring arms at the first 40h whatever the rate, and the bridge's refill and IRQ polling do not depend on the rate.
+  - The bridge's exit during a high-speed transfer: DAh, then a DSP reset plus 2 ms if no block IRQ comes. A real SB would ignore that DAh; the PicoGUS honours it (src).
+  - In high-speed mode the DSP command counts and the DSP log stop until the reset, so a high-speed program shows fewer commands than it sent.
+- **PicoGUS v4.1.1 SB 2.0 (src).**
+  - 90h starts like 1Ch, and 91h like 14h. Neither locks out later commands.
+  - It takes any time constant (several map to exact 11025/22050/44100 Hz).
+  - D1h/D3h/reset rule the speaker.
+  - A real SB 2.0's normal mode tops out at about 22 kHz; the firmware has no such limit.
+- **Sim card.** It models 90h/91h like 1Ch/14h (no lockout), the speaker rule, D0h/reset holding the request, and OPL.
+- **What must come before a card run.** That depends on the simulator's DSP line. The pass checks print HOLD for any command outside the card profile's tested list (14h 1Ch 40h 48h D0h D1h D3h DAh E1h F2h):
+  - **90h/91h:** add a high-speed tool stage to `it8888ctl sb-step-test 7` (ring armed, 48h, 90h at 44100 Hz, play, DSP reset stop, gate, finish), then add 90/91 to `TestedDsp`.
+  - **14h chains at a high block rate:** a session stage with single-cycle blocks.
+  - **ST3 FM channels:** the OPL is already proven (the opl= stages, Doom, Duke3D, ROTT).
+
+Conservative first settings, in the profiles:
+- ST3: `-s1 -a220 -i5 -c1 -m20000`. That is below 22222 Hz, so a normal-mode transfer if ST3 picks the mode by rate (guess).
+- Second Reality: Sound Blaster (not Pro), 220h, IRQ 5, DMA 1, the lowest rate at or below 22 kHz.
+- Both get `dos ems=true`.
+
+## 40. ST3 / Second Reality first sim runs: E_Exit, and single cycle over a looping 8237 (2026-12-13)
+
+### What the logs show
+
+Both programs drive the card the same way:
+- **Detection.** 40h 83 (8000 Hz), then 14h 04 00 (5 bytes), sent 3 to 7 times, over a 22-byte auto-init 8237 buffer (an IRQ probe).
+- **Playback.** A DSP reset, D1h, 40h CE (20000 Hz), then 14h E8 FD: a single cycle of 65001 bytes. Meanwhile the guest's 8237 runs auto-init over a small buffer: ST3 uses 1024 bytes at 4D2D0h, Second Reality 4096 bytes at 12CC0h.
+  - The 8237 loops that buffer by itself, and the DSP's IRQ comes once per 65001 bytes (3.25 s).
+  - The program follows the 8237 position and mixes into the part it has just passed, for the next lap. Second Reality wrote offsets 2304..2495 while its 8237 was at 2591.
+  - At each IRQ the program sends 14h E8 FD again.
+  - The channel is sometimes still masked when the 14h lands.
+- **ST3 play and stop.** ST3 resets mid-transfer, then sends D3h, reset, D3h, reset, D1h, 40h CE, 14h.
+
+### A. ST3: "E_Exit: Ran out of CacheBlocks"
+
+- This is a DOSBox-X dynamic-core error, not the bridge's.
+- **Fix:** the ST3 program profile now sets `cpu core=normal`. It applies in both the sim and card runs: simrun writes it into the conf, and dev_sb passes it with -set.
+- **Guess:** ST3 builds and rewrites its mixer code at run time, and the dynamic core recompiles that code each time. Doom, Duke3D, ROTT and Second Reality did not hit it.
+- **The bridge on E_Exit (fixed).** DOSBox-X's E_Exit shows a message box and then calls `exit(1)` directly, which skips the exit functions. So `ISA8888_ShutDown` and `isa8888_destroy` were not run. On a card run, the ring would have stayed armed with the card in a transfer.
+  - **Fix 1:** `isa8888.cpp` registers an atexit handler, which `exit()` does run. It does the bridge's normal stop: the exit report, the ring exit, the DDMA finish, the backend close and the trace. It touches no DOSBox-X structure.
+  - While the message box is up, the emulator is stopped and the card plays on from the ring (old data) until OK is pressed.
+  - **Fix 2:** a crash or kill runs no handler. So `dev_sb.ps1` now checks the log after the exit. If the ring was armed and there is no "SB ring exit" line, it writes the same card-state marker the tool uses (`sb-card-dirty.txt` next to `it8888ctl_dev.exe`).
+  - `dev_sb.ps1` now refuses to start while that marker exists. The tool's stages and `dev_sb_setup.ps1` already honour it; the way back is `sb-step-test 2 warm=1` after a restart, or `cardoff=1` after a power-off.
+
+### B. Why 530926 of 570813 bytes "differed" (Second Reality)
+
+Mostly the simulator's reference was wrong, not the bridge:
+
+1. **Wrong start offset.** The oracle took transfer byte k as guest RAM at `base + (k mod len)`. That holds only when a transfer starts at the buffer's base. Here each re-issued 14h starts wherever the looping 8237 is (+3561, +3026, ...). The bridge maps from the 8237's current address (`map_from_state`: start_addr = cur_addr), so it was right; from transfer 9 on, nearly every compared byte was "wrong".
+2. **Read too late.** The oracle read guest RAM when the simulated card played the byte, and that card catches up lazily, at its next access. A program that writes the part its 8237 has just passed (the next lap) has already changed those bytes. Example from the log: the card played 80 (the buffer's first lap, never written yet) at transfer byte 2304. A real SB would have played 80 too; the oracle read 7F, which the guest wrote later for the next lap.
+
+**The fix: the bridge's 8237 tap** (backend=sim only, `cfg.sb_tap`). When the guest's emulated 8237 moves past a byte (`ses_account`), the bridge records it from guest memory, using ses_fill's mapping. That is what a real SB plus 8237 fetches at that moment.
+- The oracle compares each card byte with the tap. A byte not yet passed by the guest's view is not compared, and is counted.
+- The position statistic uses the same view: card byte minus the guest's 8237 view, in transfer bytes.
+- The segment (non-ring) path keeps the old oracle.
+- New exit line: "SIM reference from the bridge's 8237 tap ...".
+
+**What was really changed in the bridge for this mode:**
+- **Feed.** This mode (single cycle, the 8237 auto-init over a buffer shorter than the DSP length, not masked) is fed like auto-init: 40 ms (at least one guest buffer) ahead, re-read every tick.
+  - Before, a single cycle got half a ring once: up to 16 stale laps of a 1024-byte buffer, all rewritten at every guest mix.
+  - The data was correct before too: the half ring was re-read every call.
+- **Unmask.** When the guest unmasks mid-transfer, the guest's data is fed at once from the card's position.
+  - Before, it waited for the next tick, so the card played 1 ms of silence in place of the stream's first bytes. The whole transfer was then 20 bytes off; the unit test found this.
+- **Masked at the 14h.** The bridge cannot mask the real channel mid-session (rule 3), so the card is fed silence while the guest's channel is masked; a real card would simply wait on its DREQ.
+  - The card's block end then comes early by the masked time: Second Reality and ST3 unmask within ms.
+  - The guest's 8237 does not move while masked, as on a real 8237. The data starts at the stream's byte 0 at the unmask.
+- **IRQ and re-issue.**
+  - The DSP IRQ comes 65001 bytes after the 14h, whatever the 8237 wraps (`ses_card_end`/`ses_raise`, as before).
+  - At the end the card stops (single cycle), and the bridge's clock stops with it (`clocking = 0`).
+  - The guest's next 14h starts a new transfer at the card's ring position, `s0 = c_base`. So there is no gap in the ring and no gap in the data: the map comes from the 8237's position, which `ses_raise` advanced by exactly 65001.
+  - PicoGUS v4.1.1 (src): at a single cycle's end it drops the request and raises the IRQ. It asks again only after the next 14h. That is the same gap a real SB has.
+- **New counters on the "SB session" exit line:** single-cycle transfers longer than the guest's looping 8237 buffer, and starts with the channel masked.
+- **The 35 speaker-off bytes are the detection probes:** 7 × 5 bytes before the first D1h. The sim now counts bytes played with the speaker off only after the first D1h, and reports the earlier ones separately.
+- **Limit (unit test, measured):** the card's IRQ is the bridge's only clock anchor and comes once per 65001 bytes. At -932 ppm the guest's 8237 view drifts up to about 60 bytes (3 ms) from the card by the end of a transfer.
+  - Second Reality mixes about 96 bytes behind its view, so it stays behind the card.
+  - A program that mixes closer would overwrite bytes not yet played.
+  - **Not done:** learning the card's clock rate from the IRQ anchors would remove this.
+
+**Unit tests** (`test_sb_sc_loop`) use the test card model at -932 ppm.
+- Three cases: ST3's 1024-byte buffer, Second Reality's 4096, and Second Reality masked at the 14h and unmasked 3 ms later.
+- Each runs the detection probes (3 × 14h 04 00 over 22 bytes at 8000 Hz), then 7.4 s of 14h E8 FD at 20000 Hz.
+- The guest in the test follows its 8237 and mixes the part just passed.
+- Results:
+  - the stream is exact across 3 transfers, 0 bytes off; masked: 60 bytes of silence first, then exact;
+  - IRQs come 3254 ms after each 14h;
+  - the tap matches the guest's stream;
+  - one arm, one finish, no back-to-back writes;
+  - the exit mid-transfer is one DSP reset on the live channel;
+  - host-buffer writes stay within the bound.
+- All unit tests pass.
+
+### Before any card run (HOLD lines in the pass checks)
+
+None of these is proven on the card yet:
+- **20000 Hz**: per-byte DMA every 50 us instead of 90 us at 11 kHz. Also 8000 Hz for the probes.
+- **Single cycle over a looping 8237 ("sc-loop")**: a 14h chain, re-issued at each IRQ.
+- **The exit "single cycle still playing: DSP reset while the channel is live, 2 ms, read 22Ch, finish"**, and the program's own DSP resets in mid-transfer, which use the same sequence.
+
+The card profile lists the proven rates (10989, 11111), modes (none), and exits (card idle, DAh + block-end IRQ). The pass checks print HOLD for anything else.
+
+**Planned tool stage (not written yet):** `it8888ctl sb-step-test 7 mode=scloop`. All writes are read-after-write, as in apogee=.
+1. Ring armed after 40h 83.
+2. Three 14h 04 00 probes, each waiting for its block-end IRQ (mixer 82h) and acknowledging it (22Eh).
+3. Reset, D1h, 40h CE.
+4. 14h E8 FD at 20000 Hz over the ring, filled with a tone. Re-issue the 14h at each IRQ, two times.
+5. Stop with a DSP reset while the single cycle is playing on the live channel. Wait 2 ms, read 22Ch, then check the gate and states, read, and finish.
+- Expected: about 6.5 s of tone with no gap you can hear at the re-issue.
+- Second variant (`scstop=reset2`): the program's mid-transfer reset, followed by D3h, reset, D3h, reset, D1h, 40h CE, 14h, then the stop as above.
+
+## 41. Tool stage `sb-step-test 7 mode=scloop step=1..5` (built; fake only, 2026-12-13)
+
+Each step adds one thing that is new for the card, with the session ring armed after the 40h and a read of 8220 after every card write. Every step stops at the first SLOW access, writes the card-state marker, and ends with the finish gate and the health check.
+
+| step | what | new on the card | length |
+|---|---|---|---|
+| 1 | D1h, 40h CE (20000 Hz), ring armed, 48h FF 00, 1Ch: auto-init session with 256-byte blocks and mixer 82h polls, then the DAh stop | the rate only (a DMA byte every 50 us instead of 90 us) | seconds=10 |
+| 2 | reset, 40h 83 (8000 Hz), ring armed, three 14h 04 00; each waits for its block-end IRQ (mixer 82h every 0.1 ms) and acknowledges it (822E); no D1h (silent) | 5-byte single cycles on the armed ring, 8000 Hz | < 1 s |
+| 3 | reset, 40h CE, ring armed, D1h, 14h E8 FD (65001 bytes); at its IRQ 14h E8 FD again; that one ends by itself; states; read 822C; finish | the long single cycle, its end, the re-issue | about 6.5 s tone |
+| 4 | as 3, but the second transfer is stopped 1 s in by the bridge's exit: 8226 = 01, read 8220, 10 us, 8226 = 00, read 8220, 2 ms; states; read 822C; finish | a DSP reset during a single cycle on the live channel | about 4.3 s |
+| 5 | as 3, but the first transfer is stopped 1 s in by ST3's own reset (with the AAh read), then D3h, reset, D3h, reset, D1h, 40h CE, 14h E8 FD; that one ends by itself; states; read 822C; finish | the program's mid-transfer reset and restart | about 4.3 s |
+
+How the steps work:
+- The ring holds a steady tone of whole periods (440 Hz), so the card's laps over it are seamless; there is no refill.
+- IRQ timing is printed against 65001 bytes at 20000 Hz (3250.1 ms), as card clock ppm.
+- The states read before each finish are mixer 82h, 822C and 822E. The 822E read also acknowledges any pending 8-bit IRQ.
+- A missing block-end IRQ (0.5 % + 100 ms late) leads to the bridge's stop: reset on the live channel, 2 ms, states, read, finish. The run then reports an error.
+
+**Firmware (PicoGUS v4.1.1 `sbdsp.cpp`, read from the local copy in the scratchpad's `dl/picogus-v4.1.1-sb`):**
+- **Single-cycle end** (lines 506-511): at the last byte the card raises the IRQ. Since autoinit is 0, it clears `dma_enabled` and returns before chaining a request, so DREQ is low.
+- **DSP reset**, value 1 (`sbdsp_reset`, 1138-1148): it sets autoinit 0 and calls `sbdsp_dma_disable(false)` (307-314).
+  - That clears `dma_enabled` and `rs.dma_pending`, but nothing cancels the request the PIO already holds.
+  - So during a single cycle, as in auto-init, a raised DREQ stays until one more DACK, and the live ring gives it within microseconds.
+  - The write of 0 brings AAh 100 us later (`DSP_Reset_EventHandler`), which also clears the sample ring and turns the speaker off.
+- **The fake changed to match:** the sim card used to stop at the write of 0. It now stops at the write of 1 and keeps the raised request for one more byte.
+
+**Fake dry runs** (`it8888ctl_fake.exe`, the sim card at -932 ppm):
+
+| run | rc | result |
+|---|---|---|
+| step=1 | 0 | 10 s, 780 card IRQs, 0 timed; period 12.8129 ms against 12.8000 expected; DAh stop; live writes 1 (DAh); 0 back-to-back; finish: card not asking; health OK |
+| step=2 | 0 | IRQs 0.701 ms after each length byte (0.625 ms expected); idle states 82h = 00, 822C = 7F, 822E = 7F; live writes 0; 0 back-to-back; finish: card not asking |
+| step=3 | 0 | IRQs 3253.8 and 3253.4 ms after each 14h (3250.1 expected, about -1100 ppm in the fake); live writes 0; 0 back-to-back; finish: card not asking |
+| step=4 | 0 | transfer 1's IRQ at 3253.9 ms; reset 1 s into transfer 2; states 82h = 00, 822C = 7F, 822E = FF (the reset's AAh waiting); live writes 2; 0 back-to-back; finish: card not asking |
+| step=5 | 0 | ST3 restart, then transfer 2's IRQ at 3253.8 ms; live writes 2; 18 writes armed, 0 back-to-back; finish: card not asking |
+| step=3, slow access injected at 2 s | 1 | SLOW at the IRQ poll; stop path: finish only; card-state marker left set |
+| refusals | 2 | step=6; step=3 rate=; step= without mode=scloop; mode=scloop with opl= |
+
+The apogee=stop and apogee=restart fake runs still pass after the fake's reset change. The real `it8888ctl_dev.exe` is built (compile only).
+
+### 41a. Card results (2026-12-13, logs sb-step-7-20261213-105516 … 105558 in the tool folder)
+
+All five steps passed: rc 0, health OK, 0 writes back to back, and live-write counts as expected (1, 0, 0, 2, 2).
+
+| step | result |
+|---|---|
+| 1 | 780 card IRQs in 10 s, 0 timed; block period 12.8036 ms against 12.8000 expected; longest gap 15.25 ms; DAh stop clean |
+| 2 | each probe IRQ 0.107 ms after its length byte, not 0.625 ms; idle states 82h = 70, 822C = 7F, 822E = 7F |
+| 3 | IRQs 3250.9 and 3251.2 ms after each 14h, against 3250.1 expected (card clock -250 to -370 ppm); idle finish |
+| 4 | transfer 1's IRQ at 3250.7 ms; reset 1 s into transfer 2; states 82h = 70, 822C = 7F, 822E = FF (the reset's unread AAh); finish clean |
+| 5 | three resets, then the restart; transfer 2's IRQ at 3251.3 ms; idle finish; 18 writes while armed |
+
+- **Step 2's early IRQ (guess):** the card takes the 5 bytes through DMA at once into its sample buffer and raises the IRQ at the last DMA byte, not when the sound is played.
+- **Step 5's start:** 822E was FF at the check. That was step 4's AAh; the tool drained it before its reset.
+- **Profile change:** the card profile now lists 8000 and 20000 Hz, sc-loop, and the "single cycle still playing" exit. The HOLD lines for ST3 and Second Reality are cleared.
+
+**Step 2's IRQ at 0.107 ms, not 0.625 ms: the firmware's 8-sample buffer.** Read in `sbdsp.h` line 109 (`SB_RING_SIZE 8`) and `sbdsp.cpp` 495-520 and 338-345.
+- The card asks for DMA whenever its sample ring has room. So it takes up to 8 bytes ahead of playback.
+- The IRQ comes at the last byte it takes, not the last byte it plays.
+- A 5-byte probe therefore fits whole and is taken at once. Longer transfers raise their IRQ up to 8 samples early: 0.4 ms at 20000 Hz, 1 ms at 8000 Hz.
+
+What this means for the bridge:
+- It reads mixer 82h from 3 ms before each expected end, so a probe (0.625 ms) and an early IRQ are both seen.
+- An IRQ before the clock's end snaps the position to the block end (`ses_card_end`: never before b). That is right, since the card's DMA has taken every byte.
+- The feed runs at least 64 bytes ahead, more than 8.
+- After a reset, the card's position is up to 8 bytes off. Negligible.
+- Doom, Duke3D and ROTT have run with this all along.
+- The only guess here is the 0.107 ms itself: bus and DMA latency for 5 bytes.
+
+## 42. ST3 / Second Reality byte compare: 70 % "differ" was a constant delay; cause and fix (2026-12-13)
+
+**The person's sim reruns** (sim\runs\run-st3-sb20-picogus and run-secondreality-sb20-picogus, both run on the build with the sim reset at the write of 1):
+- ST3: 614729 of 875265 bytes "differed".
+- SR: 758598 of 1088030.
+
+**The wav files** (sim-played.wav against sim-ideal.wav, a search over shifts of ±3000 bytes):
+- ST3: played[i] = ideal[i - 243], from the first sound to the end. 1098 of 877974 bytes differ at that shift.
+- SR: played[i] = ideal[i - 1], with 2187 of 1090272 differing.
+- So the card played the guest's stream complete and in order, with no stale laps (a stale lap would be a 1024- or 4096-byte jump with errors where the mix changed). It was only late, by a constant amount: 12.2 ms in ST3, one byte in SR.
+- The compare has no offset search, so a constant delay shows as "different". The coordinator's guess, that the bridge copies the next lap before the player has mixed it, is ruled out by this zero error at a constant shift.
+
+**Cause: a bridge bug.** The delay is real. It is harmless at 12 ms but would not be harmless if larger.
+- The firmware stops the DMA at the reset's write of 1 (`sbdsp.cpp` 1138-1148), and the sim card does too since today.
+- `ses_reset` froze the bridge's clock at the write of 0. So the time between the guest's two writes counted as played.
+- ST3's mid-transfer reset (trace: 226 = 01 logged at 1597.1 ms real, the reset at 1600.7 ms) put the card's ring position behind the bridge's estimate.
+- Each later transfer starts from the last anchor plus n, so the offset stayed for the whole run.
+- SR's one mid-transfer reset came during a probe, with almost no gap, which gave the 1 byte.
+- On the real card the gap is DOSBox-X's own time between the two OUTs. A stall there longer than the program's lead (ST3: under one 1024-byte lap, 51 ms) would play old bytes.
+
+**Fix:** `ses_reset` now freezes the clock at `t_reset_hi`, the host time when the write of 1 reached the card (taken after the raw write), whenever that time lies within the transfer.
+
+**Unit test:** `sc_reset_gap_run(gap)`. It plays 14h E8 FD over a 1024-byte loop, with a guest that mixes just behind its read-back 8237 position. The reset comes 1 s in, with gap ms between the 1 and the 0, then D3h, D1h, 40h CE and 14h E8 FD. The test then checks the card's stream index against the guest's 8237 for 1.9 s.
+
+| | before the fix | after |
+|---|---|---|
+| gap 0 | worst 57 bytes | worst 57 bytes |
+| gap 15 ms | worst 357 bytes: FAIL | worst 57 bytes |
+
+The whole suite passes (the stall limit cases print FAIL lines that are not counted, as before). Both DOSBox-X builds are rebuilt, and the copies in src\hardware are identical.
+
+**Expected on the sim rerun (a guess):** both compares go from 70 % to a small count, about 0.1-0.2 % as at the best shift above, with the ST3 offset gone. The remaining few thousand bytes are not explained yet: probably the ends of transfers and resets.
+
+### 42a. After the reset fix: 79 bytes left in ST3; the compare now goes by ring slot (2026-12-13)
+
+**The person's rerun.** These used the fixed build: the sim exe was built at 11:05, ST3 started 11:07 and SR after it.
+- ST3: 1105102 of 1300433 "differed".
+- SR: 637950 of 963735.
+- Shift search on the wavs:
+  - ST3: played[i] = ideal[i-79] from the first sound to the end (it was 243 before the fix).
+  - SR: still ideal[i-1].
+  - Both exact or nearly so at that shift, and constant over the whole run.
+
+**What the 79 bytes are.** The card's clock runs slower than the host: -932 ppm in the sim, -250 to -390 ppm measured on the PicoGUS.
+- The bridge's clock assumes the nominal rate. At a mid-transfer reset it counts a few bytes more than the card took: about 19 bytes per second into a transfer in the sim.
+- The new unit test shows exactly -19 after a reset 1 s in.
+- ST3 resets mid-transfer three times. The offset stays because each later transfer starts from the last anchor plus n.
+- On the real card it would be about 1/3 of that.
+
+**Effect: latency only, never wrong data.** Every byte goes into the ring the last time before the bridge's view (the guest's 8237) passes it, which is when a real 8237 would have fetched it. The card then reads that slot d bytes later. It plays the right bytes with d bytes (4 ms) of extra delay, as long as:
+- the card is behind by less than about 16 KB (the ring behind the card), or
+- the card is ahead by less than the feed lead (at least 1 KB).
+
+Measuring the card clock from the IRQ times to correct this is not worth it: each IRQ time is only known to about 1 ms, which is about 300 ppm per transfer.
+
+**The compare is now honest.** The sim card passes the ring slot it took each byte from.
+- `isa8888_sb_ring_tap_slot` gives the tap byte for the bridge's transfer byte that sits in that slot, so the data is compared exactly. A stale lap (an old copy in a slot) still differs.
+- The card's offset is reported on its own line: "SIM ring offset: ... k-A..k+B ...; within one transfer it moved at most W bytes".
+- The testkit passes the offset only within ±512 bytes and moving at most 4 bytes within a transfer, and prints the numbers either way.
+
+**Checks:**
+- The unit test (reset gap 0 and 15 ms) checks that the slot lookup gives the byte the card played: 0 of 54 wrong, offset -19..-19.
+- The suite passes.
+- Both DOSBox-X builds are rebuilt and the copies are identical; the fake still builds.
+
+**Sim wav rate fix:** the header now uses the rate with the most bytes, not the first rate (that was the 8000 Hz probes, which made the music play 2.5 times too slow).
+
+### 42b. ST3 sim: compare 0 differed; ring offset "-56..+64, moved 56 within a transfer" (2026-12-13)
+
+**Result.** Second Reality passes every check: 0 differed, offset -1..0. ST3 also has 0 of 682882 bytes differing by slot. So every byte the card played was the guest's byte, as the 8237 passed it: nothing stale, nothing invented. Only the new offset check failed.
+
+**Why the transfer grouping was wrong (an artefact of the offset line).** The per-transfer offset was grouped by "k went down = a new transfer". Bytes are not compared while the guest's channel is masked. ST3 starts transfers masked (4 of them) and resets one of them while it is still masked (transfer 7). So two transfers can merge into one group, and the reset between them changes the offset. That is how a "move within one transfer" appears.
+
+**What the code says:**
+- Within one transfer the offset cannot move. The sim card's ring slot advances one per byte with its k, and the bridge's s0 is fixed per transfer.
+- The new unit test `test_sb_st3_sequence` replays ST3's logged sequence: masked 14h, reset 17 ms in, masked start unmasked 40 ms later, re-issue at the IRQ, reset 677 ms in, masked start reset at once, re-issues. Per transfer it gives 0, -1, -1, -14, -15, -15, -15: constant within each transfer, the card never ahead, and every sampled byte equals the tap's byte for its slot.
+
+**The +64 is not explained yet.** The unit test never puts the card ahead.
+- If it is real, it is inside the feed: for this mode the feed runs at least one guest buffer (1024 bytes) ahead of the clock, up to twice that. So a card 64 bytes ahead still reads the guest's bytes, as the 0-differed compare confirms.
+- An audible effect could only come from the offset changing at a natural re-issue (14h at the IRQ, no reset between): that would skip or repeat that many bytes.
+
+**Change:**
+- The DOSBox-X glue now tells transfers apart by the bridge's transfer count (`isa8888_sb_ring_xfer_id`).
+- It logs each transfer's offset for the first 40 transfers: "SIM ring offset, transfer N: card bytes a..b compared, offset X at the first, Y at the last".
+- The check stays as it was: within ±512 bytes, moving at most 4 bytes within a transfer.
+- The unit tests pass.
+- DOSBox-X is not rebuilt yet: the coordinator asked me to wait, because of the Second Reality card run.
+
+### 42c. ST3 sim: "+0 at the first, -72 at the last" in every transfer (2026-12-13)
+
+**What the per-transfer lines showed:**
+- Transfers 4-6: 0, -1, -1.
+- Transfer 7: +0 at the first byte, -47 at the last.
+- Transfers 8-31: +0 at the first, -72 at the last, every time.
+- Compare: 0 differed.
+
+**Cause (a bug in the measurement).** `isa8888_sb_ring_tap_slot` returned for "byte from before s0" before it set the offset, so those bytes reported the default 0. When a card is D bytes behind the bridge's clock, its first D bytes of a transfer come from slots before s0. So every transfer began with D bytes "at +0".
+
+**The real offsets** were constant within each transfer: 0, -1, -1, -47, then -72 for every transfer from 8 on.
+
+**Checked against the real sim backend:** a harness on `isa8888_backend_sim.c` alone, 3 full 65001-byte transfers at -932 ppm. The card's slot and k advance in lockstep (slot - k constant within each transfer). So within a transfer the offset cannot move: drift does not change which slot the card reads.
+
+**What the card plays at a re-issue.** For a single cycle the bridge's clock stops at the transfer's end, so the next s0 is the old s0 + n.
+- The D slots before s0 hold the previous transfer's last D bytes, which the card had not played yet.
+- So the card plays the previous transfer's last D bytes, then the new transfer's bytes 0 .. n-1-D.
+- The stream is continuous, D bytes late (72 bytes = 3.6 ms in the sim). Nothing is skipped or repeated.
+
+**Where D changes:** only at a DSP reset mid-transfer or a masked start. There the bridge's frozen clock overcounts the slow card by about ppm × time into the transfer: up to 61 bytes per reset at -932 ppm, about 16-25 bytes on the real card (-250..-390 ppm). Nothing pulls D back. Over a long session it grows with each such reset; it stays safe while D is below the ring less two feed leads (about 30000 bytes).
+
+**Fix:**
+- The offset is now set before that return.
+- The unit test checks the offset at each transfer's byte 0, from its slot. It fails on the old lookup (10956 differ) and passes now.
+- The DOSBox-X glue lists only transfers whose offset differs from the one before (or that moved), and counts the rest.
+- simrun prints the "SIM ring offset" lines to the console.
+- The check stays: constant within a transfer (≤4), within ±512.
+
+### 42d. ST3 sim after the lookup fix, and the first ST3 card run (2026-12-13)
+
+**Sim (120 s):** offset PASS, every transfer constant.
+- Transfers 1-4: 0.
+- Transfers 5-7: -2.
+- Transfers 8-21: +54.
+- The +54 came in at DSP reset 21, while transfer 7 was playing: the frozen clock counted 56 bytes fewer than the card had played. That is the opposite sign to drift; my guess is a clock held after a stall ("16 seen after a stall or a held poll").
+- The card being 54 bytes ahead stays well inside the feed (fed_to +1077 at the sample).
+
+**Compare: 5 bytes differed, in 1 run, at transfer byte 52777, just before ST3's stop reset.**
+- The card played 67h where the tap has 80h.
+- This is consistent with a stale feed (a guess): the feed wrote that slot ahead of the guest's 8237, then ST3 overwrote its buffer with silence for the stop before its 8237 passed it.
+- 5 bytes = 0.25 ms at a stop: not audible. Left as is, reported.
+
+**Card run (12:23):**
+- All 6 pass checks PASS.
+- 18 transfers. 14 card IRQs, 3.26 s apart: 65001 bytes at 20 kHz, so the card took the DMA at the right rate for about 33 s of song.
+- Ring exit "card idle", speed 99%, no errors.
+- The person heard no sound.
+- The person had just set up a cable. My unconfirmed guess is that the PicoGUS output no longer goes to the speakers. The bridge side matches the sim, which played music.
+
+### 42e. ST3 card run with working speakers: music heard (2026-12-13 12:31)
+
+**Result:** ST3 plays its music on the PicoGUS through the session ring. The person heard it.
+
+**The run:**
+- All 6 pass checks PASS.
+- 35 transfers (14h E8 FD over the looping 1024-byte buffer). 31 guest IRQs, all from the card's block end, about 3.26 s apart. 10 resets, 4 masked starts.
+- 0 back-to-back card writes. 0 bridge writes during a transfer.
+- Speed 98%. Slowest access 4.5 ms.
+- Ring exit "single cycle still playing": DSP reset on the live channel, 2 ms, finish.
+
+**Post-run script:** dev_sb.ps1's post-run check ran with the -Path fix: no crash, the report was written, no marker.
+
+**Earlier "no sound" runs** (the 12:23 ST3 run and the 12:28 step 5): the cause was the person's USB-powered speakers, which go silent when a splitter also feeds the PC's line-in. The card was never muted.
+
+**Build note:** this run started at 12:31:27 with the build from before the mixer-write logging (rebuilt 12:33-12:34), so it has no "SB mixer write by the game" lines.
+
+### 42f. Line-in levels: DOOM measured; one balance for every program (2026-12-13)
+
+**Recordings** (tools\audiocap, at one fixed Windows Line In level): step1.wav, a full-scale PCM square at voice 04h = AAh, measures -25.1 dBFS RMS. doom-music.wav comes from the `-CardOpl -NoSfx` run; doom-sfx.wav from the `-CardOpl -MusicVol 0` run (music_volume 15, sfx_volume 8, FM FFh, voice AAh).
+
+- DOOM, K-weighted gated loudness (BS.1770): music -38.5, effects -35.9 dBFS, so the effects are +2.6 dB louder. Plain RMS (loudest third): -35.9 and -34.6 dBFS.
+- The music recording has no clicks and one 2-3 ms dip every few seconds, most likely note retriggers on the OPL (a guess). The effects recording has no clicks and one dip.
+
+**One setting, not per game** (the person: a general application for everything):
+
+- The card profile `testkit\cards\sb20-picogus.psd1` now holds `Levels = @{ MixerFm = 255; MixerVoice = 170 }`. These moved out of the `Bridge` block; the values are unchanged. dev_sb.ps1 applies them to every program; its `-MixerFm`/`-MixerVoice` switches override them for one run.
+- The games' own volumes follow one convention: music at the game's maximum, effects at the game's shipped default.
+  - DOOM: music_volume 15, sfx_volume 8.
+  - Duke3D and ROTT: still their files' 200/220 until they're measured.
+- The `-MusicVol`/`-SfxVol`/`-NoSfx` switches (dev_sb.ps1 and run_test.ps1; DOOM 0-15, Duke3D/ROTT 0-255, written by sb_games.ps1) exist only to make the music-only and effects-only recordings.
+
+**tools\audiocap\levels.ps1:** takes every `<prog>-music.wav` + `<prog>-sfx.wav` pair in a folder and prints each program's K loudness and the difference. It then recommends ONE 04h value that minimises the worst |effects - music| across all the programs, and shows what each program is left with.
+
+- Each 04h nibble step is 3.0 dB (v4.1.1 sbdsp.cpp: (n<<1)|(n>>3) into a 1.5 dB table).
+- With DOOM alone it says 99h (-3 dB, leaving -0.4 dB). Not applied: this waits for the Duke3D and ROTT pairs.
+- Its K figures match an independent Python check of the same files within 0.2 dB.
+
+**Later, design notes only: a level control.** The person wants a general control, not values per game. An idea:
+
+- A small tray/config tool (or a page in an existing one) with two sliders: FM (26h) and voice (04h), plus master 22h if the card build honours it. It saves to the card profile's Levels, so the next start uses them.
+- What is safe to write, and when:
+  - At start with the card idle: proven. That is what the bridge does now.
+  - During play: a mixer write is a 224h index write plus a 225h data write. On the v4.1.1 firmware these are handled in the port handler with no DSP side effect, and reads have none either. The risks are elsewhere:
+    - The bridge's rule against back-to-back card writes: a mixer write must be followed by a read, as the game's writes are.
+    - The game's own 224h index: the bridge already tracks it (`sb_mix_idx`) and must restore it after its own write.
+  - So a live write could go through the bridge itself, queued and sent between guest accesses, with index save and restore and a read after each write. It must never come from a second program opening the driver while DOSBox-X has it.
+  - Until a tool stage proves a mid-transfer mixer write on the card, "live" means: apply at the next start, or with the card idle (no transfer, ring idle).
+- Games that write the mixer themselves (SB Pro and later; none of the SB 2.0 set so far): the bridge already logs "SB mixer write by the game". A general control would apply its levels on top of these writes, as a scale, rather than fight them. To be decided once such a game is in the test set.

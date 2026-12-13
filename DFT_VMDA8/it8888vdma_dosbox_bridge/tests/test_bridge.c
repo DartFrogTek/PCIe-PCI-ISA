@@ -640,6 +640,7 @@ static int make_pio_dword = -1;   /* 0/1: gus pio dword; -1: the default */
 static uint32_t make_mixfm, make_mixvoice; /* sb mixer fm / voice (value + 1; 0 leave) */
 static int make_raw = -1;         /* 0/1: sb read after write (OPL and DMA); -1: the default */
 static int make_noskip, make_verify;
+static int make_tap;              /* 1: cfg.sb_tap (the simulator's 8237 tap) */
 static int make_batch;            /* backend has port_batch */
 static int make_batch_off;        /* gus batch = off */
 static uint32_t make_gap;
@@ -673,6 +674,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   cfg.gus_pio_verify = make_verify;
   cfg.sb_ring = make_ring;
   cfg.sb_lag_us = g_lag_us;
+  cfg.sb_tap = (uint32_t)make_tap;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
   be.port_read = b_port_read;
@@ -2823,6 +2825,369 @@ static void test_sb_apogee(void) {
   free(s);
 }
 
+/* Scream Tracker 3 / Second Reality on SB 2.0 (DSP logs of 2026-12-13, simulator):
+   detection with 40h 83 and three 14h 04 00 over a 22-byte auto-init 8237 buffer;
+   then reset, D1h, 40h CE (20000 Hz) and 14h E8 FD (65001 bytes, single cycle)
+   while the 8237 loops a small buffer (ST3 1024, Second Reality 4096 bytes),
+   sometimes still masked when the 14h lands.  The program follows the 8237
+   position and mixes into the part just passed (the next lap); at each DSP IRQ
+   it sends 14h E8 FD again.  The guest here does the same with gen(stream
+   index), so the card must play gen(0), gen(1), ... with no gap in the data
+   across the transfers. */
+static uint8_t sc_gen(uint32_t i) { return (uint8_t)(0x20 + ((i * 11u + (i >> 9)) % 0xC0u)); }
+static void sc_loop_run(uint32_t L, int masked_ms) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  const uint32_t phys = 0x4D2D0 & ~0xFu, p_probe = 0x32DA0, n = 65001, chunk = 160;
+  uint32_t i, ms, p0, lap = 0, last_o = 0, w_next, view_bad = 0, tap_bad = 0, tap_n = 0, worst = 0;
+  unsigned irq0, starts = 0, k;
+  uint64_t t_start = 0, irq_at[4] = {0, 0, 0, 0};
+  unsigned resets_live0;
+  printf("SB session ring: 14h E8 FD single cycle over a looping %u-byte 8237 buffer at 20000 Hz%s\n",
+         (unsigned)L, masked_ms ? ", channel masked at the 14h" : "");
+  make_ring = 1; make_tap = 1;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8220");
+  make_ring = 0; make_tap = 0;
+  s->s_ppm = -932;
+  s->played_cap = 1 << 20;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  g_rwlog_n = 0; g_rwlog_on = 1;
+  /* detection: reset, 40h 83, 14h 04 00 three times over 22 bytes */
+  isa8888_io_write(br, 0x226, 1); isa8888_io_write(br, 0x226, 0); (void)isa8888_io_read(br, 0x22A);
+  dsp(br, 0x40); dsp(br, 0x83);
+  program_8237(s, p_probe, 22, 1);
+  for (k = 0; k < 3; ++k) {
+    irq0 = s->irq_raised;
+    dsp(br, 0x14); dsp(br, 0x04); dsp(br, 0x00);
+    for (ms = 0; ms < 20 && s->irq_raised == irq0; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+    CHECK(s->irq_raised == irq0 + 1, "probe %u: IRQ after %u ms", k, ms);
+    (void)isa8888_io_read(br, 0x22E);
+  }
+  /* playback */
+  isa8888_io_write(br, 0x226, 1); isa8888_io_write(br, 0x226, 0); (void)isa8888_io_read(br, 0x22A);
+  dsp(br, 0xD1);
+  dsp(br, 0x40); dsp(br, 0xCE);
+  for (i = 0; i < L; ++i)
+    s->ram[phys + i] = sc_gen(i);
+  w_next = L;
+  program_8237(s, phys, L, 1);
+  if (masked_ms) s->dma.masked = 1;
+  p0 = s->played_n;
+  dsp(br, 0x14); dsp(br, 0xE8); dsp(br, 0xFD);
+  starts++;
+  t_start = s->now;
+  for (ms = 0; ms < 7400; ++ms) {
+    unsigned before = s->irq_raised;
+    uint32_t o, p;
+    sim_step(s, 1000);
+    isa8888_tick(br);
+    if (masked_ms && ms + 1 == (uint32_t)masked_ms) {
+      s->dma.masked = 0;
+      isa8888_dma_mask_event(br, 1, 0);
+    }
+    /* the guest follows its 8237 and mixes the part just passed, for the next lap */
+    o = (uint32_t)(uint16_t)(s->dma.cur_addr - s->dma.base_addr);
+    if (o < last_o) lap++;
+    last_o = o;
+    p = lap * L + o;
+    if (p + L >= w_next + chunk) {
+      for (; w_next < p + L; ++w_next)
+        s->ram[phys + w_next % L] = sc_gen(w_next);
+    }
+    if (!masked_ms && starts == 1) {
+      /* the guest's 8237 against the card, in stream bytes */
+      uint32_t card = s->played_n - p0, d = card > p ? card - p : p - card;
+      if (d > worst) worst = d;
+      /* 2 ms of ticks, plus the card clock's drift over one transfer: the
+         card's IRQ is the only anchor and comes once per 65001 bytes
+         (-932 ppm: about 60 bytes by the end) */
+      if (d > 2u * 20u + 8u + 70u) view_bad++;
+      if (ms % 97u == 50u && p > 16) {
+        uint64_t view = 0;
+        int tb = isa8888_sb_ring_tap(br, p - 10u, &view);
+        tap_n++;
+        if (tb != sc_gen(p - 10u)) tap_bad++;
+      }
+    }
+    if (s->irq_raised != before) {
+      if (starts <= 4) irq_at[starts - 1] = s->now - t_start;
+      (void)isa8888_io_read(br, 0x22E);
+      dsp(br, 0x14); dsp(br, 0xE8); dsp(br, 0xFD);
+      starts++;
+      t_start = s->now;
+    }
+    if (failures > 30) break;
+  }
+  printf("  card played %u bytes in %u transfers; IRQs at %.1f / %.1f ms; guest 8237 against the card: worst %u bytes; tap %u of %u wrong\n",
+         (unsigned)(s->played_n - p0), starts, irq_at[0] / 1000.0, irq_at[1] / 1000.0, (unsigned)worst, (unsigned)tap_bad, (unsigned)tap_n);
+  CHECK(starts >= 3, "two single-cycle ends in 7.4 s (%u transfers)", starts);
+  CHECK(irq_at[0] >= 3240000u && irq_at[0] <= 3262000u && irq_at[1] >= 3240000u && irq_at[1] <= 3262000u,
+        "each DSP IRQ about 65001 bytes (3250 ms) after its 14h (%.1f, %.1f ms)", irq_at[0] / 1000.0, irq_at[1] / 1000.0);
+  {
+    /* played against the guest's stream: start offset (masked: silence first), then exact */
+    uint32_t best = 0xFFFFFFFFu, from, sil = 0, gl;
+    int32_t off, best_off = 0;
+    while (p0 + sil < s->played_n && s->played[p0 + sil] == 0x80) sil++;
+    from = p0 + sil;
+    for (off = 0; off <= 4; ++off) {
+      gl = stream_glitches(s, from + 8u, s->played_n, (uint32_t)(8 + (off < 0 ? 0 : off)), sc_gen);
+      if (gl < best) { best = gl; best_off = off; }
+    }
+    printf("  %u bytes of silence first, then the stream: %u bytes off (start offset %+d)\n", (unsigned)sil, (unsigned)best, (int)best_off);
+    CHECK(best == 0, "the card plays the guest's stream across %u transfers with no byte off (%u off)", starts, (unsigned)best);
+    if (masked_ms)
+      CHECK(sil >= (uint32_t)(masked_ms - 2) * 19u && sil <= (uint32_t)(masked_ms + 2) * 21u,
+            "masked for %d ms at the 14h: %u bytes of silence first (the card is fed silence while the guest's channel is masked)", masked_ms, (unsigned)sil);
+    else
+      CHECK(sil == 0 || sil < 4u, "no silence at the start (%u)", (unsigned)sil);
+  }
+  if (!masked_ms) {
+    CHECK(view_bad == 0, "the guest's 8237 view stays within 2 ms + the card clock drift of one transfer (worst %u bytes)", (unsigned)worst);
+    CHECK(tap_n > 10 && tap_bad == 0, "tap: the byte the guest's 8237 passed is the guest's stream (%u of %u wrong)", (unsigned)tap_bad, (unsigned)tap_n);
+  }
+  isa8888_get_stats(br, &st);
+  CHECK(st.sb_ses_sc_loop == starts && st.sb_ses_masked_start == (masked_ms ? 1u : 0u) && st.sb_ring_arms == 1 &&
+        st.sb_ring_ddma_late == 0 && st.sb_ww_dma == 0,
+        "stats: %u loop transfers (want %u), %u masked starts, %u arms, %u late DDMA, %u back-to-back",
+        st.sb_ses_sc_loop, starts, st.sb_ses_masked_start, st.sb_ring_arms, st.sb_ring_ddma_late, st.sb_ww_dma);
+  CHECK(st.sb_ring_writes < 7400u * 4u, "host-buffer writes %u in 7.4 s (a lead ahead, not 16 laps)", st.sb_ring_writes);
+  {
+    unsigned kk, ww = 0, from = 0, nn = g_rwlog_n < (1u << 16) ? g_rwlog_n : (1u << 16);
+    for (kk = 0; kk + 1 < nn; ++kk)
+      if (g_rwlog[kk] == 0x822C83u) { from = kk + 1; break; }
+    for (kk = from + 1; kk < nn; ++kk)
+      if (!(g_rwlog[kk] & 0x80000000u) && !(g_rwlog[kk - 1] & 0x80000000u)) ww++;
+    CHECK(from > 0 && ww == 0, "no two card writes back to back once the ring is armed (%u in %u accesses logged)", ww, nn);
+    g_rwlog_on = 0;
+  }
+  /* exit with the single cycle still playing: DSP reset on the live channel, then the finish */
+  resets_live0 = s->s_resets_live;
+  isa8888_destroy(br);
+  CHECK(s->s_resets_live == resets_live0 + 1, "exit mid-transfer: one DSP reset on the live channel (%u)", s->s_resets_live - resets_live0);
+  settle(s, NULL);
+  ses_invariant(s, "single cycle over a looping 8237", 0);
+  free(s->played);
+  free(s);
+}
+
+/* ST3's restart with time between the guest's reset 1 and 0 (2026-12-13,
+   sim: the card played the guest's stream 243 bytes, 12 ms, behind the
+   guest's 8237 for the rest of the run).  The card stops at the write of 1
+   (PicoGUS sbdsp.cpp 1138-1148); the bridge stopped its clock at the write
+   of 0, so it counted bytes the card never took and put the next transfer
+   that far ahead of the card.  Checked here: when the card plays stream
+   byte e after the restart, the guest's 8237 is at about e. */
+static uint8_t rg_gen(uint32_t i) { uint32_t h = i * 2654435761u; return (uint8_t)(0x30 + ((h >> 15) % 0xA0u)); }
+static void sc_reset_gap_run(unsigned gap_ms) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  const uint32_t L = 1024, phys = 0x4D2D0 & ~0xFu, chunk = 160;
+  uint32_t i, ms, lap = 0, last_o = 0, w_next = L, worst = 0, found = 0, lost = 0, p_re = 0;
+  uint32_t slot_n = 0, slot_bad = 0;
+  int64_t off_min = 0, off_max = 0;
+  int restarted = 0;
+  printf("SB session ring: ST3's mid-transfer reset with %u ms between the reset's 1 and 0, then 14h E8 FD again\n", gap_ms);
+  make_ring = 1; make_tap = 1;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8220");
+  make_ring = 0; make_tap = 0;
+  s->s_ppm = -932;
+  s->played_cap = 1 << 20;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  isa8888_io_write(br, 0x226, 1); isa8888_io_write(br, 0x226, 0); (void)isa8888_io_read(br, 0x22A);
+  dsp(br, 0xD1); dsp(br, 0x40); dsp(br, 0xCE);
+  for (i = 0; i < L; ++i)
+    s->ram[phys + i] = rg_gen(i);
+  program_8237(s, phys, L, 1);
+  dsp(br, 0x14); dsp(br, 0xE8); dsp(br, 0xFD);
+  for (ms = 0; ms < 3000; ++ms) {
+    uint32_t o, p;
+    sim_step(s, 1000);
+    isa8888_tick(br);
+    o = (uint32_t)(uint16_t)(s->dma.cur_addr - s->dma.base_addr);
+    if (o < last_o) lap++;
+    last_o = o;
+    p = lap * L + o;
+    if (p + L >= w_next + chunk)
+      for (; w_next < p + L; ++w_next)
+        s->ram[phys + w_next % L] = rg_gen(w_next);
+    if (ms == 1000) {
+      unsigned g;
+      isa8888_io_write(br, 0x226, 1);
+      for (g = 0; g < gap_ms; ++g) { sim_step(s, 1000); isa8888_tick(br); }
+      isa8888_io_write(br, 0x226, 0); (void)isa8888_io_read(br, 0x22A);
+      dsp(br, 0xD3);
+      dsp(br, 0xD1); dsp(br, 0x40); dsp(br, 0xCE);
+      dsp(br, 0x14); dsp(br, 0xE8); dsp(br, 0xFD);
+      restarted = 1;
+      p_re = s->played_n;
+      continue;
+    }
+    if (restarted && ms % 37u == 5u && s->played_n > p_re + 64u) {
+      /* the sim's reference by ring slot: the byte the card took last is
+         the bridge's transfer byte k + off, exactly */
+      int64_t off = 0;
+      uint64_t view = 0;
+      int tb = isa8888_sb_ring_tap_slot(br, s->played_n - p_re - 1u, (s->pos + s->count - 1u) % s->count, &off, &view);
+      if (!slot_n || off < off_min) off_min = off;
+      if (!slot_n || off > off_max) off_max = off;
+      slot_n++;
+      if (tb != s->played[s->played_n - 1]) slot_bad++;
+    }
+    if (restarted && ms > 1100 && s->played_n >= 8) {
+      /* the stream index of the last 8 bytes the card played, near p */
+      int32_t d, best = 0x7FFFFFFF;
+      for (d = -3000; d <= 600; ++d) {
+        int64_t e = (int64_t)p + d;
+        unsigned j;
+        if (e < 8) continue;
+        for (j = 0; j < 8; ++j)
+          if (s->played[s->played_n - 8 + j] != rg_gen((uint32_t)(e - 8 + j))) break;
+        if (j == 8 && (best == 0x7FFFFFFF || (d < 0 ? -d : d) < (best < 0 ? -best : best))) best = d;
+      }
+      if (best == 0x7FFFFFFF) lost++;
+      else {
+        uint32_t a = (uint32_t)(best < 0 ? -best : best);
+        found++;
+        if (a > worst) worst = a;
+      }
+    }
+  }
+  printf("  after the restart: the card's stream byte against the guest's 8237: worst %u bytes over %u ms (%u ms not found)\n",
+         (unsigned)worst, (unsigned)found, (unsigned)lost);
+  CHECK(found > 1500 && lost == 0, "after the restart the card plays the guest's stream (%u found, %u not)", (unsigned)found, (unsigned)lost);
+  CHECK(worst <= 2u * 20u + 8u + 70u, "after a reset with %u ms between its 1 and 0, the card plays where the guest's 8237 is (worst %u bytes; %u ms = %u bytes)",
+        gap_ms, (unsigned)worst, gap_ms, gap_ms * 20u);
+  printf("  tap by ring slot: %u of %u bytes wrong, card offset %+lld..%+lld bytes\n", (unsigned)slot_bad, (unsigned)slot_n, (long long)off_min, (long long)off_max);
+  CHECK(slot_n > 20 && slot_bad == 0, "the tap by ring slot gives the byte the card played (%u of %u wrong)", (unsigned)slot_bad, (unsigned)slot_n);
+  CHECK(off_max - off_min <= 4, "the card's ring offset stays constant within the transfer (%+lld..%+lld)", (long long)off_min, (long long)off_max);
+  isa8888_destroy(br);
+  settle(s, NULL);
+  free(s->played);
+  free(s);
+}
+
+/* ST3's whole sequence as the 2026-12-13 sim logged it (masked 14h, reset
+   while masked, re-issues at the IRQ, a reset 677 ms into a transfer,
+   another masked start reset at once): the card's ring offset per transfer,
+   from the slot of each byte it plays.  Within a transfer it must not move
+   (a move would be bytes skipped or repeated), and the bytes must be the
+   tap's. */
+typedef struct { sim *s; isa8888_bridge *br; uint32_t L, phys, w_next, lap, last_o, p_x; uint32_t id;
+                 int64_t omin[64], omax[64]; uint32_t on[64], bad, bad0; } st3seq;
+static void st3_ms(st3seq *q, unsigned n) {
+  while (n--) {
+    uint32_t o, p;
+    sim_step(q->s, 1000);
+    isa8888_tick(q->br);
+    if (!q->s->dma.masked) {
+      o = (uint32_t)(uint16_t)(q->s->dma.cur_addr - q->s->dma.base_addr);
+      if (o < q->last_o) q->lap++;
+      q->last_o = o;
+      p = q->lap * q->L + o;
+      for (; q->w_next < p + q->L; ++q->w_next)
+        q->s->ram[q->phys + q->w_next % q->L] = rg_gen(q->w_next);
+    }
+    if (q->s->played_n > q->p_x + 2u) {
+      int64_t off = 0; uint64_t view = 0;
+      uint32_t id = isa8888_sb_ring_xfer_id(q->br) & 63u;
+      int tb = isa8888_sb_ring_tap_slot(q->br, q->s->played_n - q->p_x - 1u, (q->s->pos + q->s->count - 1u) % q->s->count, &off, &view);
+      /* every byte, also those from before s0 (tb -1): the offset must be
+         the true one there too (2026-12-13: it read 0, and the DOSBox-X
+         sim showed "+0 at the first, -72 at the last" in every transfer) */
+      if (tb != -2) {
+        if (!q->on[id] || off < q->omin[id]) q->omin[id] = off;
+        if (!q->on[id] || off > q->omax[id]) q->omax[id] = off;
+        q->on[id]++;
+        if (tb >= 0 && tb != q->s->played[q->s->played_n - 1]) q->bad++;
+        { /* the same transfer's byte 0, from its slot: the same offset */
+          uint32_t k = q->s->played_n - q->p_x - 1u, c = q->s->count;
+          int64_t off0 = 12345; uint64_t v0;
+          (void)isa8888_sb_ring_tap_slot(q->br, 0, (uint32_t)(((q->s->pos + c - 1u) % c + c - k % c) % c), &off0, &v0);
+          if (off0 != off) q->bad0++;
+        }
+      }
+    }
+  }
+}
+static void st3_14h(st3seq *q) { dsp(q->br, 0x14); dsp(q->br, 0xE8); dsp(q->br, 0xFD); q->p_x = q->s->played_n; }
+static void st3_restart(st3seq *q) {
+  isa8888_io_write(q->br, 0x226, 1); isa8888_io_write(q->br, 0x226, 0); (void)isa8888_io_read(q->br, 0x22A);
+  dsp(q->br, 0xD3);
+  isa8888_io_write(q->br, 0x226, 1); isa8888_io_write(q->br, 0x226, 0); (void)isa8888_io_read(q->br, 0x22A);
+  dsp(q->br, 0xD3);
+  isa8888_io_write(q->br, 0x226, 1); isa8888_io_write(q->br, 0x226, 0); (void)isa8888_io_read(q->br, 0x22A);
+  dsp(q->br, 0xD1); dsp(q->br, 0x40); dsp(q->br, 0xCE);
+}
+static void st3_mask(st3seq *q, int m) { q->s->dma.masked = m; isa8888_dma_mask_event(q->br, 1, m ? 1 : 0); }
+static void st3_to_irq(st3seq *q) {
+  unsigned irq0 = q->s->irq_raised, ms;
+  for (ms = 0; ms < 3400 && q->s->irq_raised == irq0; ++ms) st3_ms(q, 1);
+  (void)isa8888_io_read(q->br, 0x22E);
+}
+static void test_sb_st3_sequence(void) {
+  st3seq *q = (st3seq *)calloc(1, sizeof(st3seq));
+  unsigned i, worst_move = 0, used = 0;
+  int64_t gmin = 0, gmax = 0;
+  printf("SB session ring: Scream Tracker 3's sequence (masked starts, resets, re-issues): the card's ring offset per transfer\n");
+  q->s = (sim *)malloc(sizeof(sim));
+  q->L = 1024; q->phys = 0x4D2D0 & ~0xFu; q->w_next = q->L;
+  make_ring = 1; make_tap = 1;
+  q->br = make(q->s, ISA8888_CARD_SB, "220-22f,388-38b:8220");
+  make_ring = 0; make_tap = 0;
+  q->s->s_ppm = -932;
+  q->s->played_cap = 1 << 22;
+  q->s->played = (uint8_t *)malloc(q->s->played_cap);
+  for (i = 0; i < q->L; ++i) q->s->ram[q->phys + i] = rg_gen(i);
+  isa8888_io_write(q->br, 0x226, 1); isa8888_io_write(q->br, 0x226, 0); (void)isa8888_io_read(q->br, 0x22A);
+  dsp(q->br, 0x40); dsp(q->br, 0x83);
+  program_8237(q->s, 0x32DA0, 22, 1);
+  dsp(q->br, 0x14); dsp(q->br, 0x04); dsp(q->br, 0x00); q->p_x = q->s->played_n;
+  st3_ms(q, 5); (void)isa8888_io_read(q->br, 0x22E);
+  /* transfer 2: masked 14h over the 22-byte buffer, reset 17 ms in */
+  isa8888_io_write(q->br, 0x226, 1); isa8888_io_write(q->br, 0x226, 0); (void)isa8888_io_read(q->br, 0x22A);
+  dsp(q->br, 0xD1); dsp(q->br, 0x40); dsp(q->br, 0xCE);
+  st3_mask(q, 1); st3_14h(q); st3_ms(q, 17);
+  st3_restart(q);
+  /* transfer 3: the 1024-byte buffer, masked at the 14h, unmasked 40 ms later; then re-issued at its IRQ */
+  program_8237(q->s, q->phys, q->L, 1); st3_mask(q, 1);
+  st3_14h(q); st3_ms(q, 40); st3_mask(q, 0); st3_to_irq(q);
+  st3_14h(q); st3_ms(q, 677);                       /* transfer 4, reset 677 ms in */
+  st3_restart(q);
+  st3_mask(q, 1); st3_14h(q); st3_ms(q, 20);        /* transfer 5: masked, reset at once */
+  st3_restart(q);
+  st3_mask(q, 1); st3_14h(q); st3_ms(q, 30); st3_mask(q, 0); st3_to_irq(q); /* transfer 6 */
+  st3_14h(q); st3_to_irq(q);                        /* 7 */
+  st3_14h(q); st3_ms(q, 500);                       /* 8, cut by the exit */
+  for (i = 0; i < 64; ++i)
+    if (q->on[i]) {
+      unsigned mv = (unsigned)(q->omax[i] - q->omin[i]);
+      printf("  transfer %u: offset %+lld..%+lld over %u samples\n", i, (long long)q->omin[i], (long long)q->omax[i], q->on[i]);
+      if (mv > worst_move) worst_move = mv;
+      if (!used || q->omin[i] < gmin) gmin = q->omin[i];
+      if (!used || q->omax[i] > gmax) gmax = q->omax[i];
+      used++;
+    }
+  CHECK(q->bad == 0, "every sampled byte the card played is the tap's byte for its ring slot (%u wrong)", q->bad);
+  CHECK(q->bad0 == 0, "the offset at a transfer's byte 0 is the transfer's offset, also when that byte is from before its start (%u differ)", q->bad0);
+  CHECK(worst_move <= 2, "the card's ring offset does not move within a transfer (worst %u bytes)", worst_move);
+  CHECK(gmax <= 0 && gmin >= -200, "the card never runs ahead of the bridge's clock, and lags it by little (%+lld..%+lld)", (long long)gmin, (long long)gmax);
+  isa8888_destroy(q->br);
+  settle(q->s, NULL);
+  free(q->s->played);
+  free(q->s);
+  free(q);
+}
+
+static void test_sb_sc_loop(void) {
+  sc_loop_run(1024, 0);  /* Scream Tracker 3 */
+  sc_loop_run(4096, 0);  /* Second Reality */
+  sc_loop_run(4096, 3);  /* masked when the 14h lands, unmasked 3 ms later */
+  sc_reset_gap_run(0);
+  sc_reset_gap_run(15); /* ST3 in DOSBox-X: time between the reset's two writes */
+  test_sb_st3_sequence();
+}
+
 static void test_sb_read_after_write(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br;
@@ -2907,6 +3272,7 @@ int main(void) {
   test_sb_read_after_write();
   test_sb_opl_exit_and_mixer();
   test_sb_apogee();
+  test_sb_sc_loop();
   test_refuse_channel();
   printf("\nSB card writes during DMA over all tests: %u by the bridge on its own, %u by the guest\n", g_bw_dma, g_gw_dma);
   CHECK(g_bw_dma == 0, "no bridge-originated card write while the SB is in DMA (%u seen)", g_bw_dma);

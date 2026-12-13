@@ -176,6 +176,8 @@ typedef struct isa8888_config {
      guest OPL data writes (bank, register, value, sent or skipped). 0: none. */
   uint32_t sb_opl_log;
   uint32_t sb_dsp_log;   /* log the guest's first N DSP commands and resets, with the ring's state */
+  uint32_t sb_tap;       /* backend=sim: record each byte as the guest's emulated 8237 moves past it
+                            (what a real 8237 would have fetched then), for isa8888_sb_ring_tap */
   /* sb mixer fm / sb mixer voice (2026-12-13: Doom's AdLib music on the card
      was far below its sound effects): written once to the card's mixer
      (26h FM, 04h voice) at the game's first SB access, while the card is
@@ -345,6 +347,9 @@ typedef struct isa8888_stats {
   uint32_t sb_ses_starts;  /* session ring: guest transfers started */
   uint32_t sb_ses_resets;  /* guest DSP resets while the session ring was armed */
   uint32_t sb_rate_changes; /* guest 40h with a time constant different from its previous one */
+  uint32_t sb_ses_sc_loop;  /* single-cycle transfers longer than the guest's auto-init 8237 buffer
+                               (the 8237 loops a small buffer; the program follows its position) */
+  uint32_t sb_ses_masked_start; /* transfers started while the guest's channel was masked */
   uint32_t sb_dsp_cmd_n[256]; /* guest DSP commands by first byte (arguments not counted) */
   uint32_t slow_stops;    /* slow card access: bridge stopped with no reset and no finish */
   uint32_t sb_holds;      /* card's channel kept live on silence (guest masked) */
@@ -397,6 +402,19 @@ int isa8888_is_dead(const isa8888_bridge *br);
 /* sb ring: bytes the card runs behind the guest's 8237 view in the current
    auto-init transfer (cfg.sb_lag_us); 0 otherwise. */
 uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br);
+/* backend=sim with cfg.sb_tap: byte j of the current transfer as the guest's
+   emulated 8237 delivered it (read from guest memory when the 8237 view moved
+   past it); -1 if j is not recorded (not reached yet, older than 64 KB); -2 if
+   there is no tap (no session ring transfer, or cfg.sb_tap off).
+   *view = transfer bytes the guest's 8237 view has passed. */
+int isa8888_sb_ring_tap(const isa8888_bridge *br, uint64_t j, uint64_t *view);
+/* The same, looked up by where the card took its byte k of the transfer (k
+   counting the lag's silence): ring slot `slot` (0..ring length-1) holds the
+   bridge's transfer byte j; *off = j + lag - k (the card's own offset against the bridge's clock: a constant
+   latency, not wrong data; a stale lap shows as a byte that differs). */
+int isa8888_sb_ring_tap_slot(const isa8888_bridge *br, uint64_t k, uint32_t slot, int64_t *off, uint64_t *view);
+/* The bridge's transfer count (starts so far): tells transfers apart. */
+uint32_t isa8888_sb_ring_xfer_id(const isa8888_bridge *br);
 /* sb ring debugging: the session state as text. */
 void isa8888_sb_ring_debug(isa8888_bridge *br, char *buf, unsigned n);
 void isa8888_get_stats(const isa8888_bridge *br, isa8888_stats *out);

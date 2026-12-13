@@ -23,8 +23,10 @@ typedef struct isa8888_sim_opts {
   const char *wav_ideal;   /* NULL/"" = none: the oracle's bytes at the same moments */
   /* Optional oracle: the byte a real card would play as byte k (from 0) of
      the transfer started by the DSP command, read from guest memory now.
-     Return -1 when it cannot tell (channel masked, no transfer). */
-  int (*oracle)(void *octx, uint64_t k);
+     Return -1 when it cannot tell (channel masked, no transfer).  slot =
+     where in the host ring buffer the card took that byte (2026-12-13: the
+     reference is looked up by ring slot, see isa8888_sb_ring_tap_slot). */
+  int (*oracle)(void *octx, uint64_t k, uint32_t slot);
   void *octx;
   /* Optional: called for the first mismatches (debugging). */
   void (*on_mismatch)(void *octx, uint64_t k, uint32_t pos, uint8_t played, int ideal);
@@ -61,7 +63,8 @@ typedef struct isa8888_sim_stats {
   /* Speaker (2026-12-13, PicoGUS v4.1.1 sbdsp.cpp for DSP < 4.00: D1h on,
      D3h off, a DSP reset turns it off, 1Ch/14h do not touch it; with it off
      the card outputs 0 (sbdsp_sample_stereo)). */
-  uint64_t played_muted;       /* bytes played with the speaker off: silent on the card */
+  uint64_t played_muted;       /* bytes played with the speaker off after the first D1h: silent on the card */
+  uint64_t played_muted_early; /* ... before the first D1h (detection transfers; silent on any SB 2.0) */
   uint32_t speaker_ons, speaker_offs;
 } isa8888_sim_stats;
 

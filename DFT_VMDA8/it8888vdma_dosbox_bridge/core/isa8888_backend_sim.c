@@ -16,6 +16,11 @@
 typedef struct sim_wav {
   FILE *f;
   uint32_t n, rate;
+  /* bytes per rate (up to 4 rates): the header takes the one with the most
+     bytes.  It took the first rate: ST3 and Second Reality start with 8000 Hz
+     detection probes, so their 20000 Hz music played 2.5 times too slow
+     (2026-12-13). */
+  uint32_t r_rate[4], r_n[4];
 } sim_wav;
 
 typedef struct sim_ctx {
@@ -39,6 +44,7 @@ typedef struct sim_ctx {
   uint32_t rate, block, left;
   int playing, autoi, irq, req, hold;
   int speaker;                 /* DSP 2.01: off at power-on and after a reset; D1h on, D3h off */
+  int speaker_ever;            /* a D1h has come: muted bytes before it are detection transfers */
   int lastw;                   /* the last card access was a write */
   uint8_t last_smp;      /* the last sample played (held while waiting for an ack) */
   uint64_t last, frac, last_stall;
@@ -87,9 +93,15 @@ static void le32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 
 static void wav_close(sim_wav *w) {
   uint8_t h[44];
-  uint32_t rate = w->rate ? w->rate : 11025u;
+  uint32_t rate = 0, bn = 0;
+  unsigned i;
   if (!w->f)
     return;
+  for (i = 0; i < 4; ++i)
+    if (w->r_n[i] > bn) { bn = w->r_n[i]; rate = w->r_rate[i]; }
+  if (!rate)
+    rate = 11025u;
+  w->rate = rate;
   memcpy(h, "RIFF", 4); le32(h + 4, 36u + w->n); memcpy(h + 8, "WAVEfmt ", 8);
   le32(h + 16, 16); h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0; /* PCM, mono */
   le32(h + 24, rate); le32(h + 28, rate); h[32] = 1; h[33] = 0; h[34] = 8; h[35] = 0;
@@ -101,10 +113,15 @@ static void wav_close(sim_wav *w) {
 }
 
 static void wav_put(sim_wav *w, uint8_t b, uint32_t rate) {
+  unsigned i;
   if (!w->f)
     return;
-  if (!w->rate)
-    w->rate = rate;
+  for (i = 0; i < 4; ++i)
+    if (w->r_rate[i] == rate || !w->r_rate[i]) {
+      w->r_rate[i] = rate;
+      w->r_n[i]++;
+      break;
+    }
   fputc(b, w->f);
   w->n++;
 }
@@ -148,10 +165,14 @@ static void s_advance(sim_ctx *s) {
     b = s->hbuf[s->pos++];
     s->last_smp = b;
     s->st.played++;
-    if (!s->speaker)
-      s->st.played_muted++;
+    if (!s->speaker) {
+      if (s->speaker_ever)
+        s->st.played_muted++;
+      else
+        s->st.played_muted_early++; /* before the first D1h: detection/IRQ probes, silent on a real SB too */
+    }
     wav_put(&s->wp, b, s->rate);
-    ideal = s->o.oracle ? s->o.oracle(s->o.octx, s->k) : -1;
+    ideal = s->o.oracle ? s->o.oracle(s->o.octx, s->k, s->pos - 1u) : -1;
     if (ideal >= 0) {
       s->st.compared++;
       if ((uint8_t)ideal != b) {
@@ -218,7 +239,7 @@ static void dsp_cmd(sim_ctx *s) {
   case 0x1C: dsp_start(s, s->block, 1); break;
   case 0x91: dsp_start(s, s->block, 0); break;
   case 0x90: dsp_start(s, s->block, 1); break;
-  case 0xD1: s->speaker = 1; s->st.speaker_ons++; break;
+  case 0xD1: s->speaker = 1; s->speaker_ever = 1; s->st.speaker_ons++; break;
   case 0xD3: s->speaker = 0; s->st.speaker_offs++; break;
   case 0xD0: s->playing = 0; break;
   case 0xD4: if (s->left) { s->playing = 1; s->req = 1; s->last = s_now(s); } break;
@@ -323,11 +344,17 @@ static int s_port_write(void *c, uint16_t port, uint8_t v) {
   case 0x5: if (s->mix_idx == 0) memset(s->mix, 0, sizeof(s->mix)); else s->mix[s->mix_idx] = v; break;
   case 0x6:
     if (v & 1) {
+      /* PicoGUS v4.1.1 sbdsp.cpp 1138-1148: the write of 1 stops the DMA
+         (sbdsp_dma_disable: dma_enabled off, the request already raised
+         stays until one more DACK), single cycle or auto-init alike; the
+         write of 0 brings AAh 100 us later (DSP_Reset_EventHandler). */
       s->in_reset = 1;
+      s->playing = 0; /* a raised request stays (served by a live channel) */
+      s->autoi = 0;
     } else if (s->in_reset) {
       s->in_reset = 0;
       s->st.resets++;
-      s->playing = 0; /* a raised request stays (served by a live channel) */
+      s->playing = 0;
       s->speaker = 0; /* PicoGUS DSP_Reset_EventHandler: speaker_on = (major >= 4) */
       s->autoi = 0;
       s->left = 0;

@@ -106,6 +106,8 @@ typedef struct sb_ses {
   uint64_t t_feed;   /* host us of the last feed */
   uint64_t fed_to;   /* auto-init: guest data is kept in the ring up to here */
   uint64_t sil_to;   /* ... and silence after it up to here */
+  uint64_t tap_from, tap_to; /* cfg.sb_tap: transfer bytes recorded in br->tap */
+  int sc_counted;    /* this transfer counted in stats.sb_ses_sc_loop */
 } sb_ses;
 
 struct isa8888_bridge {
@@ -120,6 +122,7 @@ struct isa8888_bridge {
   uint32_t buf_size;
   uint8_t *shadow;  /* copy of what is in the host DMA buffer */
   uint8_t *scratch;
+  uint8_t *tap;     /* cfg.sb_tap: 64 KB of transfer bytes as the guest's 8237 delivered them */
   unsigned warned;  /* bit per one-shot warning */
 
   /* GUS */
@@ -193,6 +196,7 @@ struct isa8888_bridge {
   sb_ses ses;
   uint8_t ses_arm_due;   /* arm the session ring once the current DSP byte has landed */
   int sb_mix_idx;        /* guest's last mixer index (base+4), -1 = none yet */
+  uint32_t sb_mix_logged; /* game mixer data writes logged (with sb_dsp_log) */
   int sb_card_mix_idx;   /* the index last written to the card's 2x4 by anyone, -1 = unknown */
   uint8_t guest_io;      /* inside isa8888_io_read/write: the access is the guest's */
   /* Trace ring (2026-12-13, after the 189 s slow access): the last
@@ -2127,6 +2131,18 @@ static void ses_fill(isa8888_bridge *br, uint64_t c, uint8_t *buf, uint32_t w) {
     memset(buf + off, 0x80, w - off);
 }
 
+/* Single cycle over a looping 8237 (2026-12-13, Scream Tracker 3 and Second
+   Reality on SB 2.0): 14h with a length of 65001 bytes while the guest's
+   8237 runs auto-init over a small buffer (1024 / 4096 bytes).  The 8237
+   loops the buffer by itself, the DSP's IRQ comes once per 65001 bytes, and
+   the program follows the 8237's position, mixing into the part it has just
+   passed.  The data keeps changing as in auto-init, so it is fed like
+   auto-init (a lead ahead, re-read every call), not half a ring at once,
+   which would put up to 16 stale laps of the small buffer in the ring. */
+static int ses_sc_loop(const sb_ses *z) {
+  return !z->autoinit && !z->masked && z->map.autoinit && z->n > z->map.base_len;
+}
+
 /* What the card will take next.  Single cycle: half a ring (the data does
    not change, so each byte is written once).  Auto-init: the guest's data
    from c to fed_to, re-read every call (only changed bytes are written);
@@ -2140,7 +2156,11 @@ static void ses_feed(isa8888_bridge *br, uint64_t c) {
   uint32_t half = z->len / 2u, w;
   uint64_t lead = half;
   uint8_t *buf = br->scratch;
-  if (z->xfer && z->autoinit) {
+  if (z->xfer && (z->autoinit || ses_sc_loop(z))) {
+    if (!z->autoinit && !z->sc_counted) {
+      z->sc_counted = 1;
+      br->stats.sb_ses_sc_loop++;
+    }
     lead = ses_bytes_for(SES_LEAD_US, z->rate ? z->rate : 22050u);
     if (!z->masked && lead < z->map.base_len)
       lead = z->map.base_len;
@@ -2173,10 +2193,42 @@ static void ses_feed(isa8888_bridge *br, uint64_t c) {
 }
 
 /* Emulated 8237: the guest sees the transfer move as the card takes it. */
+/* cfg.sb_tap: transfer bytes from..to-1 as a real 8237 would deliver them
+   now, the same mapping ses_fill uses (masked or before the map: silence). */
+static void ses_tap(isa8888_bridge *br, uint64_t from, uint64_t to) {
+  sb_ses *z = &br->ses;
+  if (to - from > 0x10000u)
+    from = to - 0x10000u;
+  if (from != z->tap_to || z->tap_to - z->tap_from > 0x10000u)
+    z->tap_from = from;
+  while (from < to) {
+    uint32_t i = (uint32_t)(from & 0xFFFFu), m = 0x10000u - i;
+    uint8_t *d = br->tap + i;
+    if ((uint64_t)m > to - from)
+      m = (uint32_t)(to - from);
+    if (z->masked || from < z->map_j0 || (!z->autoinit && from >= z->n)) {
+      uint64_t e = z->masked ? to : from < z->map_j0 ? z->map_j0 : to;
+      if ((uint64_t)m > e - from)
+        m = (uint32_t)(e - from);
+      memset(d, 0x80, m);
+    } else {
+      if (!z->autoinit && (uint64_t)m > z->n - from)
+        m = (uint32_t)(z->n - from);
+      stream_read(br, &z->map, (uint32_t)(from - z->map_j0), d, m);
+    }
+    from += m;
+  }
+  z->tap_to = to;
+  if (z->tap_to - z->tap_from > 0x10000u)
+    z->tap_from = z->tap_to - 0x10000u;
+}
+
 static void ses_account(isa8888_bridge *br, uint64_t k) {
   sb_ses *z = &br->ses;
   if (k <= z->reported)
     return;
+  if (br->tap && z->xfer)
+    ses_tap(br, z->reported, k);
   if (k - z->reported > 0x10000000u)
     z->reported = k - 0x10000000u;
   dma_advance(br, (uint32_t)(k - z->reported));
@@ -2442,6 +2494,10 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
           (unsigned)(z->map.page_base + z->map.base_addr), (unsigned)z->map.base_len,
           (unsigned)(z->map.start_addr - z->map.base_addr), z->map.autoinit ? "auto-init" : "single",
           z->masked ? ", MASKED" : "");
+  if (z->masked)
+    br->stats.sb_ses_masked_start++;
+  z->sc_counted = 0;
+  z->tap_from = z->tap_to = 0;
   z->xfer = 1;
   /* the first half ring of the transfer is in place before the card asks;
      the clock starts when the command's last byte lands (sb_write) */
@@ -2496,7 +2552,19 @@ static void ses_reset(isa8888_bridge *br) {
     return;
   if (z->xfer) {
     int was = z->clocking && !z->paused;
-    ses_freeze(br, br->be.now_us(br->be.ctx));
+    uint64_t now = br->be.now_us(br->be.ctx), at = now;
+    /* The card stopped at the reset's write of 1 (PicoGUS v4.1.1 sbdsp.cpp
+       1138-1148: sbdsp_dma_disable), not at the 0 that brings us here.
+       2026-12-13 (Scream Tracker 3, sim): frozen at the 0, the bridge
+       counted the bytes of the time between the two writes as played, and
+       every later transfer sat that far ahead of the card: the card played
+       the guest's stream 243 bytes (12 ms) behind its 8237 for the rest of
+       the run (the byte compare called 70 % of it different).  Small while
+       it stays under the program's lead; a stall between the two writes
+       longer than the program's buffer would play old bytes. */
+    if (br->t_reset_hi && br->t_reset_hi >= z->t_anchor && br->t_reset_hi <= now)
+      at = br->t_reset_hi;
+    ses_freeze(br, at);
     if (was)
       z->c_base++; /* the request a reset leaves raised, served by the live channel */
     z->xfer = 0;
@@ -2527,10 +2595,19 @@ static void ses_mask(isa8888_bridge *br, int masked) {
     return;
   map_from_state(&z->map, &st);
   {
-    uint64_t v = ses_card_bytes(br, br->be.now_us(br->be.ctx)) - z->s0;
-    z->map_j0 = v; /* the guest's position now */
+    uint64_t c = ses_card_bytes(br, br->be.now_us(br->be.ctx));
+    z->map_j0 = c - z->s0; /* the guest's position now */
+    z->masked = 0;
+    /* 2026-12-13 (unit test, Second Reality's masked 14h): the guest's data
+       goes in at once, from where the card is, not at the next tick: a tick
+       later the card had played 1 ms (20 bytes at 20 kHz) of silence in
+       place of the stream's first bytes, and the whole transfer was 20 bytes
+       off.  The silence already in the ring while masked is the bridge's
+       stand-in for a real card waiting on its DREQ (it cannot mask the real
+       channel mid-session), so the card's block end comes that much early. */
+    z->fed_to = c;
+    ses_feed(br, c);
   }
-  z->masked = 0;
 }
 
 static void ses_exit(isa8888_bridge *br) {
@@ -2912,6 +2989,15 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   /* the game's mixer data access goes to the game's index */
   if (off == 5 && br->sb_mix_idx >= 0 && br->sb_card_mix_idx != br->sb_mix_idx)
     raw_write(br, (uint16_t)(br->cfg.base + 4), (uint8_t)br->sb_mix_idx);
+  /* 2026-12-13 (ST3 silent on the card, Second Reality not): the game's own
+     mixer writes, which the simulated card does not apply to its WAV */
+  if (off == 5 && br->sb_mix_logged < br->cfg.sb_dsp_log) {
+    br->sb_mix_logged++;
+    logf_(br, ISA8888_LOG_INFO, "SB mixer write by the game: %02Xh = %02X (%s)", (unsigned)(br->sb_mix_idx & 0xFF), (unsigned)val,
+          br->sb_mix_idx == 0x00 ? "mixer reset" : br->sb_mix_idx == 0x04 ? "voice volume" : br->sb_mix_idx == 0x22 ? "master volume" :
+          br->sb_mix_idx == 0x26 ? "FM volume" : br->sb_mix_idx == 0x0E ? "output: stereo/filter" : br->sb_mix_idx == 0x0A ? "mic" :
+          br->sb_mix_idx == 0x0C ? "input" : br->sb_mix_idx == 0x28 ? "CD volume" : br->sb_mix_idx == 0x2E ? "line volume" : "other");
+  }
   /* before a DSP byte that may start a transfer, while the card is not
      asking: the card's mixer index to 82h for read-only polling */
   if (off == SB_WRITE && br->ses.on)
@@ -3236,7 +3322,9 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
   if (br->cfg.dma >= 0) {
     br->shadow = (uint8_t *)calloc(1, br->buf_size);
     br->scratch = (uint8_t *)calloc(1, br->buf_size);
-    if (!br->shadow || !br->scratch) {
+    if (br->cfg.sb_tap)
+      br->tap = (uint8_t *)calloc(1, 0x10000u);
+    if (!br->shadow || !br->scratch || (br->cfg.sb_tap && !br->tap)) {
       isa8888_destroy(br);
       return NULL;
     }
@@ -3331,6 +3419,7 @@ void isa8888_destroy(isa8888_bridge *br) {
     sb_opl_silence(br);
   free(br->shadow);
   free(br->scratch);
+  free(br->tap);
   free(br->bq);
   free(br->dram_shadow);
   free(br->dram_valid);
@@ -3444,6 +3533,46 @@ void isa8888_quiesce(isa8888_bridge *br) {
 
 int isa8888_is_dead(const isa8888_bridge *br) { return br->dead; }
 uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br) { return br->ses.xfer ? br->ses.lag : 0u; }
+int isa8888_sb_ring_tap(const isa8888_bridge *br, uint64_t j, uint64_t *view) {
+  const sb_ses *z = &br->ses;
+  if (view)
+    *view = z->reported;
+  if (!br->tap || !z->on || !z->xfer)
+    return -2;
+  if (j < z->tap_from || j >= z->tap_to)
+    return -1;
+  return br->tap[j & 0xFFFFu];
+}
+int isa8888_sb_ring_tap_slot(const isa8888_bridge *br, uint64_t k, uint32_t slot, int64_t *off, uint64_t *view) {
+  const sb_ses *z = &br->ses;
+  uint64_t want, j;
+  int64_t d;
+  if (off)
+    *off = 0;
+  if (view)
+    *view = z->reported;
+  if (!br->tap || !z->on || !z->xfer || !z->len)
+    return -2;
+  /* the ring slot the bridge's clock expects for byte k, and the card's
+     actual slot: the difference, taken within half a ring */
+  want = z->s0 + k; /* k counts the card's bytes, the lag's silence included */
+  d = (int64_t)((slot + (uint64_t)z->len - (uint32_t)(want % z->len)) % z->len);
+  if (d >= (int64_t)(z->len / 2u))
+    d -= (int64_t)z->len;
+  /* 2026-12-13 (ST3 sim "+0 at the first, -72 at the last" in every
+     transfer): the offset is set before this return.  A card D bytes behind
+     plays D bytes from before s0 first (the previous transfer's last bytes,
+     which s0 = old s0 + n puts there); those used to report 0. */
+  if (off)
+    *off = d;
+  if ((int64_t)k + d < (int64_t)z->lag)
+    return -1;
+  j = (uint64_t)((int64_t)k + d) - z->lag;
+  if (j < z->tap_from || j >= z->tap_to)
+    return -1;
+  return br->tap[j & 0xFFFFu];
+}
+uint32_t isa8888_sb_ring_xfer_id(const isa8888_bridge *br) { return br->stats.sb_ses_starts; }
 void isa8888_sb_ring_debug(isa8888_bridge *br, char *buf, unsigned n) {
   const sb_ses *z = &br->ses;
   uint64_t c = ses_card_bytes(br, br->be.now_us(br->be.ctx));

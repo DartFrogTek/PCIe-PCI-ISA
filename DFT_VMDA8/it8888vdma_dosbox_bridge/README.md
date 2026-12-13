@@ -249,6 +249,30 @@ default.
   the bridge's exit (stop the card, finish the channel, key off the OPL) would
   not run.
 
+### One runner: card profiles x program profiles (testkit, 2026-12-13)
+
+`run_test.ps1` combines a card profile with a program profile and passes the run to that card's runner:
+- `testkit\cards\<name>.psd1`: what sits behind the bridge. It holds the port map, IRQ/DMA, BLASTER/ULTRASND, bridge options, the setup marker for this boot, the card runner and simulator runner, the card's capabilities, and the DSP commands already tested on that card.
+- `testkit\programs\<name>.psd1`: one game, demo or tracker. It holds the folder, the start commands for each sound device (`{Base} {Irq} {Dma}` are filled in from the card), any config hook (the old file is put back after the run), the extra DOSBox-X settings, the steps for you, and the DSP commands expected.
+- `testkit\testkit.ps1`: loads the profiles, writes and restores the config, and runs the pass checks at the end of every run:
+  - PASS/FAIL on DSP commands unknown to the bridge, back-to-back card writes, bridge writes during a transfer, refused DDMA calls and the ring exit;
+  - in the simulator, also the byte compare and the bytes played with the speaker off;
+  - **HOLD** when a program sends a DSP command that the card profile does not list as tested on that card. Run a tool stage for it before a card run.
+
+| What | Command |
+|---|---|
+| list cards and programs | `.\run_test.ps1 -List` |
+| simulator | `.\run_test.ps1 -Program st3 -Sim -DspLog 60` (= `sim\simrun.ps1 -Name st3-sb20-picogus -Program st3 ...`) |
+| card, SB | `.\run_test.ps1 -Program duke3d` (= `.\dev_sb.ps1 -Program duke3d`, the same as `-Game duke3d`) |
+| card, GUS | `.\run_test.ps1 -Program st3 -Card gus-picogus` (= `.\dev_gus_doom.ps1 -App st3`) |
+| what would run | add `-DryRun` |
+
+- The old commands still work: `dev_sb.ps1 -Game duke3d|rott`, `-CardOpl`, `simrun.ps1 -Game`, and every Doom option.
+- The card runners keep all their checks: the setup marker for this boot, Fast Startup, a driver reinstall, one user at a time, and no kill path.
+- The read after every card write is forced in `dev_sb.ps1`, so a profile cannot turn it off.
+- A new card of a kind that already exists (for example an SB Pro mode) needs only a new profile. A new kind needs a profile plus a runner.
+- Programs so far: doom, duke3d, rott, st3, secondreality.
+
 ## Safety rules it enforces
 
 These come straight from `DDMA_PROVEN_2026-12-01.md`; the tests check them.
