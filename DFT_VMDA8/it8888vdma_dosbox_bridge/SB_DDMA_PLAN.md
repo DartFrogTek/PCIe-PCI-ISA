@@ -351,3 +351,70 @@ segments path. All existing tests still pass.
   waiting; the game's IRQs then come earlier by the masked time (rare).
 - A late arm (no 40h) is at the arm point that failed 3 of 7.
 
+## 9. OPL (AdLib) music on the card (SB mode, 2026-12-13)
+
+**Port mapping:**
+- `dev_sb.ps1 -CardOpl` maps the game's 388h-38Bh to real **8220h-8223h**.
+  The PicoGUS SB firmware also decodes the OPL at SB base +0..3, so the
+  proven SB window (cfg60 = E4008220) carries the music and no new IT8888
+  window is needed.
+- Reads of 389h/38Bh are answered by the bridge: on the card base+1/+3 are
+  DSP reads.
+- 388h status is answered from the card's idle status, except while the
+  game runs an OPL timer.
+
+**Rule: a read of base+0 (8220h) after every card write**, the "sb opl read
+after write" and "sb read after write during transfer" options, both on by
+default.
+- **Evidence:** a card write made during SB DMA can wedge the IT8888 (config
+  reads then take about 45 ms and return FFFFFFFF).
+
+  | Writes during SB DMA | Wedges |
+  |---|---|
+  | plain OPL writes | 3 in about 492 000 |
+  | mixer writes | several, earlier |
+  | `sb-step-test 7 opl=2000 oplread=2` (select, read 8220, data, read 8220) | 0 in 600 000 |
+  | Doom runs on the card with the rule | 0 |
+  | 1.2 M reads during DMA | 0 (reads have never wedged) |
+
+- Every wedge trace ends with a write not closely preceded by a read.
+- **The mechanism is still open.** "A write right after a write" fits the
+  traces, but it is a hypothesis.
+- Unchanged values are skipped as a whole select + data pair
+  (`sb opl all writes=true` sends every one).
+
+**After a wedge:**
+- A Start-menu restart does **not** clear it: the PC hung on a black screen
+  after Windows shut down. Power off at the wall.
+- `it8888ctl_dev.exe alive` and `dev_sb_setup.ps1` check this first.
+
+**Volume:**
+- Doom's AdLib music is about 20 dB below the test note: average carrier
+  level 24-31 against 0.
+- The card plays OPL during DMA at full level (stage 7 `oplnote=1|2`).
+- `-CardOpl` now defaults to Doom music_volume 15 and sfx_volume 8, plus
+  card mixer **26h (FM) = FFh** and **04h (voice) = AAh**. Each mixer value
+  is written once at the game's first SB access, card idle, each write
+  followed by a read.
+  - Heard: "works way better".
+  - Override with `-MusicVol`, `-SfxVol`, `-MixerFm`, `-MixerVoice`; -1
+    leaves the mixer alone.
+  - The card keeps mixer values until power-off (a guess).
+  - Levels vary from song to song: E1M1 music is loud, the first demo's
+    quiet. These defaults are a middle ground the person chose by ear.
+    A per-output level tool and a measured calibration (line-in recording
+    with tools/audiocap) are later items.
+
+**At exit:**
+- The bridge keys off every OPL channel, and the rhythm keys, that the game
+  left playing.
+- This runs after the ring has finished; each write is followed by a read,
+  and the last access is a read.
+- It fixes the note left playing when DOSBox-X closes.
+
+**Diagnostics:**
+- the "AdLib detail" exit line;
+- `-OplLog N` (`sb opl log=N`): the game's first N OPL writes in
+  isa8888.log. It slows startup.
+- sim `-OplStatus 0` makes the sim card answer status 00h like the
+  dbopl3 card.

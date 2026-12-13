@@ -166,9 +166,22 @@ struct isa8888_bridge {
   uint8_t dsp_highspeed;
   uint8_t dsp_reset_high;
   uint8_t sb_just_started; /* a run began during the current DSP write */
+  uint8_t opl_idx;         /* AdLib: the last register selected at 388h */
+  uint8_t opl_timers;      /* AdLib: bit 0 timer 1, bit 1 timer 2 running (from the game's reg 4 writes) */
+  uint8_t opl_idle_st;     /* AdLib: the card's status with no timer flag (learned from its first status read) */
+  uint8_t opl_idle_known;  /* ... learned */
+  uint8_t opl_gidx[2];     /* AdLib: the register the game selected, bank 0 (388h) and bank 1 (38Ah) */
+  int16_t opl_csel[2];     /* AdLib: the register selected on the card (-1 unknown) */
+  uint8_t opl_sh[2][256];  /* AdLib: the value each register holds on the card */
+  uint32_t opl_log_n;      /* AdLib: guest data writes logged ("sb opl log") */
+  uint8_t sb_mixinit_done; /* "sb mixer fm/voice" written */
+  uint8_t opl_shk[2][32];  /* ... known (bit per register) */
   uint8_t sb_reply_wait;   /* sb_self_ack: a DSP command that replies was sent; cleared at a 2xAh read */
   uint8_t in_card_stop;    /* sb_card_stop running (no recursion from io_time) */
   uint8_t r6_wpend;        /* SB: the last card access was a write (rule 6) */
+  uint8_t rw_pend;         /* SB: the last card access was a write made while the card was in a transfer */
+  uint8_t in_protect;      /* SB: inside the read after write (no nesting) */
+  uint8_t sb_gw_logged;    /* SB: game writes during a transfer logged so far */
   uint8_t r6_block;        /* SB: a guard read failed: no more DDMA IOCTLs */
   uint64_t t_reset_hi;     /* host us when the guest's DSP reset 1 reached the card */
   uint32_t sb_tc_rate;   /* bytes/s from time constant (0x40) */
@@ -388,8 +401,10 @@ static uint8_t raw_read(isa8888_bridge *br, uint16_t guest_port) {
     bq_flush(br); /* reads see every write queued before them */
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_read(br->be.ctx, hp, &v);
-  if (rc == 0)
+  if (rc == 0) {
     br->r6_wpend = 0;
+    br->rw_pend = 0;
+  }
   tr_add(br, br->guest_io ? 'R' : 'r', guest_port, rc == 0 ? v : 0xFFu, t0, br->be.now_us(br->be.ctx) - t0);
   io_time(br, t0);
   if (rc != 0)
@@ -401,9 +416,10 @@ static uint8_t raw_read(isa8888_bridge *br, uint16_t guest_port) {
 static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   uint16_t hp;
   uint64_t t0;
-  int rc;
+  int rc, xfer;
   if (br->dead || !map_port(br, guest_port, &hp))
     return;
+  xfer = br->cfg.card == ISA8888_CARD_SB && br->ses.on && br->ses.xfer && !br->ses.paused;
   if (br->batching) {
     bq_add(br, hp, 1, val);
     return;
@@ -416,11 +432,21 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   if (br->cfg.card == ISA8888_CARD_SB) {
     if ((uint16_t)(guest_port - br->cfg.base) == 4)
       br->sb_card_mix_idx = val;
-    if (br->ses.on && br->ses.xfer && !br->ses.paused) { /* the card is asking for data */
+    if (xfer) { /* the card is asking for data */
+      br->stats.sb_writes_dma_all++;
+      if (br->rw_pend)
+        br->stats.sb_ww_dma++;
+      br->rw_pend = 1;
       if (br->ses.exiting)
         br->stats.sb_exit_writes_dma++;
-      else if (br->guest_io)
+      else if (br->guest_io) {
         br->stats.sb_guest_writes_dma++;
+        if (!(guest_port >= 0x388u && guest_port <= 0x38Bu) && br->sb_gw_logged < 8) {
+          br->sb_gw_logged++;
+          logf_(br, ISA8888_LOG_INFO, "SB: the game wrote %03X = %02X while the card was in a transfer (%s; shown for the first 8)",
+                (unsigned)guest_port, val, br->cfg.sb_read_after_write_dma ? "a read of base+0 follows" : "no read after it");
+        }
+      }
       else
         br->stats.sb_bridge_writes_dma++;
     }
@@ -428,6 +454,21 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   io_time(br, t0);
   if (rc == 0)
     br->stats.port_writes++;
+  /* read after write (2026-12-13): the tested protection, a read of base+0
+     (real 8220h, OPL status) right after the write */
+  if (br->cfg.card == ISA8888_CARD_SB && !br->in_protect && !br->dead &&
+      ((guest_port >= 0x388u && guest_port <= 0x38Bu && br->cfg.sb_opl_read_after_write) ||
+       (xfer && br->cfg.sb_read_after_write_dma))) {
+    int g = br->guest_io;
+    br->in_protect = 1;
+    br->guest_io = 0;
+    br->stats.sb_protect_reads++;
+    if (xfer)
+      br->stats.sb_protect_reads_dma++;
+    (void)raw_read(br, br->cfg.base);
+    br->guest_io = g;
+    br->in_protect = 0;
+  }
 }
 
 static void irq_raise(isa8888_bridge *br) {
@@ -2143,6 +2184,8 @@ static void ses_account(isa8888_bridge *br, uint64_t k) {
    card's index is not 82h (the game wrote its own) and the card is in a
    transfer, no poll: returns 1 and the block end comes from time. */
 static int ses_live(const isa8888_bridge *br) { return br->ses.on && br->ses.xfer && !br->ses.paused; }
+/* AdLib/OPL ports in SB mode (see sb_read) */
+static int sb_is_opl(uint16_t port) { return port >= 0x388u && port <= 0x38Bu; }
 
 static void ses_mix_prime(isa8888_bridge *br) {
   uint8_t gio = br->guest_io;
@@ -2738,8 +2781,102 @@ static void sb_dsp_reset(isa8888_bridge *br) {
   irq_lower(br);
 }
 
+static void sb_mixer_init(isa8888_bridge *br) {
+  static const uint8_t reg[2] = {0x26, 0x04};
+  uint32_t v[2];
+  unsigned i;
+  br->sb_mixinit_done = 1;
+  v[0] = br->cfg.sb_mixer_fm; v[1] = br->cfg.sb_mixer_voice;
+  if ((!v[0] && !v[1]) || br->dead || br->ses.on)
+    return;
+  br->guest_io = 0;
+  for (i = 0; i < 2 && !br->dead; ++i) {
+    if (!v[i]) continue;
+    raw_write(br, (uint16_t)(br->cfg.base + 4), reg[i]);
+    raw_read(br, br->cfg.base);
+    raw_write(br, (uint16_t)(br->cfg.base + 5), (uint8_t)(v[i] - 1u));
+    raw_read(br, br->cfg.base);
+    logf_(br, ISA8888_LOG_INFO, "SB mixer: %02Xh (%s volume) = %02X at start, card idle", reg[i], i ? "voice" : "FM", (unsigned)(v[i] - 1u));
+  }
+  br->guest_io = 1;
+}
+
 static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
+  if (!br->sb_mixinit_done)
+    sb_mixer_init(br);
+  if (sb_is_opl(port)) {
+    unsigned bank = (port >> 1) & 1u, reg;
+    br->stats.sb_opl_writes++;
+    if (!(port & 1u))
+      br->opl_gidx[bank] = val;
+    if (port == 0x388u)
+      br->opl_idx = val;
+    else if (port == 0x389u && br->opl_idx == 4) { /* timer control, as opl_pico.c */
+      if (val & 0x80)
+        br->opl_timers = 0;
+      else {
+        if (!(val & 0x40)) br->opl_timers = (uint8_t)((br->opl_timers & ~1u) | (val & 1u));
+        if (!(val & 0x20)) br->opl_timers = (uint8_t)((br->opl_timers & ~2u) | (val & 2u));
+      }
+    }
+    if (ses_live(br))
+      br->stats.sb_opl_writes_dma++;
+    if (port & 1u) { /* data: the "AdLib detail" counts (both modes) */
+      unsigned dr = br->opl_gidx[bank];
+      if (bank) br->stats.sb_opl_bank2++;
+      if (bank && dr == 0x05) br->stats.sb_opl_reg105 = (uint32_t)val + 1u;
+      if (!bank && dr >= 0xB0 && dr <= 0xB8 && (val & 0x20)) {
+        static const uint8_t car[9] = {3, 4, 5, 11, 12, 13, 19, 20, 21};
+        unsigned tr = 0x40u + car[dr - 0xB0], tl = (br->opl_shk[0][tr >> 3] & (1u << (tr & 7))) ? (br->opl_sh[0][tr] & 0x3Fu) : 0u;
+        br->stats.sb_opl_keyons++;
+        br->stats.sb_opl_keyon_tl_sum += tl;
+        if (tl == 0x3F) br->stats.sb_opl_keyons_silent++;
+      }
+    }
+    if (br->cfg.sb_opl_all_writes) {
+      br->stats.sb_opl_card_writes++;
+      raw_write(br, port, val);
+      if (port & 1u) { /* keep the shadow (exit key-off, detail counts) */
+        unsigned dr = br->opl_gidx[bank];
+        br->opl_sh[bank][dr] = val;
+        br->opl_shk[bank][dr >> 3] |= (uint8_t)(1u << (dr & 7));
+        br->opl_csel[bank] = -1;
+      }
+      return;
+    }
+    if (!(port & 1u)) { /* select: sent with the next data write */
+      br->stats.sb_opl_sel_skipped++;
+      return;
+    }
+    reg = br->opl_gidx[bank];
+    if (br->opl_log_n < br->cfg.sb_opl_log) {
+      int same = !(bank == 0 && reg >= 1 && reg <= 4) && (br->opl_shk[bank][reg >> 3] & (1u << (reg & 7))) && br->opl_sh[bank][reg] == val;
+      br->opl_log_n++;
+      logf_(br, ISA8888_LOG_INFO, "SB OPL %u: %s%02X = %02X%s", br->opl_log_n, bank ? "bank 2 " : "", reg, val,
+            same ? " (unchanged: not sent)" : "");
+    }
+    if (!(bank == 0 && reg >= 1 && reg <= 4) && (br->opl_shk[bank][reg >> 3] & (1u << (reg & 7))) &&
+        br->opl_sh[bank][reg] == val) {
+      br->stats.sb_opl_data_skipped++;
+      return;
+    }
+    if (br->opl_csel[bank] != (int16_t)reg || br->cfg.sb_opl_read_after_write) {
+      /* the deferred select is sent after all; with read after write always
+         (select, read, data, read: the pattern sb-step-test opl=2000
+         oplread=2 ran 600 000 times during DMA) */
+      if (br->stats.sb_opl_sel_skipped)
+        br->stats.sb_opl_sel_skipped--;
+      br->stats.sb_opl_card_writes++;
+      raw_write(br, (uint16_t)(port - 1u), (uint8_t)reg);
+      br->opl_csel[bank] = (int16_t)reg;
+    }
+    br->stats.sb_opl_card_writes++;
+    raw_write(br, port, val);
+    br->opl_sh[bank][reg] = val;
+    br->opl_shk[bank][reg >> 3] |= (uint8_t)(1u << (reg & 7));
+    return;
+  }
   br->sb_just_started = 0;
   if (off == 4)
     br->sb_mix_idx = val;
@@ -2797,9 +2934,42 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   }
 }
 
+/* AdLib/OPL at guest 388h-38Bh (2026-12-13).  The PicoGUS SB build decodes
+   OPL at its SB base +0..3 (and +8/9) as well as at 388h, so "ports=...,
+   388-38b:8220" sends the game's OPL to real 8220-8223, inside the proven SB
+   window: no new IT8888 window.  On the card, base+0 read = OPL status and
+   base+2 read = bank-2 status, but base+1/+3 reads go to the DSP (sbdsp_read),
+   so the game's reads of 389h/38Bh are answered here (FFh) and never sent. */
+
 static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
   uint8_t v;
+  if (!br->sb_mixinit_done)
+    sb_mixer_init(br);
+  if (sb_is_opl(port)) {
+    if (port & 1u) {
+      br->stats.sb_opl_reads_local++;
+      return 0xFF;
+    }
+    if (port == 0x388u && !br->opl_timers && !br->cfg.sb_opl_card_status && br->opl_idle_known) {
+      br->stats.sb_opl_status_local++;
+      return br->opl_idle_st;
+    }
+    br->stats.sb_opl_reads++;
+    {
+      uint8_t v = raw_read(br, port);
+      /* the first status read goes to the card: its low bits (06h OPL2,
+         00h OPL3; the owner's picogus-sb-dbopl3 answered 00h on 2026-12-13)
+         are what the bridge answers from then on while no timer runs */
+      if (port == 0x388u && !br->stats.sb_opl_status_first && !br->dead)
+        br->stats.sb_opl_status_first = (uint32_t)v + 1u;
+      if (port == 0x388u && !br->opl_idle_known && !br->dead) {
+        br->opl_idle_st = (uint8_t)(v & 0x1Fu);
+        br->opl_idle_known = 1;
+      }
+      return v;
+    }
+  }
   if (off == 5 && br->sb_mix_idx >= 0 && br->sb_card_mix_idx != br->sb_mix_idx)
     raw_write(br, (uint16_t)(br->cfg.base + 4), (uint8_t)br->sb_mix_idx);
   if (off == SB_RSTAT && br->cfg.sb_self_ack && br->ses.on && br->ses.xfer && !br->dead &&
@@ -2845,6 +3015,8 @@ void isa8888_config_defaults(isa8888_config *cfg, int card) {
     cfg->irq = 5;
     cfg->dma = 1;
     cfg->slow_stop_us = 20000; /* sb-step-test's 20 ms stop */
+    cfg->sb_opl_read_after_write = 1; /* 2026-12-13: the pattern tested clean during DMA */
+    cfg->sb_read_after_write_dma = 1;
   }
 }
 
@@ -2913,6 +3085,7 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
   if (br) {
     br->sb_mix_idx = -1;
     br->sb_card_mix_idx = -1;
+    br->opl_csel[0] = br->opl_csel[1] = -1;
   }
   if (!br)
     return NULL;
@@ -3082,6 +3255,41 @@ static void gus_silence(isa8888_bridge *br) {
   if (br->dram_valid)
     memset(br->dram_valid, 0, 0x100000u / 8u);
 }
+/* SB, AdLib on the card (2026-12-13): the game is killed with DOSBox-X, so
+   its music driver never keys its notes off and the card held one note
+   forever.  At exit (after the ring has stopped: no DMA) key off every
+   channel the game keyed on, in the read-after-write pattern. */
+static void sb_opl_silence(isa8888_bridge *br) {
+  unsigned bank, c, n = 0;
+  if (br->dead || br->cfg.card != ISA8888_CARD_SB || !br->stats.sb_opl_card_writes)
+    return;
+  br->guest_io = 0;
+  for (bank = 0; bank < 2 && !br->dead; ++bank)
+    for (c = 0; c < 9 && !br->dead; ++c) {
+      unsigned r = 0xB0u + c;
+      uint16_t ap = (uint16_t)(bank ? 0x38Au : 0x388u);
+      if (!(br->opl_shk[bank][r >> 3] & (1u << (r & 7))) || !(br->opl_sh[bank][r] & 0x20u))
+        continue;
+      raw_write(br, ap, (uint8_t)r);
+      if (!br->cfg.sb_opl_read_after_write) raw_read(br, br->cfg.base); /* else raw_write reads */
+      raw_write(br, (uint16_t)(ap + 1u), (uint8_t)(br->opl_sh[bank][r] & ~0x20u));
+      if (!br->cfg.sb_opl_read_after_write) raw_read(br, br->cfg.base); /* else raw_write reads */
+      br->opl_sh[bank][r] &= (uint8_t)~0x20u;
+      n++;
+    }
+  /* rhythm mode: BDh bits 4-0 are the five drum keys */
+  if (!br->dead && (br->opl_shk[0][0xBD >> 3] & (1u << (0xBD & 7))) && (br->opl_sh[0][0xBD] & 0x1Fu)) {
+    raw_write(br, 0x388u, 0xBD);
+    if (!br->cfg.sb_opl_read_after_write) raw_read(br, br->cfg.base);
+    raw_write(br, 0x389u, (uint8_t)(br->opl_sh[0][0xBD] & 0xE0u));
+    if (!br->cfg.sb_opl_read_after_write) raw_read(br, br->cfg.base);
+    br->opl_sh[0][0xBD] &= 0xE0u;
+    n++;
+  }
+  if (n)
+    logf_(br, ISA8888_LOG_INFO, "SB OPL exit: key off on %u channel(s) (or the rhythm keys) the game left playing; the last card access is a read", n);
+}
+
 void isa8888_destroy(isa8888_bridge *br) {
   if (!br)
     return;
@@ -3089,6 +3297,8 @@ void isa8888_destroy(isa8888_bridge *br) {
   isa8888_quiesce(br);
   if (br->cfg.card == ISA8888_CARD_GUS)
     gus_silence(br);
+  if (br->cfg.card == ISA8888_CARD_SB)
+    sb_opl_silence(br);
   free(br->shadow);
   free(br->scratch);
   free(br->bq);

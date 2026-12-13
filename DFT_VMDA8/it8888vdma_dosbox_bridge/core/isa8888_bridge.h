@@ -157,6 +157,47 @@ typedef struct isa8888_config {
      for a DSP reply.  For a card that holds its next block until the ack
      (a guess from the 21:50 run: 72 card IRQs/s instead of 87).  0 = off. */
   uint32_t sb_self_ack;
+  /* sb, AdLib at 388h: 1 = every 388h status read goes to the card.  0 (the
+     default): only while the game has an OPL timer running (detection);
+     otherwise the bridge answers the card's own timers-off status, learned
+     from the first 388h read (sent to the card): 06h on an OPL2 build, 00h
+     on the owner's picogus-sb-dbopl3 (2026-12-13, sb-step-test 8).
+     Doom reads the status about 24 times per register write as a delay. */
+  uint32_t sb_opl_card_status;
+  /* sb, AdLib: 1 = send every OPL write as the game makes it.  0 (the
+     default): skip what cannot change the chip - a data write of the value
+     the register already holds (timer registers 2-4 and test register 1 are
+     always sent), and a register select the card already has (the select is
+     sent just before the next data write that needs it).  2026-12-13: a
+     card write during SB DMA wedged the IT8888 about once per 100k writes
+     (mixer and OPL alike), so every write not sent is one less chance. */
+  uint32_t sb_opl_all_writes;
+  /* sb opl log (2026-12-13, Doom music silent on the card): log the first N
+     guest OPL data writes (bank, register, value, sent or skipped). 0: none. */
+  uint32_t sb_opl_log;
+  /* sb mixer fm / sb mixer voice (2026-12-13: Doom's AdLib music on the card
+     was far below its sound effects): written once to the card's mixer
+     (26h FM, 04h voice) at the game's first SB access, while the card is
+     idle (no DMA), each write followed by a read of base+0.  Value + 1;
+     0 = leave the card's value. */
+  uint32_t sb_mixer_fm, sb_mixer_voice;
+  /* sb (2026-12-13, boot 05:33:21): every card write is followed at once by
+     a read of base+0 (real 8220h, the OPL status: side-effect free, 1.2 M
+     reads during DMA clean).  sb-step-test 7 opl=2000 oplread=2 sent
+     600 000 OPL writes during DMA in exactly the pattern select, read 8220,
+     data, read 8220 with no wedge (about 7 expected at the old rate of one
+     per ~80 000 writes with no read between).
+     sb_opl_read_after_write (default 1): every OPL write, always, and the
+     select is then always sent with its data (the tested pattern; a skipped
+     select would put the data write right after a read of a different
+     pair, which was not tested).  A data write of an unchanged value is
+     still skipped together with its select (the whole pair).
+     sb_read_after_write_dma (default 1): every other card write while the
+     card is in a transfer (the game's DSP commands and mixer writes, the
+     game's mixer index put back for it, the bridge's DAh or DSP reset at
+     exit). */
+  uint32_t sb_opl_read_after_write;
+  uint32_t sb_read_after_write_dma;
 } isa8888_config;
 
 /* Emulated 8237 channel as the core needs to see it (8-bit channels). */
@@ -277,6 +318,24 @@ typedef struct isa8888_stats {
   uint32_t sb_bridge_writes_dma; /* by the bridge on its own: must be 0 */
   uint32_t sb_guest_writes_dma;  /* the game's own (forwarded), incl. its mixer index put back for it */
   uint32_t sb_exit_writes_dma;   /* the bridge's stop at exit (DAh, or a DSP reset) */
+  uint32_t sb_opl_writes, sb_opl_reads;   /* guest AdLib port 388h-38Bh accesses sent to the card */
+  uint32_t sb_opl_writes_dma;             /* ... of the writes, while the card was in a transfer */
+  uint32_t sb_opl_reads_local;            /* reads of 389h/38Bh answered by the bridge (FFh, no card access) */
+  uint32_t sb_opl_status_local;
+  uint32_t sb_opl_sel_skipped;            /* guest selects not sent (the card had that register selected, or no data followed) */
+  uint32_t sb_opl_data_skipped;           /* guest data writes not sent (the register already held the value) */
+  uint32_t sb_opl_card_writes;            /* OPL writes that reached the card (select + data) */
+  uint32_t sb_opl_bank2;                  /* guest writes to 38Ah/38Bh (OPL3 bank 2) */
+  uint32_t sb_opl_keyons;                 /* guest key-on writes (B0-B8 bank 1, bit 5 set) */
+  uint32_t sb_opl_keyons_silent;          /* ... with the channel's carrier level 3Fh (the quietest) */
+  uint32_t sb_opl_keyon_tl_sum;           /* sum of the carrier levels at key on (0 loudest, 63 quietest) */
+  uint32_t sb_opl_reg105;                 /* last guest value of 105h (OPL3 enable) + 1; 0: never written */
+  uint32_t sb_opl_status_first;           /* the first 388h status the card answered + 1; 0: none */
+  uint32_t sb_protect_reads;              /* reads of base+0 made right after a card write (read after write) */
+  uint32_t sb_protect_reads_dma;          /* ... of them, while the card was in a transfer */
+  uint32_t sb_writes_dma_all;             /* every card write while the card was in a transfer */
+  uint32_t sb_ww_dma;                     /* card writes while in a transfer that came right after another card
+                                             write with no read between (must be 0 with read after write on) */           /* 388h status reads answered by the bridge (06h, both timers off) */
   uint32_t sb_irq_late;     /* card IRQs first seen more than the poll window after the clock's block end */
   int32_t sb_irq_err_min, sb_irq_err_max; /* clock estimate minus the block end, bytes, at each card IRQ */
   uint32_t sb_irq_merged;   /* card block ends found merged into one mixer IRQ (emulator stall) */

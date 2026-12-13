@@ -3,7 +3,11 @@
 # once after a full power-on first (it writes the boot marker "<boot> sb").
 #
 #   .\dev_sb.ps1                 # Doom, SB sound effects (220h, IRQ 5, DMA 1), no music
-#   .\dev_sb.ps1 -Music          # + music on DOSBox-X's emulated OPL at 388h (AdLib)
+#   .\dev_sb.ps1 -Music          # + music on DOSBox-X's emulated OPL at 388h (AdLib; muted on card runs)
+#   .\dev_sb.ps1 -CardOpl        # + music on the PicoGUS's own OPL: AdLib 388h-38Bh to real 8220h-8223h
+#                                #   (the SB build decodes OPL at its base+0..3, inside the proven SB
+#                                #   window; no new IT8888 window).  Doom snd_musicdevice 2 (AdLib).
+#                                #   UNPROVEN: run sb-step-test 8, 9, 10 and 7 session=1 opl= first.
 #   .\dev_sb.ps1 -Segments       # the older segments (sb ring=false) instead of the session ring
 #   .\dev_sb.ps1 -TimeIrq        # session ring with guest IRQs from the host clock only
 #                                #   (sb irq from card=false; default: the card's block IRQ)
@@ -34,6 +38,15 @@
 param(
     [string]$Cycles = "30000",
     [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
+    [switch]$CardOpl,       # music on the card's OPL: isa8888 ports=220-22f,388-38b:8220, DOSBox-X OPL off
+    [switch]$OplAllWrites,  # with -CardOpl: isa8888 sb opl all writes=true (no skipping of unchanged OPL values; reads after writes stay)
+    [int]$MusicVol = 15,    # Doom music_volume 0-15 (was 8: the card's music was far below the effects)
+    [int]$SfxVol = 8,       # Doom sfx_volume 0-15
+    [int]$MixerFm = -1,     # -CardOpl: card mixer 26h (FM volume) written once at start, card idle; -1 leave, 255 = FFh loudest
+    [int]$MixerVoice = -1,  # card mixer 04h (voice volume) the same way; -1 leave
+    [int]$OplLog = 0,       # -CardOpl: log the game's first N OPL writes to isa8888.log (slows startup; 0 = none)
+    [string]$DoomArgs = "",  # extra Doom arguments, e.g. "-playdemo demo2" or "-warp 1 3"
+    [switch]$NoSfx,         # with -CardOpl: Doom snd_sfxdevice 0 (no SB digital sound, so no SB DMA at all): music only
     [switch]$Ring,          # accepted for old command lines: the session ring is the default now
     [switch]$Segments,      # isa8888 sb ring=false
     [switch]$TimeIrq,       # isa8888 sb irq from card=false
@@ -73,7 +86,7 @@ function Write-Report {
     Say ""
     Say "--- isa8888.log, ISA8888 and Sound Blaster lines:"
     if (Test-Path $log) {
-        Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Where-Object { $_.Line -notmatch '^ISA8888: trace' } |
+        Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Where-Object { $_.Line -notmatch '^ISA8888: (trace|SB OPL [0-9])' } |
             Select-Object -First 80 | ForEach-Object { Say $_.Line }
         # the bridge's trace of the last 256 accesses, written when it stops on a slow access
         $trl = @(Select-String $log -Pattern '^ISA8888: trace')
@@ -156,17 +169,30 @@ if ($Emulated) {
 # Doom config: sfx on the SB (device 3) at 220h IRQ 5 DMA 1; music none, or
 # AdLib (device 2) on DOSBox-X's emulated OPL.  Doom 1.9 devices: 0 none,
 # 1 PC speaker, 2 AdLib, 3 Sound Blaster, 4 PAS, 5 GUS.
-$cfgName = $(if ($Music) { "DOOMSBM.CFG" } else { "DOOMSB.CFG" })
+# 2026-12-13 07:14: -CardOpl -SfxVol 4 -MixerFm 255 -MixerVoice 170 "works way better" (Doom's
+# AdLib music was about 20 dB below its effects): the -CardOpl defaults now, unless given.
+if ($CardOpl) {
+    # 12:59: -SfxVol 8 sounded best (demo2); the rest left for a later volume tool
+    if (-not $PSBoundParameters.ContainsKey('MixerFm'))    { $MixerFm = 255 }
+    if (-not $PSBoundParameters.ContainsKey('MixerVoice')) { $MixerVoice = 170 }
+}
+if ($MusicVol -lt 0 -or $MusicVol -gt 15 -or $SfxVol -lt 0 -or $SfxVol -gt 15 -or $MixerFm -lt -1 -or $MixerFm -gt 255 -or $MixerVoice -lt -1 -or $MixerVoice -gt 255) { Write-Host "-MusicVol/-SfxVol 0-15, -MixerFm/-MixerVoice -1..255" -ForegroundColor Red; exit 2 }
+if (($OplAllWrites -or $NoSfx) -and -not $CardOpl) { Write-Host "-OplAllWrites and -NoSfx go with -CardOpl." -ForegroundColor Red; exit 2 }
+if ($CardOpl -and ($Music -or $Emulated)) { Write-Host "-CardOpl is the card's own OPL: not with -Music or -Emulated." -ForegroundColor Red; exit 2 }
+$anyMusic = $Music -or $CardOpl
+$cfgName = $(if ($anyMusic) { "DOOMSBM.CFG" } else { "DOOMSB.CFG" })
 $cfgPath = Join-Path $doomDir $cfgName
 if (-not $DryRun) {
     (Get-Content (Join-Path $doomDir "DEFAULT.ORG")) `
-        -replace '^(snd_sfxdevice\s+)\d+', '${1}3' `
-        -replace '^(snd_musicdevice\s+)\d+', $(if ($Music) { '${1}2' } else { '${1}0' }) `
+        -replace '^(snd_sfxdevice\s+)\d+', $(if ($NoSfx) { '${1}0' } else { '${1}3' }) `
+        -replace '^(snd_musicdevice\s+)\d+', $(if ($anyMusic) { '${1}2' } else { '${1}0' }) `
         -replace '^(snd_sbport\s+)\d+', '${1}544' `
+        -replace '^(music_volume\s+)\d+', "`${1}$MusicVol" `
+        -replace '^(sfx_volume\s+)\d+', "`${1}$SfxVol" `
         -replace '^(snd_sbirq\s+)\d+', '${1}5' `
         -replace '^(snd_sbdma\s+)\d+', '${1}1' | Set-Content -Encoding ascii $cfgPath
 }
-Say "Wrote $cfgPath (snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1, snd_musicdevice $(if ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))."
+Say "Wrote $cfgPath ($(if ($NoSfx) { 'snd_sfxdevice 0 = no sound effects (-NoSfx: no SB DMA at all)' } else { 'snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1' }), music_volume $MusicVol, sfx_volume $SfxVol, snd_musicdevice $(if ($CardOpl) { '2 = AdLib on the card''s OPL' } elseif ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))."
 
 foreach ($f in @($trace, $log)) {
     if (Test-Path $f) {
@@ -176,14 +202,20 @@ foreach ($f in @($trace, $log)) {
     }
 }
 
-# DOSBox-X.  OPL never goes to the card here (388h on the card is unproven):
-# the port list is 220-22F only, and -Music turns on DOSBox-X's own OPL with
-# sbbase moved to 2A0h, so its mirrors at sbbase and sbbase+8 stay off 220h.
+# DOSBox-X.  Without -CardOpl the port list is 220-22F only, and -Music turns
+# on DOSBox-X's own OPL with sbbase moved to 2A0h, so its mirrors at sbbase
+# and sbbase+8 stay off 220h.  -CardOpl adds 388-38b:8220 (the PicoGUS SB
+# build's OPL at base+0..3; the bridge answers the 388h status itself while
+# no OPL timer runs, and 389h/38Bh reads always) and keeps DOSBox-X's OPL off.
 $dbArgs = @("-conf", $conf,
             "-set", "log logfile=$log",
             "-set", "cpu cycles=$(if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles })",
             "-set", "isa8888 trace file=$trace",
-            "-set", "isa8888 ports=220-22f",
+            "-set", "isa8888 ports=$(if ($CardOpl) { '220-22f,388-38b:8220' } else { '220-22f' })",
+            "-set", "isa8888 sb opl log=$(if ($CardOpl) { $OplLog } else { 0 })",
+            "-set", "isa8888 sb opl all writes=$(if ($OplAllWrites) { 'true' } else { 'false' })",
+            "-set", "isa8888 sb mixer fm=$MixerFm",
+            "-set", "isa8888 sb mixer voice=$MixerVoice",
             # sb-doom.conf says output=opengl; on this PC that is the 1.1 software
             # renderer (21:50 run: black window, 95% speed).  The GUS runs used direct3d.
             "-set", "sdl output=direct3d")
@@ -197,16 +229,22 @@ if ($Emulated) {
                  "-set", "isa8888 sb ring=$(if ($Segments) { 'false' } else { 'true' })",
                  "-set", "isa8888 sb irq from card=$(if ($TimeIrq) { 'false' } else { 'true' })",
                  "-set", "isa8888 sb lag us=$(if ($Lag) { '11520' } else { '0' })",
+                 # 2026-12-13: every card write followed by a read of 8220 (OPL as
+                 # select, read, data, read: 600 000 clean during DMA); stated here
+                 # so a conf file cannot turn it off by accident
+                 "-set", "isa8888 sb opl read after write=true",
+                 "-set", "isa8888 sb read after write during transfer=true",
                  # card runs: DOSBox-X itself makes no sound at all (no host audio output,
                  # no PC speaker), so anything heard comes from the PicoGUS
                  "-set", "mixer nosound=true", "-set", "speaker pcspeaker=false")
 }
-if (-not $NoDoom) { $dbArgs += @("-c", "doom -config $($cfgName.ToLower())") }
+if ($DoomArgs -notmatch '^[A-Za-z0-9 _.-]*$') { Write-Host "-DoomArgs: letters, digits, spaces, - _ . only" -ForegroundColor Red; exit 2 }
+if (-not $NoDoom) { $dbArgs += @("-c", ("doom -config $($cfgName.ToLower()) " + $DoomArgs).Trim()) }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
 if (-not $Emulated) { Say "DOSBox-X's own audio is OFF for this card run (mixer nosound=true, pcspeaker=false): any sound you hear comes from the PicoGUS.$(if ($Music) { ' The emulated OPL music is muted too.' })" }
 Say "> dosbox-x $($quoted -join ' ')"
-Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), DMA $(if ($Segments) { 'in segments (-Segments)' } else { "by the session ring, armed once after the first 40h; IRQs $(if ($TimeIrq) { 'from time (-TimeIrq)' } else { 'from the card (mixer 82h)' }); delay $(if ($Lag) { 'one block, 11.5 ms (-Lag)' } else { 'none (add -Lag for a one-block delay)' })" })" }). Music: $(if ($Music) { 'emulated OPL' } else { 'off' }). Quit Doom, then close the DOSBox-X window."
+Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), DMA $(if ($Segments) { 'in segments (-Segments)' } else { "by the session ring, armed once after the first 40h; IRQs $(if ($TimeIrq) { 'from time (-TimeIrq)' } else { 'from the card (mixer 82h)' }); delay $(if ($Lag) { 'one block, 11.5 ms (-Lag)' } else { 'none (add -Lag for a one-block delay)' })" })" }). Music: $(if ($CardOpl) { "the card's OPL (388h-38Bh -> 8220h-8223h)" } elseif ($Music) { 'emulated OPL' } else { 'off' }). Quit Doom, then close the DOSBox-X window."
 if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()

@@ -1729,3 +1729,1367 @@ Hz) to 11 025 Hz in some configuration or command order (Doom's sequence
 differs from the tool's). That is a pitch difference of about 12 cents,
 inaudible here. The bridge follows the card's IRQs, so no data is lost
 either way.
+
+## 26. AdLib (OPL) music on the card: design, firmware, tools (2026-12-13, code + fake + sim only)
+
+**Window: none needed.** The PicoGUS SB build (picogus.cpp `handle_iow` /
+`handle_ior`, polpo/picogus main) decodes OPL inside its own SB block:
+- writes: SB base +0/+8 bank-1 address, +1/+9 bank-1 data, +2 bank-2
+  address, +3 bank-2 data; everything else goes to `sbdsp_write`;
+- reads: base +0/+8 OPL status, +2 bank-2 status; base +1/+3/+9 reads go to
+  `sbdsp_read` (the DSP), so they must never be sent;
+- the separate 388h block (`(port & 0x3fc) == oplBasePort`, default 388h,
+  10-bit decode) is only reached when the SB block did not match.
+
+So guest 388h-38Bh goes to real 8220h-8223h, inside the proven window
+cfg60 = E4008220. cfg58/5C/60 stay as they are and cfg64 is not written.
+`dev_sb_setup.ps1 -Opl` (cfg64 = E2008788) is no longer needed, and nothing
+from this work depends on it. It stays in the script, unused and unproven.
+
+About 8788 versus 8388 (the coordinator's question): with a 10-bit card
+decode both alias to 388h on the card. But 8388 is inside the IT8888's own
+DDMA registers (8380-83FF), and the bridge refuses any range that lands
+there. 8788 was chosen for that reason. Re-pointing cfg5C would break the
+layout that was proven as a set. Both questions are moot now.
+
+**Firmware behaviour (read from source, not measured):**
+- **Bus hold.** IOCHRDY is held only when the handler's first word to the
+  IOW state machine is non-zero (`isa_io.pio`: `out X` / `jmp !X restart`,
+  then `out null` stalls with IOCHRDY asserted until a second word).
+  - OPL address writes release the bus at once: IO_END goes first, then the
+    address is stored.
+  - OPL data writes hold IOCHRDY (IO_WAIT) while the write is handled.
+  - The default pg-sb build (DBOPL, the owner's `picogus-sb-dbopl3`) has
+    `OPL_CMD_BUFFER=1`. A data write only queues `{addr, data}` into a
+    256-entry ring for core 1. Timer registers (reg <= 4) are applied at once.
+  - So the hold is short. It is shorter than a DSP or mixer write, which
+    holds for the whole of `sbdsp_write`.
+- **Queue overflow.** head and tail are `uint8_t` with no full check. More
+  than 256 pending writes would silently overwrite old ones: wrong notes,
+  not a bus problem. In the dbopl build, core 1 drains inside the emulator's
+  buffer refill (from a source comment I did not verify).
+- **Status (opl_pico.c).** The status read returns 06h | flags. Flags are
+  recomputed at every read, only from enabled timers: timer 1 at 80 us per
+  tick, timer 2 at 320 us. reg 4 = 80h disables both, and 60h is a no-op.
+  The read has no side effects. The classic detection gives 06h, then C6h,
+  which passes `& E0h`. The bank-2 status read returns FFh.
+- **Speed.** `oplSpeedSensitive` (default false) would add a 1 us busy wait
+  per data write while the bus is held.
+
+**Is OPL during SB DMA safer or worse than the mixer write that wedged
+(guess):**
+- Address writes do not hold the bus at all.
+- Data writes hold it for a queue push, much shorter than a mixer write.
+- If the wedge needs a held IOW cycle to meet a DMA cycle, OPL makes the
+  window smaller but not zero, and Doom sends about 200 data writes per
+  second.
+- If the wedge is something else, nothing here predicts it. Stage 7
+  `opl=` measures exactly this.
+
+**Doom's AdLib traffic (sim, timedemo demo1, 151 s, Doom 1.9 DMX, snd_musicdevice 2):**
+
+| Item | Value |
+|---|---|
+| Register writes (address + data pairs) | 32 060, about 212/s |
+| Writes while the SB was in a transfer | 99 % |
+| Timer register writes | 22 (detection only) |
+| Burst peak: data writes in one 1 ms slice | 74 |
+| Burst peak: data writes in one 10 ms slice | 239 |
+| 388h status reads | 772 794, about 24 per write, used as a delay |
+| 389h reads | 189 426, also a delay |
+
+**Bridge (core/isa8888_bridge.c, SB mode):**
+- Guest 388h-38Bh writes go to the card (`raw_write`) and are counted:
+  `sb_opl_writes`, and `sb_opl_writes_dma` while in a transfer.
+- 389h/38Bh reads are answered FFh and never sent (`sb_opl_reads_local`).
+- 388h status reads go to the card only while the game has an OPL timer
+  running, tracked from its reg 4 writes. Otherwise the bridge answers 06h,
+  which is what the firmware returns with both timers off
+  (`sb_opl_status_local`). The option `sb opl status from card=true` sends
+  them all.
+  - In the sim this cut card reads from 772 794 to 522, and detection still
+    worked.
+- Rule 6 is unchanged: OPL writes are SB-window writes, so the guard read
+  covers them.
+- DOSBox-X now refuses SB port ranges outside 8220-822F. The SB default
+  ports are now `220-22f` only (they used to add `388-38b:8788`).
+- New exit log line: "AdLib (388h-38Bh to the card's OPL at base+0..3): N
+  writes (M while the card was in a transfer), ...".
+
+**Sim:** the sim card models the OPL like opl_pico.c (06h | timer flags,
+timer 1/2) plus OPL write statistics. Each status read counts at least 4 us
+of OPL time. Without that, a guest timing the 80 us timer with status reads
+saw it never expire, and Doom found no AdLib. `sim\simrun.ps1 -Music` runs
+Doom with music on the sim card.
+
+The sim run with the final bridge:
+- 13 149 guest IRQs for 13 157 card IRQs;
+- 210 wrong bytes;
+- position within -127..+222.
+
+These match the music-off runs of section 25.
+
+**Unit test:** `test_sb_opl` checks the routing to 8220-8223, the local
+389h/38Bh and timers-off status reads, card reads while a timer runs, and
+the counts during the ring. All tests pass, with 0 bridge writes during DMA.
+
+**it8888ctl (sb-step-test):**
+- **Stage 8:** reads the OPL status at 8220, then health. Then repeat=10
+  rounds: the first half select register 01 only, the rest select plus
+  data 00 (the test register, the usual init). Each round is followed by a
+  status read and a health check.
+- **Stage 9:** AdLib detection, with a card read after every write. It
+  prints "OPL FOUND" or "NOT FOUND".
+- **Stage 10:** key off on all 9 channels, then one note (channel 0, F-number
+  241h block 4, about 438 Hz) for 2 s, then key off.
+- **Stage 7 `mode=autoinit session=1 opl=N [oplhz=140] [oplread=0|1]`:** the
+  session ring plus N OPL data writes per second in oplhz bursts.
+  - The writes go to silent registers (A0h-A8h, all keys off first, card
+    idle). `oplread=1` adds a status read after each.
+  - It prints "opl: W OPL register writes ... in B bursts, L while the card
+    was asking; ... longest OPL write X ms".
+  - OPL writes are not counted in the "card writes while the card was
+    asking" line (still expected: 1, DAh).
+- **Fake dry runs:**
+  - stage 8: 06h, 11 health OK;
+  - stage 9: 06h, then C6h, OPL FOUND;
+  - stage 10: 33 writes;
+  - stage 7 session with opl=500, opl=500 oplread=1 and opl=2000 oplhz=100,
+    20 s each: 10 000 / 10 000 / 40 000 writes, 1734 card IRQs, DAh = 1,
+    health OK.
+
+**dev_sb.ps1 -CardOpl:**
+- isa8888 ports=220-22f,388-38b:8220 and DOSBox-X's OPL off.
+- Doom DOOMSBM.CFG with snd_musicdevice 2.
+- Refused together with -Music or -Emulated.
+- Parse check: 0 errors. Not run: the script runs `it8888ctl aspm`.
+
+**Builds (compile only):**
+- the normal DOSBox-X Release SDL2, 01:49:42;
+- the sim-only build;
+- it8888ctl_dev.exe and it8888ctl_fake.exe.
+
+The 7 bridge sources in dosbox-x are byte-identical to this repo's.
+
+**If OPL during DMA wedges (proposals, not built; guesses):**
+- Queueing OPL writes and sending them right after a card block-end IRQ
+  does not avoid DMA: the card asks for a byte every 90 us all the time.
+  It only batches them.
+- What would help, if the wedge is a held IOW cycle meeting DDMA:
+  - fewer held cycles. The data writes are the only held ones, and
+    coalescing repeated writes of the same value to one register is cheap
+    in the bridge;
+  - or a firmware build with OPL at 388h only and without IOCHRDY hold for
+    data writes, which the queue would make safe.
+- cfg54 bit 31 (DDMA-concurrent) and cfg50 bit 1 (delayed transaction for
+  PIO) are the chip's controls for PIO during DDMA. Turning DDMA-concurrent
+  off gave a BSOD before (DDMA_LOCK_INVESTIGATION.md, C), so it is not a
+  candidate. Delayed transaction is untested with DDMA. I would not change
+  either.
+
+## 27. OPL on the card, first hardware runs (boot 23:50:20, 01:53)
+
+**Results:** all four ran clean and "all sounded okay".
+
+| Run | Result |
+|---|---|
+| `sb-step-test 8` | status 8220 = 00; 10 rounds of select, or select + data, each followed by health OK |
+| `sb-step-test 9` | before 00, after timer 1 C0: OPL FOUND |
+| `sb-step-test 10` | the note played; 33 writes; longest OPL access 0.055 ms |
+| `sb-step-test 7 mode=autoinit session=1 bytes=128 seconds=10 opl=200` | 2000 OPL writes, all while the card was asking |
+
+Details of the stage 7 run:
+- 867 card IRQs, 0 timed block ends;
+- block period 11.5298 ms;
+- card writes while asking: 1 (DAh);
+- longest OPL write 0.043 ms;
+- health OK.
+
+So OPL writes during SB DMA: 0 wedges in 2000 writes. That is far short of
+the 1-in-10-30k rate that mixer index writes had, so the longer runs below
+are still needed.
+
+**The status is 00h, not 06h.** The owner's `picogus-sb-dbopl3` answers like
+an OPL3. The bridge no longer assumes 06h. The first 388h read goes to the
+card, and its low bits become the bridge's answer while no timer runs.
+Unit tests pass. DOSBox-X has been rebuilt (01:55:06) and so has the
+sim-only build.
+
+**Next:**
+1. `seconds=60 opl=500`, then `seconds=300 opl=500`, then `seconds=300 opl=2000`.
+2. Then `dev_sb.ps1 -CardOpl`.
+
+## 28. Card writes during SB DMA: every wedge so far, new tests, OPL write skipping
+
+**The 02:09:53 run (sb-step-7-20261213-020953.log):** `session=1 bytes=128
+seconds=300 opl=500` stopped at 39.6 s with `SLOW: write 8220 = A5 took
+43.4 ms`.
+- It had done 19 733 OPL register writes, all while the card was asking.
+- The earlier runs on the same boot were clean: 2 000 writes (opl=200,
+  10 s) and 29 996 (opl=500, 60 s).
+- So the count is 1 wedge in about 51 700 register writes, which is about
+  103 000 bus writes.
+
+### Wedges of plain card I/O while the card was asking (no config cycle involved)
+
+| When (log) | Slow access | Before it (from the trace) | Card writes in the run before it | Block, and last card IRQ seen |
+|---|---|---|---|---|
+| 21:50 Doom bridge run (section 18) | 44-49 ms; which access is an inference: most likely the mixer index write 8224 = 82 | not traced (no trace in that build) | about 19 256 index writes | Doom blocks (~154 bytes); IRQ timing unknown |
+| 23:33 `irqtime=1` (sb-step-7-20261212-233338.log) | `write 8224 = 82`, 40.5 ms | read 8225 -> 70 1 ms before; the pattern was write 8224, read 8225 every 1 ms | 8 118 index writes | 2048-byte blocks (184.5 ms); IRQ seen 6.0 ms before |
+| 02:09:53 `session=1 opl=500` (sb-step-7-20261213-020953.log) | `write 8220 = A5` (OPL register select), 43.4 ms | write 8221 = E4 (OPL data) 8 us before; read 8225 -> 70 1.0 ms before | 19 733 OPL pairs (39 466 writes) | 128-byte blocks (11.53 ms); IRQ seen 12.04 ms before |
+
+Runs that survived, for the rate:
+- 21:17 `irqtime=1`: 29 987 index writes;
+- 01:53 opl=200: 2 000 pairs;
+- 02:08 opl=500: 29 996 pairs.
+
+The 300 s DMA runs with no card write during the transfer were all clean
+(several boots, sections 20-21). Every DMA run with read-only polls was also
+clean (section 21).
+
+**Evidence:**
+- Every slow access during DMA has been a card **write**, or very likely
+  one at 21:50.
+- No read has ever gone slow during DMA. Every run with read-only polls
+  (sections 21, 22 and 25, and the session runs) did many thousands of 8225
+  and 822E reads each while the card was asking.
+- The rate is about 1 per 10 000-100 000 writes.
+- The register-select write 8220, which the firmware releases at once
+  (IO_END before any work), wedged. So holding IOCHRDY for the length of
+  the handler is not needed for a wedge. The data write before it did hold
+  it, briefly, for the queue push.
+
+**Timing within the block (02:09:53; a deduction, not measured):**
+- The previous card IRQ was seen at -12.04 ms. The real block end came at
+  most 1 ms before that, because polls are 1 ms apart.
+- With a measured period of 11.531 ms, the next block end fell between
+  -1.5 and -0.5 ms. The poll at -1.02 ms still read 70h, so it was most
+  likely between -1.0 and -0.5 ms.
+- So the slow write, and the data write 8 us before it, came 0.5-1.0 ms
+  after a block end. That is, near the end of the block's first byte times:
+  at 90 us per byte, the 6th to 11th byte of the new block.
+
+At 23:33 the slow write came 6-7 ms after a block end, out of a 184 ms
+block.
+
+**A guess, not evidence:** both events fall early in a block, at 4-9 % and
+3-4 % of the block. If writes were spread evenly over the block, the chance
+of both landing that early is about 0.3 %. That is a weak hint from two
+events. The 21:50 event has no timing at all.
+
+A firmware mechanism that could fit, also a guess:
+- At a block end the PicoGUS core takes the IRQ path: it raises IRQ 5 and
+  starts the next block.
+- If core 0 is busy then, the IOW state machine may get its decision late
+  (`out X` after the bus cycle has ended), and IOCHRDY then lands on a later
+  cycle.
+- I have not read the firmware's DMA or IRQ path closely enough to support
+  this.
+
+**The coordinator's guess (labelled so):** an I/O write cycle that collides
+with a DDMA cycle on the IT8888.
+- It fits "writes yes, reads never".
+- It does not by itself explain the early-in-block hint.
+- The new tests separate these.
+
+### New tool tests (dry-run on the fake: all clean)
+
+- **`sb-step-test 11 [opl=500] [oplhz=140] [seconds=300]`:** the same OPL
+  bursts with NO DMA at all (the channel is never armed, and the card never
+  asks).
+  - Ends: "opl: N OPL register writes ... no DMA; ... status 00", health OK.
+  - If stage 11 wedges, DMA is not needed and the guesses above are wrong.
+- **`oplread=2`** (stage 7 and 11): a status read of 8220 between the
+  select and the data write, and after each pair, so writes are never back
+  to back.
+- **`wgap=us`** (stage 7 and 11): spin that long between the select and the
+  data write.
+- **`oplwin=lo-hi`** (stage 7 session=1 only): bursts only lo..hi ms after
+  the last card IRQ seen, at the same rate (larger bursts). For example,
+  `oplwin=3-8` keeps writes away from the first 3 ms and the last 3.5 ms of
+  each 11.5 ms block.
+- Every SLOW line in a session now also prints the time since the last card
+  IRQ seen ("SLOW: the write started X ms after the last card IRQ").
+
+### Mitigations, ranked
+
+1. **Fewer OPL writes (built, on by default).** The bridge skips data writes
+   of the value a register already holds, and register selects the card
+   already has: a select is sent only just before a data write that needs
+   it.
+   - Timer registers 2-4 and test register 1 always go.
+   - A rewrite of the same value cannot change an OPL. A key-on needs a 0 to
+     1 change of bit 5 in B0h-B8h, so a repeat does not retrigger it.
+   - This only lowers the number of chances per second. It is harmless.
+   - DOSBox-X option `sb opl all writes=true` turns it off.
+   - Unit test `test_sb_opl`: a repeated value is not sent, the select is
+     held back, and timer register 4 is always sent.
+   - The effect on Doom's write rate in the sim: pending (no sim runs until
+     the coordinator says the person is not testing).
+2. **Write only in a safe part of the block, if a timing pattern is real.**
+   The bridge knows the card's block ends (mixer 82h polls). It can queue
+   OPL writes and send them in a chosen window (for example 3-8 ms after the
+   block end), at a cost of up to about 8 ms of music latency, which cannot
+   be heard.
+   - Worth building only if `oplwin=3-8` survives far more writes than the
+     plain runs (for example 300 s at opl=2000, which is 600 000 writes).
+3. **No card writes during DMA for music at all.** Send OPL only while the
+   SB is idle (Doom stops the SB between sound effects), and keep the rest
+   for later.
+   - This loses or delays music while sound effects play. It is not usable
+     for Doom, where effects overlap almost all the time.
+4. **Firmware side (not ours to change now):**
+   - The OPL also decodes at 388h in its own block. That does not change
+     the bus.
+   - A card build that answers OPL data writes without IOCHRDY at all would
+     only help if holding the bus mattered, and the 02:09 wedge (on a select
+     write) says it may not.
+5. **Chip settings:** DDMA-concurrent (cfg54 bit 31) and delayed
+   transaction for PIO (cfg50 bit 1) are the controls the datasheet ties to
+   PIO during DDMA. Turning DDMA-concurrent off gave a BSOD (DDMA_LOCK_
+   INVESTIGATION.md, C). Not proposed.
+
+### Builds (compile only, plus the fake)
+- The normal DOSBox-X at 02:18:26 and the sim-only build;
+- it8888ctl_dev.exe and it8888ctl_fake.exe.
+
+The bridge sources in dosbox-x are identical to this repo's. Unit tests all
+pass, with 0 bridge writes during DMA.
+
+## 29. Cold boot 04:45:58: OPL writes need DMA to wedge; the block position does not matter
+
+**Runs (logs in it8888vdma_win10_predosbox):**
+- `sb-step-test 11 opl=2000 seconds=300 cardoff=1`
+  (sb-step-11-20261213-045849.log):
+  - 600 000 OPL register writes (1.2 M bus writes) with NO DMA: clean;
+  - longest OPL write 1.764 ms; status 00; health OK.
+- `sb-step-test 7 mode=autoinit session=1 bytes=128 seconds=300 opl=2000
+  oplwin=3-8` (sb-step-7-20261213-050555.log): `SLOW: write 8220 = A5 took
+  47.5 ms` at 55.5 s.
+  - That was after 110 732 OPL pairs, all inside the window and all while
+    the card was asking.
+  - The write started 7.076 ms after the last card IRQ was seen, so 7-8 ms
+    into an 11.53 ms block.
+  - The data write 8221 = 17 came 7 us before it.
+
+**Evidence:**
+- **A card write needs DMA to wedge:**
+  - 0 wedges in 1.2 M bus writes with the card idle;
+  - 3 OPL wedges, about 1 in 80 000 register writes, while it was asking
+    (2 000 + 29 996 + 19 733 clean or wedged on the warm boot, 110 732 on
+    this one).
+- **The position in the block does not matter:** this wedge came mid-block,
+  inside the 3-8 ms window. The early-in-block hint of section 28 is
+  refuted.
+- Both OPL wedges were the register-select write 8220 = A5, 6-8 us after a
+  data write to A4h. With 9 registers cycling and select or data each half
+  the writes, that is a 1-in-18 coincidence or a hint. The mixer wedge at
+  23:33 was a write 1 ms after a read, not back to back.
+
+**Guesses (labelled):**
+- The coordinator's collision guess (an I/O write meeting a DDMA cycle)
+  fits everything so far.
+- A card-side version of it: during a DDMA cycle the card misreads or misses
+  part of a CPU write, and its IOW state machine is left holding IOCHRDY.
+  The ISA cycle then never ends, the IT8888 retries every PCI cycle, and
+  only a power-off clears the card. That matches "power off before the next
+  run". Nothing here tells the two versions apart.
+
+**What it means for Doom music on the card:** Doom sends about 212 register
+writes per second during sound effects. At about 1 in 80 000 that is one
+wedge every 6 minutes or so, before skipping repeats. That is not usable as
+is. Skipping repeated values lowers the rate, but by how much is still
+unmeasured: the sim run waits for the coordinator's go. It cannot reach
+zero.
+
+**Next tests (proposed):**
+- `oplread=2`: no OPL write right after another write. This is cheap. The
+  mixer wedge says it will probably not help, but both OPL wedges were back
+  to back.
+
+**Ways to get music without card writes during DMA:**
+- AdLib music on DOSBox-X's own OPL, played by the PC's own audio output,
+  with only the SB on the card. That means mixer on and OPL only (sbtype
+  none, PC speaker off). Sound effects come from the PicoGUS and music from
+  the PC. It is a small change to dev_sb.ps1, needs no card change, and has
+  no wedge risk.
+- GUS mode, which already plays Doom music and effects from the card.
+  Its DMA is only for sample uploads, not continuous playback.
+
+## 30. Reads against writes during DMA, the read-only soak, OPL write skipping, and options (code, fake and sim only)
+
+### Every card access while the card was asking (all logs I have)
+
+**Reads (no wedge):**
+
+| Run | Reads during DMA |
+|---|---|
+| tool 21:17 ring (82h polls) | 29 987 |
+| tool 23:33 irqtime (8225 reads, the wedge was a write) | 8 118 |
+| tool 23:52 ring | 29 978 |
+| tool 23:53:22, 23:53:32, 23:54:07 session (polls + 822E acks) | 2 366 + 11 915 + 2 357 |
+| tool 01:53, 02:08, 02:09:53, 05:05 session (polls + acks) | 3 924 + 23 562 + 15 587 + 21 801 |
+| DOSBox-X Doom 21:54, 23:57, 01:07, 01:10 (all port reads; a few hundred are before the first DMA) | 32 781 + 44 082 + 50 050 + 50 791 |
+| **Total** | **about 327 000, 0 wedges** |
+
+**Bus writes:**
+
+| Run | Writes during DMA | Wedge |
+|---|---|---|
+| Doom 21:50 (mixer index writes) | about 19 256 | yes (inferred access) |
+| tool 21:17 (index writes) | 29 987 | no |
+| tool 23:33 (index writes) | 8 118 | yes |
+| tool 01:53 opl=200 | 4 000 | no |
+| tool 02:08 opl=500 | 59 992 | no |
+| tool 02:09:53 opl=500 | 39 466 | yes |
+| tool 05:05 opl=2000 oplwin | 221 464 | yes |
+| Doom 23:57 and 01:07 (the game's own) | 4 | no |
+| **Total** | **about 382 000, 4 wedges** | |
+
+The coordinator's numbers are right. The GUS runs are left out: their DDMA
+is short uploads, not continuous playback.
+
+**How strong "reads never wedge" is (a calculation, not a test):**
+- If a read wedged as often as a write over all writes (4 in 382 000),
+  327 000 reads would give 3.4 wedges, and 0 has a chance of about 3 %.
+- The rate is not uniform, though:
+  - index writes: 2 in about 57 000;
+  - OPL writes: 2 in about 325 000.
+- Against the OPL rate, 327 000 reads would give 2.0 wedges, and 0 has a
+  chance of about 13 %.
+- So the claim is only weakly supported: p is between 0.03 and 0.13.
+- **A soak of 1 000 000 reads during DMA settles it:** at the OPL write rate
+  it would expect about 6 wedges, so seeing none has a chance of about
+  0.2 %.
+
+### Tool: `oplreadonly=N` (built, fake dry run only)
+
+- `sb-step-test 7 mode=autoinit session=1 bytes=128 seconds=300
+  oplreadonly=4000` does N reads of base+0 (OPL status, 8220) a second, in
+  the same oplhz= bursts.
+- It makes no OPL write at all, and skips the key-off.
+- It keeps the same SLOW trace and stop, oplwin=, and the "card writes while
+  the card was asking" check, which must still be 1 (DAh).
+- The summary line reads "oplreadonly: R status reads of 8220 in B bursts
+  while the card was asking ... longest read".
+- oplreadonly allows up to 20 000 reads a second. It is refused together
+  with opl=, oplread= or wgap=, and outside a session (stage 7) or
+  stage 11.
+- 4000/s for 300 s is 1.2 M reads.
+- Fake dry run, 20 s at 4000/s: 80 000 reads, 2 800 bursts, 0 late, card
+  writes during the ring 1 (DAh), health OK, "no freeze".
+- Builds of it8888ctl_dev and the fake: exit 0.
+
+### Sim: Doom timedemo demo1 with AdLib music, skipping on and off
+
+`simrun.ps1 -Music` (skipping on) against `-Music -OplAllWrites` (new switch,
+"sb opl all writes" true), 155 s each:
+
+| | Guest OPL writes | Writes that reached the card | Card writes per second | Most data writes in 1 ms / 10 ms |
+|---|---|---|---|---|
+| all writes | 64 120 | 64 120 | about 425 | 77 / 245 |
+| skip repeats | 64 120 | 44 365 (9 860 repeated values, 9 895 selects not sent) | about 294 | 52 / 239 |
+
+- Skipping cuts card writes by 31 %.
+- Both runs had 13 149 guest IRQs and the AdLib was detected and played.
+- Reading the run with the OPL wedge rate (about 1 in 160 000 bus writes):
+  - all writes: a wedge about every 6 minutes;
+  - skipping: about every 9 minutes.
+- So skipping alone does not make card OPL usable during SB playback.
+
+### (a) A DDMA byte on the IT8888, and why a write could deadlock where a read does not
+
+**Facts from the repo and the PicoGUS source:**
+- The PicoGUS asks for each byte with DRQ; the firmware chains a one-byte
+  request whenever its sample ring has room.
+- The IT8888 runs the 8237 side (DDMA channel registers at 839x). For a
+  playback byte it must get the byte from host memory as a PCI bus master:
+  - a memory read upstream through the IT8893 and the root port, which is
+    non-posted and waits for a completion;
+  - then it drives an ISA DMA cycle: DACK1 and IOW# together, with AEN
+    high.
+- A CPU write to 8220 goes the other way: the root port, then the IT8893,
+  then a PCI I/O write on bus 3, which the IT8888 claims and turns into an
+  ISA IOW# cycle.
+- PCI I/O writes are non-posted. The CPU instruction does not return until
+  the write completes, so software cannot time it out; only the root port's
+  completion timeout ends it (about 40-50 ms here, read as FFFFFFFF).
+
+**Guesses, in order of how well they fit:**
+1. **Card side: an IOCHRDY hold leaks.**
+   - The PicoGUS IOW state machine holds IOCHRDY on an OPL data write until
+     the handler's second put.
+   - Both OPL wedges were the select write right after a data write, 6-8 us
+     later. That fits a lost or late second put, which leaves IOCHRDY low.
+     The next cycle, the select, then never ends.
+   - DMA could matter because the DMA IRQ (sbdsp_dma_isr) runs at the
+     highest IRQ priority, and the PIO's RX FIFO and the IO handler compete
+     with it.
+   - The 23:33 index-write wedge followed a read, not a data write, so this
+     does not explain everything.
+2. **Bridge side, an ordering deadlock:**
+   - The IT8888 is waiting, as a master, on its upstream memory read. At the
+     same time it is the target of the downstream I/O write.
+   - If the IT8888 cannot accept the write while its own read is pending,
+     and the IT8893 will not return the read completion while its
+     downstream write is outstanding, neither side moves.
+   - A read does not deadlock in this picture only if the IT8888 handles a
+     target read differently from a target write. For example, it may post
+     ISA I/O writes into a buffer and start the next ISA cycle, the DMA one,
+     on top of them. Reads cannot be posted, so they wait for the ISA bus.
+     That is a guess: the IT8888 datasheet notes in the repo do not say
+     whether it posts I/O writes.
+3. **The card misreads a DMA cycle as an I/O write.** If its decode does not
+   qualify on AEN or DACK while a CPU write is in flight, this would happen.
+   This is the weakest of the three: 300 s of DMA alone is always clean.
+
+**What would tell them apart (proposals, no hardware):**
+- oplread=2, so a read sits between every two writes: if a read then goes
+  slow after a data write, guess 1 is likely.
+- The oplreadonly soak: if 1 M reads stay clean, reads really are safe,
+  which fits guesses 1 and 2.
+
+### (b) Recovering a wedge without a power-off (analysis only)
+
+**What the history shows:**
+- The 22:17 crash rebooted the PC without a wall power-off (the card kept
+  power), and after the 22:18:22 boot the card worked normally. The clean
+  300 s run at 23:28 and the 23:33 run, which wedged only after 8 118
+  writes, both came on that boot. The card had been wedged since 21:54.
+- So a platform reset was enough once. That reset is PERST# to the IT8893,
+  then PCI RST# to the IT8888, then RESETDRV on the ISA bus.
+- **The wedge sits in state that a bus reset clears, not only in state
+  that needs the card powered down.** This is from one event, so treat it
+  as a hint.
+- Nothing in the repo or docs has tried a secondary bus reset, link
+  disable or retrain:
+  - it8888ctl only reads and prints the IT8893 bridge control register,
+    and flags SBR if it is set;
+  - no script writes it.
+
+**What a software reset would need (design only, not to be built without
+review):**
+- After the SLOW access returns, set Secondary Bus Reset (bridge control
+  3Eh bit 6) on the root port 0:28.3 for at least 1 ms, then clear it and
+  wait at least 100 ms for the link.
+- That resets the IT8893 and IT8888 below it. Then restore:
+  - the IT8893's config (bus numbers, I/O window, command);
+  - the IT8888's init (cfg04, 40h-60h windows, DDMA bases);
+  - the card setup.
+- The driver already does that restore at start, so a reset is roughly a
+  driver re-init.
+
+**Risks (guesses):**
+- Windows owns the root port, and an SBR behind its back may raise a
+  surprise-down or AER error, which can bugcheck.
+- A user-mode write of the root port's config is not possible without the
+  driver.
+- If the IT8893 is still holding a request at that moment, the reset might
+  hang the CPU instead.
+- Disable and enable in Device Manager does not reset the link.
+
+**A safer first step (a proposal):** an opt-in it8888ctl verb that, after a
+wedge, only reads the root port and IT8893 status, set to run after a warm
+`shutdown /r`. That would confirm that a warm restart alone clears it.
+Owners of the hardware decide.
+
+### (c) Mixing DOSBox-X's OPL into the PCM stream the card already plays
+
+**Facts:**
+- The bridge already runs one auto-init session for the whole game, at a
+  fixed rate set by the bridge (Doom: about 11 111 Hz, 128-byte blocks).
+- It feeds the guest's DMA bytes into a host ring ahead of the card,
+  "refill 445 bytes ahead".
+- The card's reads (82h polls, 822E acks) are the only card accesses
+  during the session.
+- The PicoGUS OPL is itself a software emulator (dbopl), so DOSBox-X's OPL
+  is no less authentic.
+
+**Design (sketch):**
+- DOSBox-X's own OPL is on (the guest sees it at 388h as usual). Nothing at
+  388h goes to the card.
+- The bridge takes the OPL channel's output instead of sending it to SDL:
+  - it resamples it to the session rate;
+  - converts it to unsigned 8-bit mono;
+  - adds it to the guest's bytes as they enter the ring, around 80h, with
+    clamping;
+  - when the guest is not playing an effect, the ring gets OPL alone
+    rather than silence.
+- **Rate and format:** SB 2.0 is 8-bit mono only. Auto-init 1Ch works up to
+  about 22 kHz. High speed 90h exists on the PicoGUS (the same code path,
+  and no rate clamp in the source), but the bridge would have to stop
+  following the guest's rate to use it.
+- At Doom's 11 kHz the music is muffled and has 8-bit hiss (a judgement
+  guess). Running the session at 22 050 Hz and resampling the guest's
+  11 kHz effects up gives better music. Either is a bridge choice.
+- **Latency:** the ring lead, about 40 ms at 11 kHz, plus the mixer's
+  block.
+- **Drift:** the card's block period was measured at 11.531 ms against
+  11.520 ms (+0.1 %). The OPL source must follow the card's consumption, not
+  the host clock: render OPL samples on demand at refill, or drop and repeat
+  samples.
+- No card writes during DMA, so there is no wedge exposure. It keeps
+  everything already proven.
+
+**Effort (a guess):**
+- 11 kHz, mixing at refill: about 1-2 days. That covers rendering the OPL
+  in the bridge's refill path, the 8-bit mix, the sim checks (the sim
+  compares bytes with guest memory today, so that check needs a "mixed"
+  mode) and unit tests.
+- 22 kHz with guest resampling: about 3 days more.
+
+**A simpler stopgap:** DOSBox-X's OPL out of the PC's own speakers and only
+the SB on the card. That is a dev_sb.ps1 option, about an hour of work,
+also with no card writes. The music then comes from the PC, not the card.
+
+### (d) PicoGUS firmware: fetch bytes in bursts so DMA-free gaps exist (from the source)
+
+**Facts (polpo/picogus main, sbdsp.cpp, isa_dma.pio):**
+- Playback DMA is pulled by the playback side. sbdsp_generate_sample pops
+  decoded samples from a ring.
+- The DMA ISR (sbdsp_dma_isr, highest IRQ priority) chains the next request
+  as soon as the ring has room. For 8-bit mono a request is one byte, so in
+  steady state there is one DMA cycle per sample, spread evenly. That is
+  why oplwin found no quiet part of the block.
+- The PIO program dma_write_multi already does N transfers per request with
+  DRQ held (written for WSS).
+- The block-end IRQ is raised when the last byte is fetched, not when it is
+  played.
+- The ring indices are uint8_t, so the ring holds at most 255 samples.
+
+**Change (feasible, small):** chain the next request only when the ring
+has room for, say, 64 or 128 samples, and then request that many bytes back
+to back.
+- The changes are in sbdsp_dma_isr and sbdsp_generate_sample ("restart DMA
+  chain"), plus the reset and cancel paths.
+- At 11 kHz, 128 samples are 11.5 ms of DMA-free time per burst.
+- The IT8888 would fetch the burst at a few us per byte (a guess: one PCI
+  read each), so it is busy for well under 1 ms per burst.
+- The bridge already knows the card's block timing from the polls. It could
+  then send card writes, such as OPL, only in the gap: wait about 1 ms
+  after a burst.
+
+**Risks (guesses):**
+- Single mode with DRQ held may give back-to-back cycles or may not; the
+  8237 releases between bytes in single mode, but DRQ held simply
+  re-requests at once. To be tested.
+- If the wedge is a card-side IOCHRDY leak (guess 1 in (a)) and not a
+  collision, gaps may not help.
+- It needs a firmware build and flash on the owner's custom
+  picogus-sb-dbopl3.
+
+**Effort (a guess):** half a day of firmware code. Testing is the big part,
+because it needs the wedge rate again: about 300 k writes per answer.
+
+### Ranked recommendation
+
+1. **(c) Mix DOSBox-X's OPL into the ring:** no card writes during DMA, no
+   firmware change, 1-2 days, and the sim can check it. For hearing music
+   now, use the PC-speakers stopgap (about an hour).
+2. **The oplreadonly soak (1.2 M reads, 300 s), when hardware time allows:**
+   if reads are proven safe, every design that only reads during DMA,
+   which is the current one, is on firm ground.
+3. **oplread=2:** cheap, and it tells guess 1 (IOCHRDY leak) from guess 2
+   in (a).
+4. **(d) Firmware burst fetch:** only if card OPL or other writes during
+   playback are really wanted. It needs the cause known first, from 3.
+5. **(b) Software recovery by SBR:** last. It is risky on Windows. A warm
+   restart may already be enough; that can be checked without new code.
+
+Card OPL with skipping stays in the code (default ports are 220-22f only,
+and AdLib to the card is opt-in), but it should not be used for play.
+
+## 31. Does a plain restart clear a wedge? Evidence, the `alive` check, warm=1, setup gate (code and fake only)
+
+### Every wedge followed by a restart, from the logs and the event log
+
+The event log cannot tell a restart from a power-off here:
+- every unclean boot on 12-12 has Kernel-Power 41 with BugcheckCode 0,
+  PowerButtonTimestamp 0 and no long press;
+- there is no crash dump and no BugCheck 1001 event for 12-12;
+- AutoReboot is 1.
+
+So the only source for what the person did is what they said.
+
+| Boot | Before it | Restart or power-off | First bridge access, and result |
+|---|---|---|---|
+| **22:18:22** | 21:50 Doom bridge run: a 44-49 ms card access (port access slowest 49 264 us). Then, at about 22:16:45, my mis-launched DOSBox-X opened the driver; its trace stops before the IT8888 setup reads, and the PC froze. | **Restart without power-off.** The person: "it froze and bsod" (22:22), and to my question whether they had powered off: "no i didn't ... i think it said clock watchdog" (22:24). The boot came about 90 s after the launch, which fits an automatic restart after the BSOD. | The driver's own start at boot (below). Then 23:27:43 dev_sb_setup: all fast. 23:28:08 stage 4: clean. 23:28:13 stage 7 for 300 s: clean. 23:33: a new wedge only after 8 118 index writes during DMA. |
+| 16:29:08 | 16:28 freeze in a preflight (about 22 chained config cycles) after a stage 7 run | **Not recorded** (event 41 only). The boot came 56 s after the freeze, POST included, which is short for a 30 s power-off. | 16:58:59 dev_sb_setup (init, bridge-iowin, cfg writes): all worked. 16:59:47 stage 7 **froze inside its first DDMA_ARM**, the first DDMA-window access of the boot (section 9). |
+| 17:00:57 | the 16:59:47 freeze | power-off: the person said the PC was fully without power | stage 4 played; then the health read took 44 ms. That is a new event after that boot's own DMA run, not a carry-over. |
+| 19:20:45, 19:47:11, 20:25:10 | freezes or slow reads (sections 13-16) | not recorded | first probes fast each time; later events came after new card I/O |
+| 21:11:54 | 20:43 ring gate slow | "full power-on" (section 17) | all passed |
+| 23:50:20, 04:45:58 | wedges at 23:33 and 02:09 | power-off (said; 04:45 is a clean power shutdown, event 1074) | clean |
+
+**Evidence:**
+- One restart without power-off, 22:18, was followed by normal operation:
+  config, card I/O, single-cycle DMA and 300 s of auto-init DMA.
+- That the bridge was wedged right before it is an inference, not a timed
+  read. A 44-49 ms access ended the 21:50 run, and the next driver use froze
+  the PC at its first config access. That is strong, but no read measured
+  it.
+- 69 minutes passed between that boot and the first card access, so "it
+  cleared with time" cannot be ruled out. Section 12 only shows the state
+  lasting at least 10 s.
+- 16:29 is the possible counter-case: config cycles worked after the
+  restart, but the first DDMA access froze. Whether the card had power in
+  between is unknown.
+
+**Guesses:**
+- The card is not reset by a PC restart: PicoGUS v4.1.1 has no ISA RESET
+  DRV input (section 9). The IT8893 and IT8888 are reset, by PERST# and
+  PCI RST#.
+- So at 22:18 the stuck part was most likely in the bridge chips, not the
+  card. That weakens my guess in section 30 that the card keeps IOCHRDY
+  held, unless the card's state machine let go by itself in the 69 minutes.
+- At 16:29 the card may still have held DREQ1 or been mid auto-init, and
+  that, not the bridge, may be what froze the first DDMA access.
+
+### What touches the bridge on a normal boot, before the person runs anything
+
+- **The firmware (BIOS) enumerates PCI** and reads bus 3 config before
+  Windows starts. Nothing in this repo can change or gate that.
+- **The it8888vdma driver at device start (EvtPrepareHardware, every boot)
+  does:**
+  - reads of 00h, 02h and 08h;
+  - RefreshDdmaBases, which reads 40h, 44h, 48h and 4Ch;
+  - EnableCommandBits, a read and a write of 04h.
+  - Each goes through the driver path with "config read before config
+    access" on, so about 16 config cycles in a row, untimed. There is no
+    card I/O and no DDMA.
+- If a wedge survived the restart, this chain would be where it bites: 16
+  cycles of 40-50 ms each. The 16:28 and 22:17 freezes were chains like
+  that, so the boot could hang or show a BSOD (a guess).
+- It cannot be gated without a driver change: a kernel config read cannot
+  be timed out either.
+- At 22:18 the boot went through, and a platform reset resets the IT8893 by
+  design. So I expect it is fine; that is a guess.
+- **Opening the device does nothing on the bus:** the driver has no
+  file-create callback.
+
+**dev_sb_setup.ps1 before this change had no timed gate.** Its init does:
+- command bits;
+- six config writes, each with a settle read;
+- RefreshDdmaBases;
+- two bridge-iowin;
+- two cfgwrite.
+
+That is about 30 config cycles in a row, which on a wedged bridge is the
+chain that froze the PC. **New:** setup now first runs `it8888ctl_dev.exe
+alive`.
+- On anything but exit 0 it stops, writes no setup marker, and says to power
+  off.
+- If the SB card-state marker (sb-card-dirty.txt) is present, it prints
+  which first run to use: `sb-step-test 2 warm=1` after a restart,
+  `cardoff=1` after a power-off.
+
+### `it8888ctl_dev.exe alive` (built; fake only)
+
+- It does only raw config reads of the IT8888's 00h: one GetBusData each,
+  with no settle read, no card I/O, no DDMA and no write. That is at most 3,
+  and read 2 or 3 only if the read before was fast.
+- **ALIVE** (exit 0) needs a read under 20 ms returning 1283:8888. A fast
+  FFFFFFFF on read 1, the known lost first cycle after card I/O, allows one
+  more read.
+- A read of 20 ms or more, a refusal, or no good value in 3 reads gives
+  **STILL WEDGED** (exit 3), and it stops at once: "run nothing else; power
+  off at the wall for 30 s".
+- The timer is initialised in the command itself. A bad timer counts as
+  slow, never as fast. The first build printed "nan ms", and NaN >= 20 is
+  false, so a slow read would have passed; that is fixed.
+- **Fake dry runs:**
+  - healthy: `read 1: 00h = 88881283 in 0.000 ms`, ALIVE, exit 0;
+  - with the new `IT8888_FAKE_WEDGED=1` (each config read sleeps 45 ms
+    and returns all ones): `read 1: 00h = FFFFFFFF in 46.474 ms`, STILL
+    WEDGED, exit 3, and no second read.
+
+### Card state after a restart, and `warm=1`
+
+- The card keeps power through a restart, so it may still be in auto-init
+  with DREQ1 held.
+- A written but unprocessed DSP byte also survives a DSP reset (section 14),
+  so the first reset may answer something other than AAh.
+- The DSP and mixer settings are those of the wedged run.
+- cardoff=1 means "the card has been without power", which is false after a
+  restart. So there is a new **`sb-step-test 2 warm=1`**:
+  - It is allowed only with stage 2, which is DSP reset and version, with
+    no DMA. It is refused together with cardoff=1.
+  - It replaces the card-state marker with its own. The marker is removed
+    only if stage 2 ends clean, and stage 2's health check runs as usual.
+  - It logs that the card kept power and that the next DMA stage should be
+    stage 4.
+  - Without either flag, the marker refusal now also names the restart path.
+- **Fake dry runs:**
+  - stage 4 warm=1: refused, exit 2;
+  - stage 2 with no flag: refused, exit 1;
+  - warm=1 cardoff=1: refused, exit 2;
+  - stage 2 warm=1: DSP 2.01, health OK, marker removed.
+- **Stage 4 after that is the risky step,** the 16:59 analogue: the first
+  DDMA-window access with the card possibly still asking. Single-cycle mode
+  means any held request is served once from the tool's own buffer.
+- Builds of it8888ctl_dev and the fake: exit 0. dev_sb_setup.ps1: parse 0
+  errors. I did not run it, not even -DryRun.
+
+### Proposed procedure after the next wedge (for the coordinator's review)
+
+1. When a run reports SLOW, close everything and **restart** Windows (Start,
+   Restart, or `shutdown /r /t 0`). Do not power off. Note that a restart
+   was used.
+2. If the boot hangs or shows a BSOD, that is the answer "no": power off at
+   the wall for 30 s.
+3. `.\dev_sb_setup.ps1`. Expected first lines:
+   ```
+   > it8888ctl_dev.exe alive
+       alive: this boot started about <time>; up to 3 raw config reads of the IT8888 00h, nothing else
+       alive: read 1: 00h = 88881283 in 0.0xx ms
+       ALIVE: the IT8888 answers config reads at normal speed (this says nothing about the card)
+   Card-state marker present: ...
+   ```
+   Then the usual setup lines, ending "end: SB setup done".
+   - STILL WEDGED (`read 1 took 4x ms`): setup stops by itself. That is the
+     answer "no". Power off at the wall for 30 s and do the usual cold boot
+     (cardoff=1).
+4. `dma-alloc-low 65536` as usual.
+5. `sb-step-test 2 warm=1`. Expected: "warm=1 says the PC restarted but the
+   card kept power", DSP reset AA, "DSP version 2.01", health OK, "end:
+   stage 2 done, no freeze".
+   - If the reset answer is not AA, or anything is SLOW: stop and power
+     off.
+6. `sb-step-test 4`: one short tone. Expected: a tone, health OK, "end:
+   stage 4 done". This answers whether DMA works after a restart, which
+   16:29 put in doubt.
+7. If all pass, a restart is enough for this kind of wedge. Go on with the
+   planned test.
+
+## 32. Cold boot 05:33:21: 1.2 M reads clean, and 600 000 OPL writes with a read after each write clean
+
+**Runs** (logs in it8888vdma_win10_predosbox; the boot followed a wall
+power-off):
+- **Setup:** `dev_sb_setup.ps1 -GusLikeWindows` with the new alive gate:
+  "read 1: 00h = 88881283 in 0.022 ms", ALIVE, then the usual setup.
+- **Stage 2 with warm=1:** this was the first run on the boot; the card had
+  in fact been off. Reset answered AA, version 2.01, health OK, and the
+  marker was removed. So the warm=1 path is harmless on a cold card.
+- **Stage 4:** clean.
+- **Stage 7 session, oplreadonly=4000, 300 s** (sb-step-7-20261213-054008.log):
+  - 1 200 000 status reads of 8220 during DMA, in 42 000 bursts, 0 late;
+  - longest read 0.937 ms;
+  - 26 017 card IRQs; card writes during the ring 1 (DAh); health OK.
+- **Stage 7 session, opl=2000 oplread=2, 300 s**
+  (sb-step-7-20261213-054535.log):
+  - 600 000 OPL register writes (1.2 M bus writes), all during DMA. Each
+    write was followed by a status read of 8220: one between select and
+    data, one after the data.
+  - Longest write plus read 0.166 ms; health OK; **no wedge**.
+
+**Evidence:**
+- **Reads during DMA:** now about 1.53 M reads (327 000 earlier) and
+  1.8 M more in the oplread=2 run, all with 0 wedges.
+- **Writes during DMA with no read in between:** 4 wedges in about 382 000.
+  The OPL-only rate was 2 in about 162 000 register writes, so about 1 in
+  81 000.
+- **The same OPL pattern and rate (2 000 a second during DMA), with a read
+  after every write:** 0 wedges in 600 000 register writes. At the old rate
+  that run would expect about 7.4 wedges, so seeing none by chance has a
+  probability of about 0.06 %.
+- **So the trigger is a card write that follows another card write closely
+  with no read between.** Both OPL wedges were a select write 6-8 us after a
+  data write.
+- **The 23:33 mixer-index wedge does not fit cleanly.** There the slow write
+  8224 came 1 ms after a read of 8225. The 1 ms gap was not back to back, so
+  something else, such as the DMA_WRITE refill, may have counted. That
+  exception is open.
+
+**Guesses (labelled):**
+- A read cannot complete until every earlier ISA cycle has, so it forces
+  ordering: it flushes or waits out the previous write. That fits a
+  bridge-side cause, the IT8888 holding or posting a write while the next
+  one, or a DMA cycle, arrives. It also fits 22:18, where a restart cleared
+  the state although the card kept power.
+- It also fits a card-side cause, where the read gives the card's IOW state
+  machine time to release IOCHRDY before the next write. Nothing here tells
+  the two apart.
+- Either way, the practical rule is: **during DMA, no card write directly
+  after a card write; put a harmless read between.**
+
+**What this means for Doom music on the card (proposal, not built):**
+- The bridge would follow every OPL card write during a session with one
+  read of base+0 (8220, the OPL status, which has no side effects). That is
+  what oplread=2 did.
+- Cost:
+  - about 294 card writes a second with skipping, so about 294 more reads;
+  - at about 20-80 us each, that is under 3 % of one core.
+- The bridge already answers the guest's own status reads itself. This read
+  goes to the card, and its value is dropped.
+- Other card writes during DMA are only the game's own, 2 per Doom run,
+  and DAh. The same rule could apply to all of them.
+
+**Next tests (proposed, for the coordinator):**
+- **opl=2000 oplread=1** (a read after the data write only, so select comes
+  right after a read, and data right after select). This tells whether every
+  write needs a read after it, or only every pair.
+- **The restart question still needs a wedge.** The old pattern, opl=2000
+  with no oplread, made one on average within about a minute at this rate.
+  If it is run on purpose, follow section 31's procedure after the SLOW.
+
+## 33. Read after write in the bridge; what each wedge trace shows; tool variants (code, fake, compile only)
+
+### The tested pattern, exactly (it8888ctl sbst_opl with oplread=2)
+
+For each register, in order:
+1. `out 8220 = reg` (select);
+2. `in 8220` (status);
+3. [wgap spin, 0 in the run];
+4. `out 8221 = val` (data);
+5. `in 8220` (status).
+
+The bursts are back to back: within a burst, the select of the next pair
+comes right after the read that ends the previous pair. Only bank 0 (8220
+and 8221) was tested.
+
+### Bridge (default on): "sb opl read after write" and "sb read after write during transfer"
+
+**After every card write, raw_write itself makes one read of base+0** (real
+8220h, the OPL status). It does this:
+- for every OPL write, always: "sb opl read after write";
+- for every other card write while the card is in a transfer: "sb read
+  after write during transfer". That covers the game's DSP bytes and mixer
+  writes, the game's mixer index put back for it, and the bridge's own DAh
+  or DSP reset at exit, all of which pass through raw_write.
+
+**Why base+0 for every port:**
+- It is the one read proven side-effect free during DMA: 1.2 M reads in the
+  oplreadonly run.
+- It decodes as OPL status on the card, so it touches no DSP state. 822C
+  (the rule-6 guard read) has been read at the end of runs, but not
+  millions of times during DMA.
+- 822E acknowledges the IRQ and 822A pops DSP data, so neither can be used.
+
+**OPL path:**
+- **The select is now always sent with its data**, even if the card already
+  has that register selected. A skipped select would put a data write right
+  after the read that ended a different pair. That is the same bus pattern,
+  but I kept it identical to the test, as asked.
+- The guest's select is still held back until its data write. Nothing is
+  written in between, and the guest's 388h delay reads are answered locally.
+- **An unchanged data value still skips the whole pair** (select and data),
+  which keeps the pattern intact.
+- Bank 2 uses select 8222, read 8220, data 8223, read 8220. That is an
+  untested port pair; Doom's music is OPL2 and does not use it, as far as
+  I know.
+
+**Counts in the exit report (new line):**
+```
+ISA8888: SB read after write: W card writes while the card was in a transfer, Z card writes right after another card write with no read between (must be 0); R reads of base+0 after a card write (Rd during a transfer)
+```
+- Z is counted in raw_write: a write while the card is asking, when the last
+  card access was also a write made while it was asking.
+- The first 8 game writes (non-OPL) during a transfer are logged one by
+  one: `SB: the game wrote 22C = xx while the card was in a transfer (a read
+  of base+0 follows; shown for the first 8)`. That answers which "2 game
+  writes" the earlier Doom runs had; the logs never said.
+- The sim card counts the wedge pattern itself:
+  ```
+  ISA8888: SIM card: N card writes while it played, M of them right after another card write with no read between (the wedge pattern)
+  ```
+  M must be 0. Not run yet: sims are on hold.
+
+**Expected numbers for Doom demo1 with card music (an estimate from the
+skip run of section 30; not run):**
+- 32 060 guest data writes, of which 9 860 are unchanged. That leaves
+  22 200 pairs, so about 44 400 OPL card writes and 44 400 reads after them.
+- About 290 writes and 290 reads a second, a few percent of one core.
+
+**Unit tests (all passed; the same known print-only stall lines as
+before):**
+- The old OPL test runs with the option off and is unchanged.
+- The new test_sb_read_after_write checks:
+  - the exact sequence `8220=A0, r8220, 8221=41, r8220`;
+  - the same register again: the select is sent anyway;
+  - an unchanged value: nothing at all;
+  - bank 2;
+  - 0 back-to-back writes, both outside a transfer and during the ring
+    (50 OPL pairs, then the game's mixer index, mixer data and a DSP byte,
+    each followed by a read);
+  - during the ring: `sb_ww_dma` = 0 and protective reads = writes during
+    the transfer.
+- Every other SB test now runs with the default on and still passes.
+
+### dev_sb.ps1
+
+Card runs now state both options as true on the command line, so a conf
+file cannot turn them off. The `-CardOpl` port list is unchanged
+(220-22f,388-38b:8220). Parse: 0 errors. Not run.
+
+### What each wedge trace shows just before and just after the slow access
+
+| Wedge | Slow access | Access just before | Gap | Would have come after | Pattern in that run |
+|---|---|---|---|---|---|
+| 21:50 Doom bridge | probably mixer index write 8224 = 82 (inferred) | not traced | ? | the poll's read of 8225 | each poll was write 8224, read 8225; plus the game's own I/O |
+| 23:33 irqtime | write 8224 = 82, 40.5 ms | read 8225 -> 70 (the previous poll) | about 1 ms | read 8225 | write 8224, read 8225 every 1 ms; a DMA_WRITE refill every 50 ms |
+| 02:09:53 opl=500 | write 8220 = A5 (select), 43.4 ms | write 8221 = E4 (data) | 8 us | data write 8221 | select, data, select, data ...; a read of 8225 1 ms before |
+| 05:05 opl=2000 oplwin | write 8220 = A5 (select), 47.5 ms | write 8221 = 17 (data) | 7 us | data write 8221 | the same |
+
+**What fits all four (guesses, labelled):**
+- **"A write with no read after it" does not fit:** at 23:33 every index
+  write was followed by a read about 1 us later, and it still wedged.
+- **"Write right after a write"** fits the two OPL wedges, not 23:33.
+- **"A write not closely preceded by a read"** (the last access a write, or
+  a read long ago) fits all four:
+  - OPL: the previous access was a write 7-8 us earlier;
+  - 23:33: the previous access was a read 1 ms earlier.
+  - In oplread=2 every write had a read 1-20 us before it, except the first
+    write of each burst, whose previous access was a read up to about 1 ms
+    earlier: a mixer poll or the previous burst's last read.
+  - That is 42 000 burst-first writes with no wedge. Against the mixer-pair
+    rate (2 in about 57 000) that expects about 1.5, so P(0) is about 0.22.
+    That does not separate the cases.
+- **The mixer index register may be special:** it is a card write the
+  firmware handles at once. Nothing here tests that.
+- **In a steady burst, "read before each write" and "read after each write"
+  are the same bus stream** (W R W R ... and R W R W ...). They differ only
+  at the ends of a burst, so a test can only separate them through those
+  ends or through timing.
+
+**Tests that would separate the ideas (proposed for the coordinator):**
+1. `opl=2000 oplread=1`: a read after each data write only, so the select
+   and data go back to back. Tests whether "write right after write" is bad
+   in the select-then-data direction too. Both wedges so far were
+   data-then-select.
+2. `opl=2000 wgap=50 oplgap=50`: no read at all, but every write 50-100 us
+   from the last. Tests whether time alone protects, or it has to be a read.
+3. `opl=2000 oplread=3`: a read before each write and none after. In
+   steady bursts it is the same stream as oplread=2, but it leaves the last
+   write of each burst unread, while every write still has a read just
+   before it. If it is clean, a read just before is enough.
+
+All three are built and pass fake dry runs (10 s each: 20 000 writes, card
+writes during the ring 1 (DAh), health OK). With the gaps, one write timed
+2.9 ms on the fake (Windows scheduling), still far below the 20 ms stop.
+
+### Builds (compile only)
+
+- normal DOSBox-X: exit 0;
+- sim-only DOSBox-X: exit 0;
+- it8888ctl_dev: exit 0;
+- fake: exit 0;
+- unit tests: all passed.
+
+The bridge sources were copied to dosbox-x/src/hardware before both builds.
+
+### Proposed run (for the coordinator's review)
+
+Cold boot, `dev_sb_setup.ps1 -GusLikeWindows`, `dma-alloc-low 65536`, then
+from it8888vdma_dosbox_bridge: `.\dev_sb.ps1 -CardOpl` and Doom's demo or
+play as before.
+
+**Expected new report lines:**
+- `SB read after write: ... 0 card writes right after another card write
+  with no read between (must be 0)`;
+- `AdLib ...: about 64 000 writes ...; about 44 000 writes reached the card
+  (about 9 900 repeated values and about 9 900 selects not sent)`;
+- up to 8 `SB: the game wrote ...` lines;
+- no `took ... us` SLOW lines.
+
+## 34. The plain opl=2000 control wedged; a Start-menu restart hung on a black screen (boots 05:33:21 and 06:07:41)
+
+**Control run** (sb-step-7-20261213-055300.log, boot 05:33:21):
+- `opl=2000` with no oplread wedged after 329 973 OPL register writes
+  (165 s) on a **data** write to 8221.
+- The stop path did no FINISH (rule 6) and left the marker set.
+- Unlike the two earlier OPL wedges, both selects, this was a data write
+  right after its select. So a write right after a write wedges in either
+  order.
+
+| Writes during DMA | Wedges |
+|---|---|
+| no read between writes (OPL, all runs) | 3 in about 492 000 register writes |
+| a read after each write (oplread=2) | 0 in 600 000 |
+
+**The restart experiment (no answer yet):**
+- The person restarted from the Start menu. Windows shut down cleanly:
+  event 1074 at 06:05:51, event 13 at 06:06:07.
+- The PC then sat on a black screen, powered, fans on, and did not come
+  back.
+- The person switched it off at the surge protector and on again. The next
+  start was at 06:07:41, with no event 41, because the shutdown itself had
+  finished cleanly.
+- So the card lost power, and 06:07:41 is a cold boot. The restart question
+  is not answered.
+- **But a normal restart with the bridge wedged hung after Windows had shut
+  down:**
+  - in the platform reset or in POST;
+  - for at least as long as the person waited, under about 90 s.
+- At 22:18 on 12-12, after a BSOD, the automatic restart came through. A
+  normal restart and a bugcheck restart may reset the platform differently
+  (ACPI reset register or keyboard controller, warm or cold); that is a
+  guess.
+- Another guess: the firmware's PCI or ISA scan in POST waits on the
+  wedged bridge or a card still holding IOCHRDY.
+- **Practical result for now:** after a wedge, a Start-menu restart does
+  not give a working PC without a power cut. Power off at the wall is
+  still the recovery.
+
+**Cold boot 06:07:41, the runs after it:**
+- alive: 0.022 ms;
+- setup normal;
+- stage 2 warm=1: AA, 2.01, health OK;
+- stage 4: tone, health OK;
+- stage 4 cardoff=1: no marker to clear, tone, health OK.
+
+So the warm=1 path and the alive gate are confirmed harmless on a cold
+boot.
+
+## 35. Doom with music on the card: sound effects only, no music (boot 06:07:41, run 06:32:59)
+
+**Run** (`dev_sb.ps1 -CardOpl`, 273 s, speed 99 %):
+- 69 956 card writes during the transfer and 0 back to back.
+- 93 378 guest OPL writes; 70 456 reached the card (35 228 select + data
+  pairs).
+- 523 status reads from the card; 0 slow accesses; slowest access 3185 us.
+- 23 504 IRQs, all from the card.
+- **The person heard the effects ("sounded good") but no music.**
+- This was the first Doom run ever with music on the card's OPL. Section 27
+  had the stage 10 note audible: select, data, read, no DMA.
+
+**Checked, read only:**
+- **DOOMSBM.CFG:** music_volume 8, snd_musicdevice 2 (AdLib), snd_mport -1.
+  Doom found the AdLib: it sent music, as the 70 456 card writes show.
+- **Bridge skip cache:** a register counts as known only after its first
+  write (bit per register), so a first write of 00h is always sent. The
+  calloc'ed shadow is never taken as card state. Registers 01h-04h are
+  always sent. Unit tests pass.
+- **PicoGUS firmware** (polpo/picogus main, read by a web-fetch subagent):
+  - An IOR of SB base+0 returns `OPL_Pico_PortRead()`, the timer status
+    only. It does not touch the address latch, the command queue or the IOW
+    state.
+  - A select latches into `opl_cmd_buffer.cmds[head].addr`. The data write
+    takes that address and queues the pair. Registers 00h-04h of bank 1 go
+    straight to the chip.
+  - So a read between select and data should change nothing (code reading,
+    not yet heard).
+  - OPL output is mixed unconditionally (`audio_sample_handler`). It does not
+    depend on DSP DMA, the speaker or the mixer, except mixer 26h as gain;
+    Doom wrote no mixer data.
+  - The default SB build is dbopl, an OPL3 core in OPL2 mode until 105h bit
+    0 is set; its idle status is 00h.
+
+**Open, not yet measured (guesses, in my order):**
+1. The music did reach the card, but something in it is silent. Examples:
+   carrier levels at 3Fh, or an OPL3 path taken because the card answers
+   status 00h where the sim answered 06h. Doom 1.9's DMX may check status
+   bits 1-2 for OPL3; that is a guess, unverified.
+2. OPL output is not heard while the SB DMA plays. The firmware code says
+   it is mixed, but this was never heard.
+3. The read between select and data matters after all, against the code
+   reading.
+
+**Added (code, compile, fake only):**
+- **it8888ctl:**
+  - `sb-step-test 10 oplread=2` plays the stage 10 note in exactly the
+    bridge pattern, and logs the pattern.
+  - `oplnote=1` for stage 7 session=1 and stage 11 plays an audible 440 Hz
+    note on channel 0: key on 1 s in, key off 1 s before the end. The
+    bursts then use A1-A8 only.
+  - Fake dry runs:
+    - stage 10 oplread=2: 33 writes, OK;
+    - stage 7 session=1 opl=200 oplread=2 oplnote=1 seconds=10: key on at
+      1000 ms, key off at 9001 ms, card writes while asking 1, health OK;
+    - stage 11 oplnote=1: OK;
+    - oplnote=1 without opl= is refused.
+- **Bridge:**
+  - A new "AdLib detail" exit line gives the first card status, key-on
+    writes, key-ons with the carrier at 3Fh, the average carrier level,
+    bank-2 writes and the last 105h value.
+  - `sb opl log=N` logs the game's first N OPL data writes, marking each
+    one skipped as unchanged. dev_sb.ps1 -CardOpl sets 400 and keeps those
+    lines out of the printed report.
+- **Sim:** `sim opl status=0|6` (simrun `-OplStatus 0`) makes the sim card
+  answer 00h like the owner's card; `-OplLog N` is also available.
+- **Builds:**
+  - normal DOSBox-X 06:49:21, SimOnly 06:50:35;
+  - the five bridge sources are byte-identical in dosbox-x;
+  - the unit tests pass (the same print-only stall lines as before).
+
+**Update (06:54-06:55 runs, after section 35 was written):**
+
+*Runs on the card:*
+- **stage 10 oplread=2:** tone heard.
+- **stage 7 oplnote=1:** the 440 Hz note was hard to tell from the SB square
+  wave. The person later said it "sounded like one tone with an extra tone
+  on top".
+- **Doom -CardOpl with `sb opl log=400`:** still no music.
+  - AdLib detail: first status 00h; 566 key-ons, none with a silent carrier;
+    average carrier level 26; 0 bank-2 writes; 105h never written.
+  - Order of events:
+    - OPL detection at 1796 ms (emulated time);
+    - DMX's full register init (40-55 = 3F, 60-F5 = 00, 01-3F = 00, then
+      04 = 60/80, 01 = 20, 08 = 40) at 1838-1847 ms;
+    - music from 2124 ms;
+    - SB ring armed at 2052 ms.
+  - Every value skipped as unchanged had been sent earlier.
+
+*PicoGUS v4.1.1 (tag 74f57e5, read by a web-fetch subagent):*
+- OPL is mixed into every 44.1 kHz sample whenever its FIFO has data, with
+  no check on the DSP state.
+- The OPL command buffer (cmd_buffers.h) has 256 entries with uint8
+  indices and no fullness check: 256 pending writes look like none. It is
+  drained only in dbopl `refill_prebuf`, about every 128 samples (2.6 ms).
+- `volume.opl` is set both from the saved settings (`set_volume_scale`,
+  which can give 0) and from the mixer reset default, 26h = EEh (about
+  0.42).
+- A DSP reset touches neither the OPL nor the mixer nor the volume.
+
+*Added (script and tool only):*
+- `dev_sb.ps1 -CardOpl -OplAllWrites` sets "sb opl all writes=true"; the
+  reads after writes stay.
+- `dev_sb.ps1 -CardOpl -NoSfx` runs Doom with snd_sfxdevice 0: no SB DMA,
+  and the bridge never arms the ring.
+- it8888ctl `oplnote=1` is now a high beep, about 1760 Hz (F-number 244h,
+  block 6), pulsing 250 ms on and 250 ms off.
+- `oplnote=2` (stage 7 session=1) keys the high note on 2 s before the ring
+  with no DMA, holds it through the ring, keeps it 2 s after, then keys it
+  off.
+- Fake dry runs: both OK, 1 card write while asking, health OK.
+
+## 36. Doom card music is there but far too quiet; a note was left playing at exit (07:01-07:02 runs)
+
+**What the runs showed:**
+- **A, `-CardOpl -OplAllWrites`, with sound effects:**
+  - The person heard "a quick bit" of music at launch with the volume full
+    up, and none in the demo.
+  - 10 506 OPL writes in 38.3 s.
+- **B, `-CardOpl -NoSfx`:** music was audible but extremely quiet.
+  - 8 474 OPL writes in 30.7 s.
+  - The last note kept playing after DOSBox-X closed.
+- **stage 7 `oplnote=2`:** the high note keyed on before the ring kept the
+  same loudness through the ring.
+- **stage 7 `oplnote=1`:** the pulsed note, written during DMA, was clearly
+  audible.
+- **Conclusion:** the OPL path works during DMA; the problem is the level.
+
+**Run A's log:**
+- The 0 key-ons and average level 0.0 in A came from the statistics bug.
+  With "sb opl all writes" the data write returned before the detail counts
+  and before the `sb opl log` lines. That is why A logged no OPL writes.
+- Write rates: 274/s in A, 276/s in B. The music stream did not change
+  when the SB ring started.
+- No per-second breakdown exists in the logs.
+
+**Fixed (bridge, compile and unit test only):**
+- The detail counts and the OPL log now run in both modes, and the shadow
+  is kept with all writes on.
+- **Exit key-off** (`sb_opl_silence`, from `isa8888_destroy` after
+  `isa8888_quiesce`, so after the ring finish and never during a transfer):
+  - every B0-B8 (and bank-2 B0-B8) the game left keyed on is written with
+    bit 5 cleared;
+  - the rhythm keys in BDh bits 4-0 are cleared too;
+  - each write is followed by a read of base+0, and the last access is a
+    read.
+  - Log line: "SB OPL exit: key off on N channel(s) ...".
+- **Mixer at start** (`sb mixer fm=N`, `sb mixer voice=N`, default -1 =
+  leave): at the game's first SB access, while the ring is not on, write
+  26h and/or 04h on the card, each followed by a read of base+0.
+- **dev_sb.ps1:**
+  - `-MusicVol` (Doom music_volume, default now 15, was 8);
+  - `-SfxVol` (default 8);
+  - `-MixerFm` and `-MixerVoice` (-1 = leave).
+- **Unit test** test_sb_opl_exit_and_mixer: the mixer writes come once at
+  the first access, each with a read; at exit, exactly B0 = 12, B3 = 0E and
+  BD = 20, each followed by a read, the last access a read.
+- **Builds:**
+  - normal DOSBox-X 07:09:24, SimOnly 07:10:39;
+  - the copies in dosbox-x are byte-identical;
+  - the unit tests pass, with the usual print-only stall lines.
+
+**PicoGUS v4.1.1 levels (web-fetch subagent, partly guesses):**
+- Saved defaults (flash_settings.c): mainVol 100, oplVol 100, sbVol 90.
+  pgusinit sets them with /mainvol, /oplvol and /sbvol (0-100) through the
+  control port.
+- Gain formula: with mainVol 100 the scale is percent minus 0, so OPL is
+  100 % and SB 90 %.
+- Firmware mixer reset: 26h (FM) = EEh, about 0.42 of full (an earlier
+  read; not confirmed in this one). It may overwrite the saved oplVol at
+  boot (a guess from the call order).
+- The OPL output gets a fixed 1.5x boost in `audio_sample_handler`.
+- **Doom's notes are much quieter than the test note:** average carrier
+  level 26-31 against 0. At 0.75 dB a step that is about 20-23 dB.
+- Doom music_volume 8 to 15 should be several dB louder (a guess at DMX's
+  curve).
+- FM EEh to FFh is one or two table steps (guess: +1 to +3 dB).
+- sfx_volume 8 to 4 should be about -6 dB on the effects (a guess at
+  DMX's scaling).
+
+**Level runs (07:11-07:14):**
+
+| Run | Music volume | Effects volume | Card FM (26h) | Card voice (04h) | Heard | Notes left playing, keyed off at exit |
+|---|---|---|---|---|---|---|
+| `-CardOpl` | 15 | 8 | - | - | louder intro music, but the game music is "still really low" | 4 |
+| `-CardOpl -SfxVol 4 -MixerFm 255` | 15 | 4 | FFh | - | "still quiet" | 2 |
+| `-CardOpl -SfxVol 4 -MixerFm 255 -MixerVoice 170` | 15 | 4 | FFh | AAh | **"works way better"** | 2 |
+
+- No note was left playing after any of the three (the exit key-off
+  worked).
+- All three runs: 0 back-to-back writes and 0 slow accesses.
+- `dev_sb.ps1 -CardOpl` now defaults to SfxVol 4, MixerFm 255 and
+  MixerVoice 170. Each can still be set on the command line.
+- The card keeps mixer values until power-off or a mixer reset (a guess
+  from the firmware), so later runs on this boot keep voice AAh.
+
+**Wrap-up:**
+- dev_sb.ps1 `-OplLog N` (default 0) replaces the fixed 400.
+- README.md has a new section, "OPL (AdLib) music on the card".
+- SB_DDMA_PLAN.md has the same text as section 9.
+
+**Speed and timed IRQs in the short runs:**
+
+| Run | Speed | Guest IRQs from time | Merged block ends | OPL log |
+|---|---|---|---|---|
+| 06:32 Doom, 273 s | 99 % | 0 | 0 | none |
+| 07:01 run A, 38 s, all writes (more card writes) | 96 % | 0 | 1 | none (the logging bug) |
+| 07:11-07:14, 24-27 s | 88-89 % | 33-41 | 10-17 | 400 lines |
+
+- Card port time stays at 0.7-0.8 % of real time in every run:
+  - 200 ms in 29.8 s here;
+  - 2.26 s in 275 s in the long run.
+- The 400 log lines cost about 3.5 ms of real time each, and roughly 150 of
+  them fall after the ring started (emulated 2124-2137 ms). That is about
+  0.5 s of host stall during DMA, which matches the timed IRQs and merged
+  block ends.
+- Startup (bridge open, about 0.7 s) weighs heavily in a 27 s run.
+- **Estimate:** the protective reads cost about 50 ms per 27 s (5 000 reads
+  at about 10 us), which does not matter.
+
+**Soak (07:28:22, `dev_sb.ps1 -CardOpl` with the new defaults, 1020 s):**
+
+| Item | Value |
+|---|---|
+| Card writes during DMA | **264 272** |
+| Back-to-back writes | **0** |
+| Wedges | 0 |
+| Slow accesses | none; slowest 3.8 ms |
+| OPL writes from the game / reaching the card | 343 962 / 264 772 |
+| Key-ons | 14 612 |
+| Guest IRQs from the card | 88 303 |
+| Guest IRQs from time | 0 |
+| Merged block ends | 7 |
+| Speed | **100 %** |
+| Exit | DAh, then key off on 5 channels |
+
+- With the logging off, the timed IRQs are gone. That confirms they came
+  from the OPL log, not the reads.
+- Read-after-write evidence so far: 0 wedges in about 600 000 tool writes,
+  264 000 Doom writes in this run and the shorter Doom runs, all during
+  DMA, against 3 in about 492 000 plain writes.
+- **Level:** the person heard the first attract demo balanced. In the
+  later demos the music was loud and the effects quiet. Doom's songs
+  differ in level, so the balance is a middle-ground choice, not a fix.
+
+**Levels settled for now (12:59):**
+- With `-SfxVol 8`: `-playdemo demo2` had the best balance; `-warp 1 1`
+  music was slightly too loud.
+- The person decided to stop hand-levelling. A per-output volume tool is a
+  later idea, and so is a measurement once the audio cable arrives.
+- `-CardOpl` defaults are now music_volume 15, sfx_volume 8, FM FFh and
+  voice AAh.
+- `dev_sb.ps1 -DoomArgs "..."` adds Doom arguments, e.g. `-playdemo demo2`
+  or `-warp 1 1`.

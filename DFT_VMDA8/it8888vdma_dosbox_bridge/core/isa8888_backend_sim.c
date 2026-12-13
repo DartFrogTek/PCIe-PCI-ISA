@@ -38,12 +38,24 @@ typedef struct sim_ctx {
   uint8_t last_out;
   uint32_t rate, block, left;
   int playing, autoi, irq, req, hold;
+  int lastw;                   /* the last card access was a write */
   uint8_t last_smp;      /* the last sample played (held while waiting for an ack) */
   uint64_t last, frac, last_stall;
   uint64_t k;            /* bytes taken since the start command */
   int in_mis;
   /* mixer */
   uint8_t mix_idx, mix[256];
+  /* OPL, as the PicoGUS opl_pico.c: status 06h | timer flags, recomputed on
+     every read; timer 1 at 80 us per tick, timer 2 at 320 us; reg 4 bit 7
+     disables both (clears the flags) */
+  uint16_t opl_idx[2];
+  uint8_t opl_t1, opl_t2;
+  int opl_t1on, opl_t2on;
+  uint64_t opl_t1end, opl_t2end;
+  uint64_t opl_slice, opl_slice10;
+  uint64_t opl_clk;      /* OPL time: host time, but at least 4 us per status read (a real ISA read through the
+                            driver takes that long; a game timing the 80 us timer with status reads sees it run) */
+  uint32_t opl_n1, opl_n10;
   sim_wav wp, wi;
 } sim_ctx;
 
@@ -221,10 +233,23 @@ static int s_port_read(void *c, uint16_t port, uint8_t *val) {
   *val = 0xFF;
   if (s->stopped)
     return -1;
-  if ((port & 0x0F00u) != 0x0200u) { /* OPL and anything else: no chip */
+  s->lastw = 0;
+  if ((port & 0x0F00u) != 0x0200u) { /* anything else: no chip */
     *val = 0x00;
     return 0;
   }
+  if (off == 0x0 || off == 0x8) {
+    uint64_t now = s_now(s);
+    if (now < s->opl_clk) now = s->opl_clk;
+    s->opl_clk = now + 4u;
+    uint8_t r = (s->o.opl_status_low > 0) ? (uint8_t)((s->o.opl_status_low - 1) & 0x1F) : 0x06;
+    if (s->opl_t1on && now > s->opl_t1end) r |= 0xC0;
+    if (s->opl_t2on && now > s->opl_t2end) r |= 0xA0;
+    s->st.opl_status_reads++;
+    *val = r;
+    return 0;
+  }
+  if (off == 0x2) { *val = 0xFF; s->st.opl_status_reads++; return 0; }
   switch (off) {
   case 0x5:
     s->st.mixer_reads++;
@@ -252,8 +277,42 @@ static int s_port_write(void *c, uint16_t port, uint8_t v) {
   s_advance(s);
   if (s->stopped)
     return -1;
+  if (s->playing) {
+    s->st.writes_playing++;
+    if (s->lastw) s->st.ww_playing++;
+  }
+  s->lastw = 1;
   if ((port & 0x0F00u) != 0x0200u)
     return 0;
+  if (off <= 0x3 || off == 0x8 || off == 0x9) {
+    int bank = off == 0x2 || off == 0x3;
+    if (!(off & 1)) {
+      s->opl_idx[bank] = v;
+      s->st.opl_addr_writes++;
+    } else {
+      uint64_t now = s_now(s);
+      unsigned reg = s->opl_idx[bank];
+      if (now < s->opl_clk) now = s->opl_clk;
+      s->st.opl_data_writes++;
+      if (now / 1000u != s->opl_slice) { s->opl_slice = now / 1000u; s->opl_n1 = 0; }
+      if (now / 10000u != s->opl_slice10) { s->opl_slice10 = now / 10000u; s->opl_n10 = 0; }
+      if (s->opl_n1++ == 0) s->st.opl_ticks++;
+      s->opl_n10++;
+      if (s->opl_n1 > s->st.opl_max_per_tick) s->st.opl_max_per_tick = s->opl_n1;
+      if (s->opl_n10 > s->st.opl_max_per_10ms) s->st.opl_max_per_10ms = s->opl_n10;
+      if (!bank && reg >= 2 && reg <= 4) {
+        s->st.opl_timer_writes++;
+        if (reg == 2) s->opl_t1 = v;
+        else if (reg == 3) s->opl_t2 = v;
+        else if (v & 0x80) { s->opl_t1on = 0; s->opl_t2on = 0; }
+        else {
+          if (!(v & 0x40)) { s->opl_t1on = v & 1; if (s->opl_t1on) s->opl_t1end = now + (uint64_t)(0x100u - s->opl_t1) * 80u; }
+          if (!(v & 0x20)) { s->opl_t2on = (v >> 1) & 1; if (s->opl_t2on) s->opl_t2end = now + (uint64_t)(0x100u - s->opl_t2) * 320u; }
+        }
+      }
+    }
+    return 0;
+  }
   switch (off) {
   case 0x4: s->mix_idx = v; break;
   case 0x5: if (s->mix_idx == 0) memset(s->mix, 0, sizeof(s->mix)); else s->mix[s->mix_idx] = v; break;

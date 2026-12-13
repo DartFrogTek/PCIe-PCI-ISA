@@ -32,6 +32,10 @@ typedef struct isa8888_sim_opts {
      auto-init block until its IRQ is acknowledged (2xEh read).  It holds
      the last sample meanwhile. */
   int ack_wait;
+  /* 2026-12-13: the OPL status low bits with no timer (06h, the opl_pico.c
+     OPL2 build; the owner's picogus-sb-dbopl3 card answers 00h).  -1 or
+     unset by zeroing: 06h. */
+  int opl_status_low;
 } isa8888_sim_opts;
 
 typedef struct isa8888_sim_stats {
@@ -45,6 +49,13 @@ typedef struct isa8888_sim_stats {
   uint32_t mismatch_runs;
   uint64_t held;           /* ack_wait: sample times spent waiting for an ack */  /* runs of mismatching bytes */
   uint64_t first_mismatch; /* card byte index of the first mismatch (since its transfer) */
+  /* OPL at base+0..3 (the PicoGUS SB build's OPL alias) */
+  uint32_t opl_addr_writes, opl_data_writes, opl_status_reads, opl_timer_writes;
+  uint32_t opl_ticks;          /* 1 ms slices that had at least one data write */
+  uint32_t opl_max_per_tick;   /* most data writes in one 1 ms slice */
+  uint32_t opl_max_per_10ms;   /* most data writes in one 10 ms slice */
+  uint32_t writes_playing;     /* card writes while the card played (asking for DMA) */
+  uint32_t ww_playing;         /* ... of them right after another card write, no read between (the wedge pattern) */
 } isa8888_sim_stats;
 
 int isa8888_sim_open(isa8888_backend *be, const isa8888_sim_opts *o);

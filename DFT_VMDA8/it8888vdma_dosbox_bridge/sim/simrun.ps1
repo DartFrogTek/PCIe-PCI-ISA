@@ -1,6 +1,8 @@
 param([Parameter(Mandatory)][string]$Name, [int]$Seconds = 60, [int[]]$Shots = @(),
       [string]$DoomArgs = "", [int]$LagUs = 0, [switch]$Baseline, [switch]$AckWait, [switch]$SelfAck,
-      [int]$StallMs = 0, [int]$StallEvery = 2000)
+      [int]$StallMs = 0, [int]$StallEvery = 2000, [switch]$Music, [switch]$OplAllWrites, [int]$OplStatus = 6, [int]$OplLog = 0)
+# -Music: Doom music on AdLib (snd_musicdevice 2), guest 388h-38Bh to the sim card's OPL at 8220h
+#         (the PicoGUS SB build's OPL alias at base+0..3); config DOOMSBM.CFG written from DEFAULT.ORG
 # -Baseline: DOSBox-X's own emulated SB 2.0 at 220h, [isa8888] off (speed reference)
 # Doom on the SIMULATED card only.  Uses only the simulator-only DOSBox-X
 # (built with ISA8888_NO_DRIVER: no driver code linked).  Before every launch
@@ -21,6 +23,16 @@ $out = Join-Path $S "runs\run-$Name"
 New-Item -ItemType Directory -Force $out | Out-Null
 $conf = Join-Path $out "sim.conf"
 $sbtype = "none"; $sbbase = "2a0"; $isaon = "true"
+$ports = if ($Music) { "220-22f,388-38b:8220" } else { "220-22f" }
+$cfgName = "doomsb.cfg"
+if ($Music) {
+  $doomDir = "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\doom"
+  $cfgName = "DOOMSBM.CFG"
+  (Get-Content (Join-Path $doomDir "DEFAULT.ORG")) `
+    -replace '^(snd_sfxdevice\s+)\d+', '${1}3' -replace '^(snd_musicdevice\s+)\d+', '${1}2' `
+    -replace '^(snd_sbport\s+)\d+', '${1}544' -replace '^(snd_sbirq\s+)\d+', '${1}5' `
+    -replace '^(snd_sbdma\s+)\d+', '${1}1' | Set-Content -Encoding ascii (Join-Path $doomDir $cfgName)
+}
 $aw = if ($AckWait) { "true" } else { "false" }; $sa = if ($SelfAck) { "true" } else { "false" }
 if ($Baseline) { $sbtype = "sb2"; $sbbase = "220"; $isaon = "false" }
 @"
@@ -49,19 +61,22 @@ card=sb
 base=220
 irq=5
 dma=1
-ports=220-22f
+ports=$ports
 sb lag us=$LagUs
 sb self ack=$sa
 sim ack wait=$aw
 sim stall ms=$StallMs
 sim stall every ms=$StallEvery
+sb opl all writes=$(if ($OplAllWrites) { 'true' } else { 'false' })
+sim opl status=$OplStatus
+sb opl log=$OplLog
 sim wav=$out\sim
 trace file=$out\trace.txt
 [autoexec]
 mount c "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\doom"
 c:
 set BLASTER=A220 I5 D1 T3
-doom -config doomsb.cfg $DoomArgs
+doom -config $cfgName $DoomArgs
 exit
 "@ | Set-Content -Encoding ascii $conf
 Add-Type -ReferencedAssemblies System.Drawing @"

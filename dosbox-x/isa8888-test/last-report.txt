@@ -1,44 +1,58 @@
-﻿=== ISA8888 SB Doom dev run 2026-12-13 01:08:18 ===
+﻿=== ISA8888 SB Doom dev run 2026-12-13 07:58:18 ===
 
-Boot set up for SB by dev_sb_setup.ps1 (2026-12-12T23:50:20.7943736-05:00).
+Boot set up for SB by dev_sb_setup.ps1 (2026-12-13T06:07:41.7954856-05:00).
 > it8888ctl.exe aspm off
   link control @50 = 0000: ASPM=0 (off), common clock=0; link status 3011: x1 gen1
   already 0000: nothing written
-Wrote C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\doom\DOOMSB.CFG (snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1, snd_musicdevice 0 = none).
-Keeping old trace.txt as trace-20261213-010755.txt
-Keeping old isa8888.log as isa8888-20261213-010755.log
+Wrote C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\doom\DOOMSBM.CFG (snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1, music_volume 15, sfx_volume 8, snd_musicdevice 2 = AdLib on the card's OPL).
+Keeping old trace.txt as trace-20261213-075811.txt
+Keeping old isa8888.log as isa8888-20261213-075811.log
 
 DOSBox-X's own audio is OFF for this card run (mixer nosound=true, pcspeaker=false): any sound you hear comes from the PicoGUS.
-> dosbox-x -conf C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\sb-doom.conf -set "log logfile=C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\isa8888.log" -set "cpu cycles=fixed 30000" -set "isa8888 trace file=C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\trace.txt" -set "isa8888 ports=220-22f" -set "sdl output=direct3d" -set "sblaster sbtype=none" -set "sblaster sbbase=2a0" -set "sblaster oplmode=none" -set "isa8888 sb ring=true" -set "isa8888 sb irq from card=true" -set "isa8888 sb lag us=11520" -set "mixer nosound=true" -set "speaker pcspeaker=false" -c "doom -config doomsb.cfg"
-Real SB (PicoGUS), DMA by the session ring, armed once after the first 40h; IRQs from the card (mixer 82h); delay one block, 11.5 ms (-Lag). Music: off. Quit Doom, then close the DOSBox-X window.
+> dosbox-x -conf C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\sb-doom.conf -set "log logfile=C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\isa8888.log" -set "cpu cycles=fixed 30000" -set "isa8888 trace file=C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\trace.txt" -set "isa8888 ports=220-22f,388-38b:8220" -set "isa8888 sb opl log=0" -set "isa8888 sb opl all writes=false" -set "isa8888 sb mixer fm=255" -set "isa8888 sb mixer voice=170" -set "sdl output=direct3d" -set "sblaster sbtype=none" -set "sblaster sbbase=2a0" -set "sblaster oplmode=none" -set "isa8888 sb ring=true" -set "isa8888 sb irq from card=true" -set "isa8888 sb lag us=0" -set "isa8888 sb opl read after write=true" -set "isa8888 sb read after write during transfer=true" -set "mixer nosound=true" -set "speaker pcspeaker=false" -c "doom -config doomsbm.cfg -playdemo demo2"
+Real SB (PicoGUS), DMA by the session ring, armed once after the first 40h; IRQs from the card (mixer 82h); delay none (add -Lag for a one-block delay). Music: the card's OPL (388h-38Bh -> 8220h-8223h). Quit Doom, then close the DOSBox-X window.
 DOSBox-X exited (code 0).
 
 --- isa8888.log, ISA8888 and Sound Blaster lines:
 Logging: opened logfile 'C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\isa8888.log' successfully. All further logging will go to this file.
 ISA8888: guest ports 220-22F -> real 8220-822F
+ISA8888: guest ports 388-38B -> real 8220-8223
 ISA8888: sb card at 220h, IRQ 5, DMA 1, session ring (armed once, after the first 40h)
+ISA8888: SB mixer: 26h (FM volume) = FF at start, card idle
+ISA8888: SB mixer: 04h (voice volume) = AA at start, card idle
 ISA8888: SB ring: armed once for the session after the guest's time constant (40h A6): 32768-byte ring on channel 1, guard read + gate first; no DDMA call after this until exit
 ISA8888: SB ring: transfer 1: DSP 14h, single cycle, 12 bytes at 11111 Hz; guest 8237 ch 1: 4EDA0h, 12 bytes (now at +0), single
+ISA8888: SB: the game wrote 22C = 00 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
 ISA8888: SB ring: transfer 2: DSP 1Ch, auto-init, 128 bytes a block at 11111 Hz; guest 8237 ch 1: 4EDA0h, 4096 bytes (now at +0), auto-init
-ISA8888: 50791 port reads, 21 port writes, 1 DDMA transfers (0 bytes, 0 without TC, 0 fallbacks to PIO), 0 GUS DMA requests skipped, 13276 IRQs raised to the guest, 0 watchdog finishes
-ISA8888: SB session ring: 1 armed (0 late, no 40h first), 14471 host ring writes; guest IRQs 13274 from the card's block end (mixer 82h, 37452 reads), 0 from time; 0 DDMA calls refused mid-session (must be 0)
-ISA8888: SB card writes while the card was in a transfer: 0 by the bridge on its own (must be 0), 2 the game's own, 0 the bridge's stop at exit; 0 mixer polls skipped (the game's mixer index was on the card)
-ISA8888: SB card IRQs against the bridge's clock: estimate minus block end -19 to +26 bytes; 2096 seen after a stall or a held poll (position kept from the clock), 0 block ends found merged into one card IRQ (each one, the game got its own IRQ)
+ISA8888: SB: the game wrote 22C = 1C while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+ISA8888: 10166 port reads, 3379 port writes, 1 DDMA transfers (0 bytes, 0 without TC, 0 fallbacks to PIO), 0 GUS DMA requests skipped, 1656 IRQs raised to the guest, 0 watchdog finishes
+ISA8888: SB session ring: 1 armed (0 late, no 40h first), 1584 host ring writes; guest IRQs 1654 from the card's block end (mixer 82h, 4588 reads), 0 from time; 0 DDMA calls refused mid-session (must be 0)
+ISA8888: SB card writes while the card was in a transfer: 0 by the bridge on its own (must be 0), 2854 the game's own, 0 the bridge's stop at exit; 0 mixer polls skipped (the game's mixer index was on the card)
+ISA8888: SB read after write: 2854 card writes while the card was in a transfer, 0 card writes right after another card write with no read between (must be 0); 3356 reads of base+0 after a card write (2854 during a transfer)
+ISA8888: AdLib (388h-38Bh to the card's OPL at base+0..3): 3810 writes (3308 while the card was in a transfer), 523 status reads from the card (timer running or "sb opl status from card"), 47123 answered by the bridge (the card's timers-off status), 9924 reads of 389h/38Bh answered by the bridge; 3354 writes reached the card (228 repeated values and 228 selects not sent)
+ISA8888: AdLib detail: first card status 00h; 198 key-on writes, 0 of them with the carrier at level 3Fh (silent), average carrier level 21.6 (0 loudest, 63 silent); 0 writes to bank 2 (38Ah/38Bh); OPL3 enable 105h never written
+ISA8888: SB card IRQs against the bridge's clock: estimate minus block end -24 to +22 bytes; 191 seen after a stall or a held poll (position kept from the clock), 0 block ends found merged into one card IRQ (each one, the game got its own IRQ)
 ISA8888: SB rule 6: 1 guard reads by the bridge (0 failed or slow), 0 by the backend (0 failed or slow)
-ISA8888: port access time: 727114 us total, 14 us average, 131 us slowest
-ISA8888: SB ring exit: DAh, block-end IRQ 1025 us later (mixer 82h = 71): the card has stopped asking; finish
+ISA8888: port access time: 144937 us total, 10 us average, 3480 us slowest
+ISA8888: SB ring exit: DAh, block-end IRQ 1014 us later (mixer 82h = 71): the card has stopped asking; finish
+ISA8888: SB OPL exit: key off on 3 channel(s) (or the rhythm keys) the game left playing; the last card access is a read
 
---- trace.txt: 11 lines. Errors and warnings:
-Speed: 155.1 s emulated in 156.9 s real = 99%
+--- trace.txt: 16 lines. Errors and warnings:
+Speed: 21.1 s emulated in 22.7 s real = 93%
 --- trace.txt, last 30 lines:
       0.000 [emu      0.900] bridge starting (first column: real ms since start)
-     14.953 [emu      0.900] opening the it8888vdma driver
-     21.139 [emu      0.900] SB: reading the IT8888 I/O windows (cfg58, 5C, 60)
-     27.131 [emu      0.900] SB: cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220
-     38.808 [emu      0.900] SB: rule 6 guard read port 822C
-     44.513 [emu      0.900] creating the bridge (allocates the DMA buffer if DMA is on)
-   2697.477 [emu   2045.201] SB ring: armed once for the session after the guest's time constant (40h A6): 32768-byte ring on channel 1, guard read + gate first; no DDMA call after this until exit
-   2704.114 [emu   2045.209] SB ring: transfer 1: DSP 14h, single cycle, 12 bytes at 11111 Hz; guest 8237 ch 1: 4EDA0h, 12 bytes (now at +0), single
-   2708.628 [emu   2046.046] SB ring: transfer 2: DSP 1Ch, auto-init, 128 bytes a block at 11111 Hz; guest 8237 ch 1: 4EDA0h, 4096 bytes (now at +0), auto-init
- 156933.870 [emu 155125.000] SB ring exit: DAh, block-end IRQ 1025 us later (mixer 82h = 71): the card has stopped asking; finish
- 156939.708 [emu 155125.000] bridge stopped
+      8.630 [emu      0.900] opening the it8888vdma driver
+     14.767 [emu      0.900] SB: reading the IT8888 I/O windows (cfg58, 5C, 60)
+     20.767 [emu      0.900] SB: cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220
+     26.751 [emu      0.900] SB: rule 6 guard read port 822C
+     32.804 [emu      0.900] creating the bridge (allocates the DMA buffer if DMA is on)
+   2393.267 [emu   1710.023] SB mixer: 26h (FM volume) = FF at start, card idle
+   2399.655 [emu   1710.023] SB mixer: 04h (voice volume) = AA at start, card idle
+   2746.113 [emu   2052.800] SB ring: armed once for the session after the guest's time constant (40h A6): 32768-byte ring on channel 1, guard read + gate first; no DDMA call after this until exit
+   2750.349 [emu   2052.807] SB ring: transfer 1: DSP 14h, single cycle, 12 bytes at 11111 Hz; guest 8237 ch 1: 4EDA0h, 12 bytes (now at +0), single
+   2753.756 [emu   2052.807] SB: the game wrote 22C = 00 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   2757.689 [emu   2053.061] SB ring: transfer 2: DSP 1Ch, auto-init, 128 bytes a block at 11111 Hz; guest 8237 ch 1: 4EDA0h, 4096 bytes (now at +0), auto-init
+   2761.144 [emu   2053.061] SB: the game wrote 22C = 1C while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+  22695.354 [emu  21131.000] SB ring exit: DAh, block-end IRQ 1014 us later (mixer 82h = 71): the card has stopped asking; finish
+  22701.019 [emu  21131.000] SB OPL exit: key off on 3 channel(s) (or the rhythm keys) the game left playing; the last card access is a read
+  22704.825 [emu  21131.000] bridge stopped

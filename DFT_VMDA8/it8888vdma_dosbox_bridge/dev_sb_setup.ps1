@@ -113,6 +113,29 @@ if ($dev) {
     }
 }
 
+# Alive gate (2026-12-13): before init's chain of config cycles, one timed
+# raw config read of the IT8888 (at most 3, the next only if the one before
+# was fast; no card I/O, no DDMA, no write).  A bridge still wedged from
+# before a plain restart would make init, bridge-iowin and cfgwrite pile up
+# 40-50 ms timeouts, the pattern that froze the PC at 16:28 and 22:17 on
+# 2026-12-12.  Exit 0 ALIVE, 3 STILL WEDGED.
+Say "> $(Split-Path -Leaf $ctlDev) alive"
+if (-not $DryRun) {
+    $ar = (& $ctlDev alive 2>&1 | Out-String).TrimEnd()
+    $ac = $LASTEXITCODE
+    if ($ar) { $ar -split "`r?`n" | ForEach-Object { Say "    $_" } }
+    if ($ac -ne 0) {
+        Say "The IT8888 is not answering normally (alive exit $ac). Nothing else was sent and no setup marker was written."
+        Say "Run nothing else: power off at the wall for 30 s, boot, then run this again."
+        Finish 1
+    }
+}
+$cardMark = Join-Path (Split-Path -Parent $ctlDev) "sb-card-dirty.txt"
+if (Test-Path $cardMark) {
+    Say "Card-state marker present: $((Get-Content $cardMark -Raw).Trim())"
+    Say "  An earlier SB run did not end cleanly. If the PC was only restarted (the card kept power), the first card run after this setup is: sb-step-test 2 warm=1. After a power-off at the wall it is the usual cardoff=1."
+}
+
 Say "Card setup (first run this boot):"
 Ctl $ctl @("init") | Out-Null
 Ctl $ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null

@@ -102,6 +102,10 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     if (in && inb >= sizeof(IT8888_CFG_ACCESS) && outb >= sizeof(IT8888_CFG_ACCESS)) {
       IT8888_CFG_ACCESS a = *(IT8888_CFG_ACCESS *)in;
       a.Value = fk_cfg(a.Offset);
+      if (getenv("IT8888_FAKE_WEDGED") && *getenv("IT8888_FAKE_WEDGED") == '1') {
+        Sleep(45);                 /* a wedged bridge: every config read times out after ~45 ms, all ones */
+        a.Value = 0xFFFFFFFFu;
+      }
       *(IT8888_CFG_ACCESS *)out = a;
       n = sizeof(a);
     }

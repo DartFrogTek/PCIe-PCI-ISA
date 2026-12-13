@@ -317,6 +317,27 @@ static void isa8888_stop(void) {
             LOG_MSG("ISA8888: SB card writes while the card was in a transfer: %u by the bridge on its own (must be 0), %u the game's own, %u the bridge's stop at exit; %u mixer polls skipped (the game's mixer index was on the card)",
                     (unsigned)st.sb_bridge_writes_dma, (unsigned)st.sb_guest_writes_dma, (unsigned)st.sb_exit_writes_dma,
                     (unsigned)st.sb_mixer_skipped);
+        if (st.sb_ring_arms || st.sb_protect_reads)
+            LOG_MSG("ISA8888: SB read after write: %u card writes while the card was in a transfer, %u card writes right after another card write with no read between (must be 0); "
+                    "%u reads of base+0 after a card write (%u during a transfer)%s%s",
+                    (unsigned)st.sb_writes_dma_all, (unsigned)st.sb_ww_dma, (unsigned)st.sb_protect_reads, (unsigned)st.sb_protect_reads_dma,
+                    isa.cfg.sb_opl_read_after_write ? "" : "; \"sb opl read after write\" OFF",
+                    isa.cfg.sb_read_after_write_dma ? "" : "; \"sb read after write during transfer\" OFF");
+        if (st.sb_opl_writes || st.sb_opl_reads || st.sb_opl_reads_local)
+            LOG_MSG("ISA8888: AdLib (388h-38Bh to the card's OPL at base+0..3): %u writes (%u while the card was in a transfer), "
+                    "%u status reads from the card (timer running or \"sb opl status from card\"), %u answered by the bridge (the card's timers-off status), "
+                    "%u reads of 389h/38Bh answered by the bridge; %u writes reached the card (%u repeated values and %u selects not sent%s)",
+                    (unsigned)st.sb_opl_writes, (unsigned)st.sb_opl_writes_dma, (unsigned)st.sb_opl_reads, (unsigned)st.sb_opl_status_local,
+                    (unsigned)st.sb_opl_reads_local, (unsigned)st.sb_opl_card_writes, (unsigned)st.sb_opl_data_skipped,
+                    (unsigned)st.sb_opl_sel_skipped, isa.cfg.sb_opl_all_writes ? "; \"sb opl all writes\" on" : "");
+        if (st.sb_opl_writes)
+            LOG_MSG("ISA8888: AdLib detail: first card status %02Xh%s; %u key-on writes, %u of them with the carrier at level 3Fh (silent), average carrier level %.1f "
+                    "(0 loudest, 63 silent); %u writes to bank 2 (38Ah/38Bh); OPL3 enable 105h %s%s",
+                    (unsigned)(st.sb_opl_status_first ? st.sb_opl_status_first - 1u : 0u), st.sb_opl_status_first ? "" : " (never read)",
+                    (unsigned)st.sb_opl_keyons, (unsigned)st.sb_opl_keyons_silent,
+                    st.sb_opl_keyons ? (double)st.sb_opl_keyon_tl_sum / (double)st.sb_opl_keyons : 0.0,
+                    (unsigned)st.sb_opl_bank2, st.sb_opl_reg105 ? "last written " : "never written",
+                    st.sb_opl_reg105 ? (st.sb_opl_reg105 - 1u ? "01h (on)" : "00h (off)") : "");
         if (st.sb_irq_card)
             LOG_MSG("ISA8888: SB card IRQs against the bridge's clock: estimate minus block end %+d to %+d bytes; %u seen after a stall or a held poll (position kept from the clock), "
                     "%u block ends found merged into one card IRQ (each one, the game got its own IRQ)",
@@ -369,6 +390,13 @@ static void isa8888_stop(void) {
         LOG_MSG("ISA8888: SIM card against guest memory (a real SB + 8237): %llu bytes compared, %llu differed in %u runs (first at transfer byte %llu)",
                 (unsigned long long)ss.compared, (unsigned long long)ss.mismatched, (unsigned)ss.mismatch_runs,
                 (unsigned long long)ss.first_mismatch);
+        if (ss.opl_addr_writes || ss.opl_data_writes || ss.opl_status_reads)
+            LOG_MSG("ISA8888: SIM card OPL: %u register selects, %u data writes (%u to the timer registers), %u status reads; "
+                    "data writes came in %u 1 ms slices, at most %u in one 1 ms slice, at most %u in one 10 ms slice",
+                    (unsigned)ss.opl_addr_writes, (unsigned)ss.opl_data_writes, (unsigned)ss.opl_timer_writes, (unsigned)ss.opl_status_reads,
+                    (unsigned)ss.opl_ticks, (unsigned)ss.opl_max_per_tick, (unsigned)ss.opl_max_per_10ms);
+        LOG_MSG("ISA8888: SIM card: %u card writes while it played, %u of them right after another card write with no read between (the wedge pattern)",
+                (unsigned)ss.writes_playing, (unsigned)ss.ww_playing);
         if (isa.pe_n)
             LOG_MSG("ISA8888: SIM position: card byte minus the guest's 8237 position over %llu bytes: mean %+.1f, min %+lld, max %+lld; "
                     "|error| 64-127: %llu, 128-255: %llu, 256 or more: %llu (a game writing the next block sees stale data beyond its lead); %u injected emulator stalls, %llu bytes played in catch-up bursts not counted",
@@ -416,6 +444,16 @@ static void isa8888_start(Section *sec) {
     isa.cfg.sb_irq_time = section->Get_bool("sb irq from card") ? 0 : 1;
     isa.cfg.sb_lag_us = (uint32_t)section->Get_int("sb lag us");
     isa.cfg.sb_self_ack = section->Get_bool("sb self ack") ? 1 : 0;
+    isa.cfg.sb_opl_card_status = section->Get_bool("sb opl status from card") ? 1 : 0;
+    isa.cfg.sb_opl_all_writes = section->Get_bool("sb opl all writes") ? 1 : 0;
+    isa.cfg.sb_opl_log = (uint32_t)section->Get_int("sb opl log");
+    {
+        int fm = section->Get_int("sb mixer fm"), vo = section->Get_int("sb mixer voice");
+        isa.cfg.sb_mixer_fm = (fm < 0 || fm > 255) ? 0u : (uint32_t)fm + 1u;
+        isa.cfg.sb_mixer_voice = (vo < 0 || vo > 255) ? 0u : (uint32_t)vo + 1u;
+    }
+    isa.cfg.sb_opl_read_after_write = section->Get_bool("sb opl read after write") ? 1 : 0;
+    isa.cfg.sb_read_after_write_dma = section->Get_bool("sb read after write during transfer") ? 1 : 0;
     isa.cfg.gus_raw_kick = section->Get_bool("gus raw kick") ? 1 : 0;
     isa.cfg.gus_pio_word = section->Get_bool("gus pio word") ? 1 : 0;
     isa.cfg.gus_pio_dword = section->Get_bool("gus pio dword") ? 1 : 0;
@@ -456,9 +494,10 @@ static void isa8888_start(Section *sec) {
         if (kind == ISA8888_CARD_GUS)
             sprintf(tmp, "%x-%x,%x-%x", isa.cfg.base, isa.cfg.base + 0xF, isa.cfg.base + 0x100, isa.cfg.base + 0x107);
         else if (kind == ISA8888_CARD_SB)
-            /* OPL goes to 8788: 388 + 8000 would land on the IT8888's DDMA
-               channel 0 registers at 8380-838F. */
-            sprintf(tmp, "%x-%x,388-38b:8788", isa.cfg.base, isa.cfg.base + 0xF);
+            /* SB only.  AdLib on the card is opt-in: add 388-38b:8220 (the
+               PicoGUS SB build's OPL at base+0..3, inside the proven SB
+               window).  Never 388 + 8000: the IT8888's DDMA registers. */
+            sprintf(tmp, "%x-%x", isa.cfg.base, isa.cfg.base + 0xF);
         else
             tmp[0] = 0;
         ports = tmp;
@@ -483,6 +522,7 @@ static void isa8888_start(Section *sec) {
         so.oracle = sim_oracle;
         so.on_mismatch = sim_mismatch;
         so.ack_wait = section->Get_bool("sim ack wait") ? 1 : 0;
+        so.opl_status_low = section->Get_int("sim opl status") + 1;
         isa.stall_ms = (uint32_t)section->Get_int("sim stall ms");
         isa.stall_every_ms = (uint32_t)section->Get_int("sim stall every ms");
         if (kind != ISA8888_CARD_SB || isa8888_sim_open(&isa.be, &so) != 0) {
@@ -509,6 +549,26 @@ static void isa8888_start(Section *sec) {
        cfg58 E4000220 (power-on), cfg5C E3008340, cfg60 E4008220.  With 8220h
        in cfg58 and the power-on 5C/60 left enabled, one DSP read was followed
        by config completion timeouts, and the PC froze twice. */
+    /* SB: every real port must be inside the proven SB window 8220-822F
+       (cfg60).  The AdLib ports go there too: "388-38b:8220" (the PicoGUS SB
+       build decodes OPL at its base +0..3).  The old default 388-38b:8788
+       needs a window that has never been probed (2026-12-13). */
+    if (kind == ISA8888_CARD_SB) {
+        for (int i = 0; i < isa.cfg.n_ranges; ++i) {
+            const isa8888_port_range &r = isa.cfg.ranges[i];
+            const unsigned lo = r.host_first, hi = lo + (unsigned)(r.guest_last - r.guest_first);
+            if (lo < 0x8220u || hi > 0x822Fu) {
+                LOG_MSG("ISA8888: ports %03X-%03X map to real %04X-%04X, outside the proven SB window 8220-822F. "
+                        "For AdLib use 388-38b:8220. Bridge not started.", r.guest_first, r.guest_last, lo, hi);
+                if (isa.backend_open) {
+                    if (isa.sim) isa8888_sim_close(&isa.be); else isa8888_win32_close(&isa.be);
+                    isa.backend_open = false;
+                }
+                if (isa.trace) { trace_line("SB: port range outside 8220-822F, bridge not started"); trace_line("bridge stopped"); fclose(isa.trace); isa.trace = NULL; }
+                return;
+            }
+        }
+    }
     if (kind == ISA8888_CARD_SB && !isa.sim) {
         uint32_t c58 = 0, c5c = 0, c60 = 0;
         trace_line("SB: reading the IT8888 I/O windows (cfg58, 5C, 60)");
@@ -629,11 +689,14 @@ void ISA8888_AddConfigSection(void) {
                    "Only a channel the card really drives may be used.");
 
     Pstring = secprop->Add_string("ports", Property::Changeable::OnlyAtStart, "");
-    Pstring->Set_help("Guest ports to pass through, hex, e.g. 220-22f,388-38b:8788,1d0-1d2.\n"
+    Pstring->Set_help("Guest ports to pass through, hex, e.g. 220-22f,388-38b:8220.\n"
                       "Each range goes to guest port + alias, or to the real port given after ':'\n"
-                      "(388-38b:8788 sends 388h to real 8788h). Real ports 8380-83FF are reserved\n"
-                      "for the IT8888's own DDMA registers; a range that lands there is refused.\n"
-                      "Empty = the usual ports for the card type (sb: base-base+f,388-38b:8788).");
+                      "(388-38b:8220 sends AdLib 388h-38Bh to real 8220h-8223h, the PicoGUS SB build's\n"
+                      "OPL at its base+0..3). Real ports 8380-83FF are reserved for the IT8888's own\n"
+                      "DDMA registers; a range that lands there is refused. In SB mode every real port\n"
+                      "must be inside the proven window 8220-822F.\n"
+                      "Empty = the usual ports for the card type (gus: base-base+f,base+100-base+107;\n"
+                      "sb: base-base+f, no AdLib: DOSBox-X's own OPL keeps 388h).");
 
     Phex = secprop->Add_hex("alias", Property::Changeable::OnlyAtStart, 0x8000);
     Phex->Set_help("Added to a guest port to get the real port (the high alias window the\n"
@@ -665,6 +728,29 @@ void ISA8888_AddConfigSection(void) {
                    "position says (at most one block; 11520 = one 128-byte block at 11111 Hz). For games that\n"
                    "refill just ahead of the play position, against the emulator being paused.\n"
                    "0 = none (default).");
+    Pint = secprop->Add_int("sb mixer fm", Property::Changeable::OnlyAtStart, -1);
+    Pint->Set_help("sb: write the card's mixer register 26h (FM / OPL volume, high nibble left, low right) once,\n"
+                   "at the game's first SB access, card idle. -1 = leave it (default). 255 = FFh, the loudest.");
+    Pint = secprop->Add_int("sb mixer voice", Property::Changeable::OnlyAtStart, -1);
+    Pint->Set_help("sb: the same for mixer register 04h (voice / digital sound volume). -1 = leave it (default).");
+    Pint = secprop->Add_int("sb opl log", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("sb, AdLib on the card: log the first N OPL data writes of the game (register, value, and\n"
+                   "whether the bridge skipped it as unchanged). 0 = none (default).");
+    Pbool = secprop->Add_bool("sb opl all writes", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("sb, AdLib on the card: send every OPL write as the game makes it. Off (default): skip a data\n"
+                    "write of the value the register already holds (timer and test registers always go) and a register\n"
+                    "select the card already has. A card write while the SB plays can wedge the IT8888 (2026-12-13).");
+    Pbool = secprop->Add_bool("sb opl read after write", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("sb, AdLib on the card: send each OPL write as select, read of base+0 (OPL status), data, read of\n"
+                    "base+0: the pattern that ran 600 000 times during SB DMA with no wedge (2026-12-13). The select is\n"
+                    "then sent with every data write; an unchanged data value still skips the whole pair.");
+    Pbool = secprop->Add_bool("sb read after write during transfer", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("sb: follow every other card write made while the card is in a transfer (the game's DSP and mixer\n"
+                    "writes, the bridge's stop at exit) with a read of base+0, so no two card writes come back to back.");
+    Pbool = secprop->Add_bool("sb opl status from card", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("sb, AdLib on the card (ports with 388-38b:8220): send every 388h status read to the card.\n"
+                    "Off: the first read and reads while the game runs an OPL timer (AdLib detection) go to the card;\n"
+                    "otherwise the bridge answers the card's timers-off status learned from that first read. Doom reads the status ~24 times per register write.");
     Pbool = secprop->Add_bool("sb self ack", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("sb ring: the bridge acknowledges the card's block IRQ (2xEh) as soon as it sees it, and\n"
                     "answers the game's own 2xEh reads during a transfer itself. For a card that waits for\n"
@@ -672,6 +758,9 @@ void ISA8888_AddConfigSection(void) {
     Pbool = secprop->Add_bool("sim ack wait", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("backend=sim: the simulated card holds its next auto-init block until its IRQ is\n"
                     "acknowledged (2xEh read). A model to test, not a measured behaviour.");
+    Pint = secprop->Add_int("sim opl status", Property::Changeable::OnlyAtStart, 6);
+    Pint->Set_help("backend=sim: the OPL status the simulated card answers with no timer running: 6 (06h, the\n"
+                   "OPL2 build, default) or 0 (00h, what the owner's picogus-sb-dbopl3 card answers: OPL3).");
     Pint = secprop->Add_int("sim stall ms", Property::Changeable::OnlyAtStart, 0);
     Pint->Set_help("backend=sim: every 'sim stall every ms' of real time the emulator stops this long\n"
                    "while the simulated card plays on (Windows descheduling DOSBox-X). 0 = off.");
