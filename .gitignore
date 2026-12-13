@@ -29,3 +29,4 @@ DFT_VMDA8/it8888vdma_win10_predosbox/dist/Debug_x64/DartFrogTekTestDriverCert.ce
 dft_pp.png
 dft_pp_small.png
 *.log
+dosbox-x/isa8888-test/trace-*.txt
