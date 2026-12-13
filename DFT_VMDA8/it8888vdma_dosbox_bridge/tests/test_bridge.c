@@ -1754,8 +1754,8 @@ typedef struct ai_guest {
   uint64_t irq_t[64];
 } ai_guest;
 
-/* A game's auto-init loop: at every IRQ acknowledge, then refill the half
-   that just finished. */
+/* A game's auto-init loop: at every IRQ acknowledge, then refill the block
+   that just finished (two halves, or Apogee's 16 blocks of 256). */
 static void ai_run(sim *s, isa8888_bridge *br, ai_guest *g, uint32_t ms) {
   uint32_t k, i;
   for (k = 0; k < ms; ++k) {
@@ -1767,7 +1767,7 @@ static void ai_run(sim *s, isa8888_bridge *br, ai_guest *g, uint32_t ms) {
       for (i = 0; i < g->blk; ++i)
         s->ram[g->phys + g->half * g->blk + i] = g->gen(g->filled + i);
       g->filled += g->blk;
-      g->half ^= 1u;
+      g->half = (g->half + 1u) % (g->ring / g->blk); /* the block that just finished */
       if (g->irqs < 64)
         g->irq_t[g->irqs] = s->now;
       g->irqs++;
@@ -2727,6 +2727,102 @@ static void test_sb_opl_exit_and_mixer(void) {
   free(s);
 }
 
+/* Apogee Sound System on an SB 2.0 (Duke3D, ROTT; from its source as I
+   remember it, 2026-12-13): D1h, 40h A5h (11000 Hz asked, 10989 Hz),
+   48h with 256-byte blocks, 1Ch over a 4096-byte auto-init buffer; its stop
+   is D0h, D3h, then a DSP reset; a sound restart (menu) does it all again,
+   once with a different rate. */
+static uint8_t tone3(uint32_t i) { return (uint8_t)(((i * 29u) ^ (i >> 5)) + 0x11u); }
+
+static void test_sb_apogee(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  ai_guest g;
+  uint32_t i, p0, p1, round;
+  printf("SB session ring: Apogee Sound System pattern (D1, 40 A5, 48 FF 00, 1C; stop D0 D3 reset; restart)\n");
+  make_ring = 1;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8220");
+  s->s_ppm = -932;
+  g_rwlog_n = 0; g_rwlog_on = 1;
+  s->played_cap = 1 << 21;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  for (round = 0; round < 3; ++round) {
+    uint8_t tc = round == 2 ? (uint8_t)(256 - 45) : 0xA5;
+    memset(&g, 0, sizeof(g));
+    g.phys = 0x6A000; g.ring = 4096; g.blk = 256; g.gen = round & 1 ? tone3 : tone; g.filled = g.ring;
+    for (i = 0; i < g.ring; ++i)
+      s->ram[g.phys + i] = g.gen(i);
+    p0 = s->played_n;
+    isa8888_io_write(br, 0x226, 1);
+    isa8888_io_write(br, 0x226, 0);
+    (void)isa8888_io_read(br, 0x22E);
+    (void)isa8888_io_read(br, 0x22A);
+    dsp(br, 0xD1);
+    program_8237(s, g.phys, g.ring, 1);
+    dsp(br, 0x40); dsp(br, tc);
+    dsp(br, 0x48); dsp(br, 0xFF); dsp(br, 0x00);
+    dsp(br, 0x1C);
+    ai_run(s, br, &g, 1500);
+    {
+      /* The stream may start a little off: at a D0h pause the bridge's
+         position trails the card by up to one tick (it sees a card block
+         end at the tick after it), so a restart's first bytes go that much
+         behind where the card is (8-16 bytes here at 1 ms ticks).  Find
+         the offset, then require the stream to follow from there. */
+      uint32_t rate = 1000000u / (256u - tc), lim = rate / 500u + 2u, best = 0xFFFFFFFFu;
+      int32_t off, best_off = 0;
+      for (off = -(int32_t)lim; off <= (int32_t)lim; ++off) {
+        uint32_t from = p0 + T_LAG(rate, 4096) + 64u, e0 = (uint32_t)(64 + off), gl;
+        gl = stream_glitches(s, from, s->played_n, e0, g.gen);
+        if (gl < best) { best = gl; best_off = off; }
+      }
+      p1 = best;
+      CHECK(s->played_n > p0 + 10000 && p1 <= 2 && g.irqs >= 50,
+            "round %u (40h %02X): the game's stream plays (%u bytes off after a start offset of %+d bytes, %u IRQs)",
+            round, tc, p1, (int)best_off, g.irqs);
+      if (round == 0)
+        CHECK(best_off == 0, "round 0 (first start): no start offset (%+d)", (int)best_off);
+      printf("  round %u (40h %02X, %u Hz): start offset %+d bytes, %u bytes off after it, %u IRQs\n",
+             round, tc, rate, (int)best_off, p1, g.irqs);
+    }
+    /* BLASTER_StopPlayback as I remember it: halt, speaker off, reset */
+    dsp(br, 0xD0);
+    ai_run(s, br, &g, 5);
+    dsp(br, 0xD3);
+    isa8888_io_write(br, 0x226, 1);
+    isa8888_io_write(br, 0x226, 0);
+    (void)isa8888_io_read(br, 0x22E);
+    (void)isa8888_io_read(br, 0x22A);
+    settle(s, br);
+    CHECK(s->armed && s->finishes == 0 && s->v_strand == 0, "round %u stop: ring still armed, no finish, nothing left asking", round);
+  }
+  {
+    /* from the arm on (the first 40h), no two card writes back to back:
+       also the guest's D0h, D3h and reset writes between transfers */
+    unsigned k, ww = 0, from = 0, n = g_rwlog_n < (1u << 16) ? g_rwlog_n : (1u << 16);
+    for (k = 0; k + 1 < n; ++k)
+      if (g_rwlog[k] == 0x822C40u) { from = k + 1; break; } /* the arm comes after its time constant byte */
+    for (k = from + 1; k < n; ++k)
+      if (!(g_rwlog[k] & 0x80000000u) && !(g_rwlog[k - 1] & 0x80000000u)) { ww++; if (ww <= 3) printf("  back to back at %u: %08X then %08X\n", k, g_rwlog[k - 1], g_rwlog[k]); }
+    CHECK(from > 0 && ww == 0 && g_rwlog_n < (1u << 16), "no two card writes back to back once the ring is armed (%u in %u accesses)", ww, g_rwlog_n);
+    g_rwlog_on = 0;
+  }
+  isa8888_get_stats(br, &st);
+  CHECK(st.sb_ring_arms == 1 && st.sb_ring_ddma_late == 0 && st.sb_ses_starts == 3 && st.sb_rate_changes == 1 &&
+        st.sb_ses_resets == 5 && st.sb_dsp_cmd_n[0x1C] == 3 && st.sb_dsp_cmd_n[0x40] == 3 && st.sb_dsp_cmd_n[0xD0] == 3 &&
+        st.sb_dsp_cmd_n[0xD1] == 3 && st.sb_dsp_cmd_n[0xD3] == 3 && st.sb_dsp_cmd_n[0x48] == 3 && st.sb_ww_dma == 0,
+        "one arm for three starts (%u arms, %u starts, %u time constant changes, %u resets while armed, %u DDMA late, %u back-to-back)",
+        st.sb_ring_arms, st.sb_ses_starts, st.sb_rate_changes, st.sb_ses_resets, st.sb_ring_ddma_late, st.sb_ww_dma);
+  isa8888_destroy(br);
+  settle(s, NULL);
+  CHECK(s->finishes == 1, "exit: one finish (%u)", s->finishes);
+  ses_invariant(s, "Apogee pattern", 0);
+  free(s->played);
+  make_ring = 0;
+  free(s);
+}
+
 static void test_sb_read_after_write(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br;
@@ -2810,6 +2906,7 @@ int main(void) {
   test_sb_opl();
   test_sb_read_after_write();
   test_sb_opl_exit_and_mixer();
+  test_sb_apogee();
   test_refuse_channel();
   printf("\nSB card writes during DMA over all tests: %u by the bridge on its own, %u by the guest\n", g_bw_dma, g_gw_dma);
   CHECK(g_bw_dma == 0, "no bridge-originated card write while the SB is in DMA (%u seen)", g_bw_dma);

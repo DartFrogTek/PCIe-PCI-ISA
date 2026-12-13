@@ -38,6 +38,7 @@ typedef struct sim_ctx {
   uint8_t last_out;
   uint32_t rate, block, left;
   int playing, autoi, irq, req, hold;
+  int speaker;                 /* DSP 2.01: off at power-on and after a reset; D1h on, D3h off */
   int lastw;                   /* the last card access was a write */
   uint8_t last_smp;      /* the last sample played (held while waiting for an ack) */
   uint64_t last, frac, last_stall;
@@ -147,6 +148,8 @@ static void s_advance(sim_ctx *s) {
     b = s->hbuf[s->pos++];
     s->last_smp = b;
     s->st.played++;
+    if (!s->speaker)
+      s->st.played_muted++;
     wav_put(&s->wp, b, s->rate);
     ideal = s->o.oracle ? s->o.oracle(s->o.octx, s->k) : -1;
     if (ideal >= 0) {
@@ -215,6 +218,8 @@ static void dsp_cmd(sim_ctx *s) {
   case 0x1C: dsp_start(s, s->block, 1); break;
   case 0x91: dsp_start(s, s->block, 0); break;
   case 0x90: dsp_start(s, s->block, 1); break;
+  case 0xD1: s->speaker = 1; s->st.speaker_ons++; break;
+  case 0xD3: s->speaker = 0; s->st.speaker_offs++; break;
   case 0xD0: s->playing = 0; break;
   case 0xD4: if (s->left) { s->playing = 1; s->req = 1; s->last = s_now(s); } break;
   case 0xDA: s->autoi = 0; break;
@@ -323,6 +328,7 @@ static int s_port_write(void *c, uint16_t port, uint8_t v) {
       s->in_reset = 0;
       s->st.resets++;
       s->playing = 0; /* a raised request stays (served by a live channel) */
+      s->speaker = 0; /* PicoGUS DSP_Reset_EventHandler: speaker_on = (major >= 4) */
       s->autoi = 0;
       s->left = 0;
       s->cmd_open = 0;
@@ -388,7 +394,9 @@ static int s_finish(void *c, int *gone) {
   *gone = 0;
   if (s->stopped)
     return -1;
-  s_advance(s);
+  s_advance(s); /* serves a request left raised by D0h/reset while the channel is live */
+  if (s->playing || s->req)
+    s->st.finish_asking++;
   s->armed = 0;
   s->ring = 0;
   return 0;

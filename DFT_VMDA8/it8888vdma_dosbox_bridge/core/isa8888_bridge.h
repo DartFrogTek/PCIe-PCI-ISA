@@ -175,6 +175,7 @@ typedef struct isa8888_config {
   /* sb opl log (2026-12-13, Doom music silent on the card): log the first N
      guest OPL data writes (bank, register, value, sent or skipped). 0: none. */
   uint32_t sb_opl_log;
+  uint32_t sb_dsp_log;   /* log the guest's first N DSP commands and resets, with the ring's state */
   /* sb mixer fm / sb mixer voice (2026-12-13: Doom's AdLib music on the card
      was far below its sound effects): written once to the card's mixer
      (26h FM, 04h voice) at the game's first SB access, while the card is
@@ -342,6 +343,9 @@ typedef struct isa8888_stats {
   uint32_t sb_mixer_skipped;     /* mixer polls not made: the card's index was not 82h during DMA */
   uint32_t sb_ring_ddma_late; /* DDMA calls after the session arm other than the exit finish (must stay 0) */
   uint32_t sb_ses_starts;  /* session ring: guest transfers started */
+  uint32_t sb_ses_resets;  /* guest DSP resets while the session ring was armed */
+  uint32_t sb_rate_changes; /* guest 40h with a time constant different from its previous one */
+  uint32_t sb_dsp_cmd_n[256]; /* guest DSP commands by first byte (arguments not counted) */
   uint32_t slow_stops;    /* slow card access: bridge stopped with no reset and no finish */
   uint32_t sb_holds;      /* card's channel kept live on silence (guest masked) */
   uint32_t sb_card_stops; /* bridge's own DSP reset before a finish (exit, slow stop) */

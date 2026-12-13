@@ -221,6 +221,34 @@ default.
 - sim `-OplStatus 0` makes the sim card answer status 00h like the
   dbopl3 card.
 
+### Duke Nukem 3D and Rise of the Triad (SB 2.0 + AdLib on the card, 2026-12-13)
+
+- Commands:
+  - `.\dev_sb.ps1 -Game duke3d`
+  - `.\dev_sb.ps1 -Game rott`
+  - `sim\simrun.ps1 -Game duke3d|rott` (simulator)
+- Same bridge options as Doom `-CardOpl`.
+- `sb_games.ps1` writes the game's sound config and puts the old one back
+  after the run:
+  - Duke3D: `DUKE3D.CFG`, FXDevice 0, MusicDevice 3, BlasterType 3,
+    11000 Hz mono 8-bit.
+  - ROTT: `SOUND.ROT`, FXMode 2, MusicMode 10.
+- Static review and unit test: `SB_STEP_TEST_REVIEW.md` section 37.
+- PROVEN on the card (boot 06:07:41, runs 10:10:08 and 10:11:56; section 38a):
+  music and sound effects in both games, 99% speed, 0 back-to-back card writes,
+  all IRQs from the card, clean exit ("card idle: read, finish").
+- Speaker: on the PicoGUS in SB 2.0 mode, the sound only plays while the
+  speaker is on. D1h turns it on; D3h and a DSP reset turn it off. Both games
+  send their one D1h after their last reset, right before 1Ch. The simulator's
+  exit line "N bytes played with the speaker OFF" must be 0. Sequences and
+  the `it8888ctl sb-step-test 7 mode=autoinit apogee=start|stop|restart`
+  stages: section 38.
+- Levels still open: the music is low and the effects far too loud (worse than
+  Doom). Calibrate with measured levels once the audio cable is here.
+- Quit the game, then close DOSBox-X. Never kill DOSBox-X during a card run:
+  the bridge's exit (stop the card, finish the channel, key off the OPL) would
+  not run.
+
 ## Safety rules it enforces
 
 These come straight from `DDMA_PROVEN_2026-12-01.md`; the tests check them.

@@ -153,7 +153,13 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     break;
   case IOCTL_IT8888_DDMA_FINISH: {
     int gone = 0;
+    isa8888_sim_stats st0, st1;
+    isa8888_sim_get_stats(&g_be, &st0);
     g_be.ddma_finish(g_be.ctx, &gone);
+    isa8888_sim_get_stats(&g_be, &st1);
+    fprintf(stderr, "it8888ctl_fake: DDMA_FINISH: %s\n", st1.finish_asking != st0.finish_asking
+            ? "the card was STILL ASKING (playing, or a request raised by D0h/reset not yet served): a stranded DREQ on the real card"
+            : "the card was not asking (any request left by D0h/reset was served by the live channel first)");
     if (out && outb >= sizeof(IT8888_DDMA_FINISH_RESULT)) {
       IT8888_DDMA_FINISH_RESULT *f = (IT8888_DDMA_FINISH_RESULT *)out;
       f->WasArmed = 1; f->Channel = 1; f->Base = 0x8390; f->CfgCmdStatus = fk_cfg(0x04);

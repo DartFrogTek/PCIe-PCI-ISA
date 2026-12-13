@@ -56,6 +56,13 @@ typedef struct isa8888_sim_stats {
   uint32_t opl_max_per_10ms;   /* most data writes in one 10 ms slice */
   uint32_t writes_playing;     /* card writes while the card played (asking for DMA) */
   uint32_t ww_playing;         /* ... of them right after another card write, no read between (the wedge pattern) */
+  uint32_t finish_asking;      /* DDMA finishes while the card was still asking (playing, or a request left raised by D0h/reset):
+                                  on the real card a stranded DREQ */
+  /* Speaker (2026-12-13, PicoGUS v4.1.1 sbdsp.cpp for DSP < 4.00: D1h on,
+     D3h off, a DSP reset turns it off, 1Ch/14h do not touch it; with it off
+     the card outputs 0 (sbdsp_sample_stereo)). */
+  uint64_t played_muted;       /* bytes played with the speaker off: silent on the card */
+  uint32_t speaker_ons, speaker_offs;
 } isa8888_sim_stats;
 
 int isa8888_sim_open(isa8888_backend *be, const isa8888_sim_opts *o);

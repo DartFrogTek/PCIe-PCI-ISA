@@ -174,7 +174,9 @@ struct isa8888_bridge {
   int16_t opl_csel[2];     /* AdLib: the register selected on the card (-1 unknown) */
   uint8_t opl_sh[2][256];  /* AdLib: the value each register holds on the card */
   uint32_t opl_log_n;      /* AdLib: guest data writes logged ("sb opl log") */
+  uint32_t dsp_log_n;      /* DSP commands and resets logged ("sb dsp log") */
   uint8_t sb_mixinit_done; /* "sb mixer fm/voice" written */
+  uint16_t sb_tc_prev;     /* the guest's previous 40h time constant + 1; 0: none yet */
   uint8_t opl_shk[2][32];  /* ... known (bit per register) */
   uint8_t sb_reply_wait;   /* sb_self_ack: a DSP command that replies was sent; cleared at a 2xAh read */
   uint8_t in_card_stop;    /* sb_card_stop running (no recursion from io_time) */
@@ -455,10 +457,14 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   if (rc == 0)
     br->stats.port_writes++;
   /* read after write (2026-12-13): the tested protection, a read of base+0
-     (real 8220h, OPL status) right after the write */
+     (real 8220h, OPL status) right after the write.  Since 2026-12-13 14:30
+     for every card write while the session ring is armed, not only while
+     the card is in a transfer: the Apogee games (Duke3D, ROTT) send D0h,
+     D3h and DSP resets with the ring live, after a D0h (paused) and between
+     transfers, and the tool's apogee= stages test exactly that pattern. */
   if (br->cfg.card == ISA8888_CARD_SB && !br->in_protect && !br->dead &&
       ((guest_port >= 0x388u && guest_port <= 0x38Bu && br->cfg.sb_opl_read_after_write) ||
-       (xfer && br->cfg.sb_read_after_write_dma))) {
+       ((xfer || br->ses.on) && br->cfg.sb_read_after_write_dma))) {
     int g = br->guest_io;
     br->in_protect = 1;
     br->guest_io = 0;
@@ -2664,11 +2670,25 @@ static uint32_t sb_tc_to_rate(uint8_t tc) { return 1000000u / (256u - tc); }
 
 /* Called with a complete DSP command, before its last byte reaches the card,
    so the DDMA channel is armed before the card raises DREQ. */
+static const char *ses_state(const isa8888_bridge *br) {
+  const sb_ses *z = &br->ses;
+  return !z->on ? "ring not armed" : !z->xfer ? "ring armed, card idle" : z->paused ? "ring armed, transfer paused" : "ring armed, card in a transfer";
+}
+
 static void sb_exec(isa8888_bridge *br) {
   const uint8_t *a = br->dsp_args;
   uint8_t c = br->dsp_cmd;
   uint32_t len16 = ((uint32_t)a[0] | ((uint32_t)a[1] << 8)) + 1u;
   uint32_t rate = br->sb_tc_rate;
+
+  if (br->dsp_log_n < br->cfg.sb_dsp_log) {
+    char args[16] = "";
+    unsigned k;
+    for (k = 0; k < br->dsp_need && k < 3; ++k)
+      snprintf(args + strlen(args), sizeof(args) - strlen(args), " %02X", a[k]);
+    br->dsp_log_n++;
+    logf_(br, ISA8888_LOG_INFO, "SB DSP %u: %02Xh%s (%s)", br->dsp_log_n, c, args, ses_state(br));
+  }
 
   if (c >= 0xB0 && c <= 0xBF) {
     warn_once(br, WARN_SB_16BIT,
@@ -2688,6 +2708,9 @@ static void sb_exec(isa8888_bridge *br) {
   }
   switch (c) {
   case 0x40:
+    if (br->sb_tc_prev && br->sb_tc_prev != (uint16_t)(a[0] + 1u))
+      br->stats.sb_rate_changes++;
+    br->sb_tc_prev = (uint16_t)(a[0] + 1u);
     br->sb_tc_rate = sb_tc_to_rate(a[0]);
     if (ses_mode(br)) {
       if (!br->ses.on)
@@ -2767,10 +2790,16 @@ static void sb_exec(isa8888_bridge *br) {
 }
 
 static void sb_dsp_reset(isa8888_bridge *br) {
+  if (br->dsp_log_n < br->cfg.sb_dsp_log) {
+    br->dsp_log_n++;
+    logf_(br, ISA8888_LOG_INFO, "SB DSP %u: reset (226h 1 then 0; %s)", br->dsp_log_n, ses_state(br));
+  }
   /* The guest's reset 1 reached the card while the channel was live: give
      that channel time to serve the card's last request (rule 5). */
   if (br->run.active && br->armed && br->t_reset_hi && !br->ses.on)
     sb_wait_until(br, br->t_reset_hi + SB_DRQ_SETTLE_US);
+  if (br->ses.on)
+    br->stats.sb_ses_resets++;
   ses_reset(br); /* (vi): the ring stays armed */
   sb_stop(br);
   br->dsp_in_cmd = 0;
@@ -2897,6 +2926,7 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   } else if (off == SB_WRITE && !br->dsp_highspeed) {
     if (!br->dsp_in_cmd) {
       br->dsp_cmd = val;
+      br->stats.sb_dsp_cmd_n[val]++;
       br->sb_reply_wait = (uint8_t)dsp_replies(val);
       br->dsp_need = dsp_arg_count(val);
       br->dsp_have = 0;

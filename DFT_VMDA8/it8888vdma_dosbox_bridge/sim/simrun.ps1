@@ -1,6 +1,9 @@
 param([Parameter(Mandatory)][string]$Name, [int]$Seconds = 60, [int[]]$Shots = @(),
       [string]$DoomArgs = "", [int]$LagUs = 0, [switch]$Baseline, [switch]$AckWait, [switch]$SelfAck,
-      [int]$StallMs = 0, [int]$StallEvery = 2000, [switch]$Music, [switch]$OplAllWrites, [int]$OplStatus = 6, [int]$OplLog = 0)
+      [int]$StallMs = 0, [int]$StallEvery = 2000, [switch]$Music, [switch]$OplAllWrites, [int]$OplStatus = 6, [int]$OplLog = 0,
+      [ValidateSet("doom", "duke3d", "rott")][string]$Game = "doom", [string]$Cycles = "30000", [int]$DspLog = 0)
+# -Game duke3d / rott: that Apogee game instead of Doom, SB 2.0 effects + AdLib music on the sim
+#         card (as -Music); configs written by ..\sb_games.ps1 and put back after the run
 # -Music: Doom music on AdLib (snd_musicdevice 2), guest 388h-38Bh to the sim card's OPL at 8220h
 #         (the PicoGUS SB build's OPL alias at base+0..3); config DOOMSBM.CFG written from DEFAULT.ORG
 # -Baseline: DOSBox-X's own emulated SB 2.0 at 220h, [isa8888] off (speed reference)
@@ -23,9 +26,10 @@ $out = Join-Path $S "runs\run-$Name"
 New-Item -ItemType Directory -Force $out | Out-Null
 $conf = Join-Path $out "sim.conf"
 $sbtype = "none"; $sbbase = "2a0"; $isaon = "true"
+if ($Game -ne "doom") { $Music = [switch]$true; $sbGame = $null }
 $ports = if ($Music) { "220-22f,388-38b:8220" } else { "220-22f" }
 $cfgName = "doomsb.cfg"
-if ($Music) {
+if ($Music -and $Game -eq "doom") {
   $doomDir = "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\doom"
   $cfgName = "DOOMSBM.CFG"
   (Get-Content (Join-Path $doomDir "DEFAULT.ORG")) `
@@ -35,7 +39,17 @@ if ($Music) {
 }
 $aw = if ($AckWait) { "true" } else { "false" }; $sa = if ($SelfAck) { "true" } else { "false" }
 if ($Baseline) { $sbtype = "sb2"; $sbbase = "220"; $isaon = "false" }
+$run = "doom -config $cfgName $DoomArgs"
+if ($Game -ne "doom") {
+  . (Join-Path $S "..\sb_games.ps1")
+  $sbGame = Set-SbGameConfig -Game $Game -Tests "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test"
+  "wrote $($sbGame.What)"
+  $run = $sbGame.Commands -join "`r`n"
+}
+$cyc = if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles }
 @"
+[dosbox]
+quit warning=false
 [sdl]
 output=direct3d
 [mixer]
@@ -45,7 +59,7 @@ logfile=$out\dbx.log
 [cpu]
 core=dynamic
 cputype=pentium
-cycles=fixed 30000
+cycles=$cyc
 [gus]
 gus=false
 [sblaster]
@@ -70,13 +84,14 @@ sim stall every ms=$StallEvery
 sb opl all writes=$(if ($OplAllWrites) { 'true' } else { 'false' })
 sim opl status=$OplStatus
 sb opl log=$OplLog
+sb dsp log=$DspLog
 sim wav=$out\sim
 trace file=$out\trace.txt
 [autoexec]
 mount c "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test\doom"
 c:
 set BLASTER=A220 I5 D1 T3
-doom -config $cfgName $DoomArgs
+$run
 exit
 "@ | Set-Content -Encoding ascii $conf
 Add-Type -ReferencedAssemblies System.Drawing @"
@@ -105,5 +120,16 @@ foreach ($s in $Shots) {
   "t=$s " + [PW2]::Shot($p.MainWindowHandle, "$out\shot-$s.png")
 }
 while (((Get-Date) - $t0).TotalSeconds -lt $Seconds -and -not $p.HasExited) { Start-Sleep -Milliseconds 500; $p.Refresh() }
-if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep 15; $p.Refresh(); if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+# Close the window like a person would (quit warning=false above: no "a program is still
+# running" dialog, which made the 13:56 runs end in the kill with no exit report), then
+# wait up to 60 s for DOSBox-X to write its exit report.  Kill only as a last resort.
+if (-not $p.HasExited) {
+  $p.CloseMainWindow() | Out-Null
+  $tc = Get-Date
+  while (-not $p.HasExited -and ((Get-Date) - $tc).TotalSeconds -lt 60) { Start-Sleep -Milliseconds 500; $p.Refresh() }
+  if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; "FORCE-KILLED after 60 s: DOSBox-X did not close, so there is no exit report (the sim WAVs still compare)" }
+  else { "closed the window at the time limit; DOSBox-X exited by itself" }
+} else { "DOSBox-X exited by itself (the game quit)" }
 "done after $([int]((Get-Date) - $t0).TotalSeconds) s"
+if ($Game -ne "doom") { Restore-SbGameConfig $sbGame }
+if (Test-Path "$out\dbx.log") { Select-String "$out\dbx.log" -Pattern '^ISA8888: (SB|AdLib|port access|\d+ port reads|SIM card speaker)' | Where-Object { $_.Line -notmatch $(if ($DspLog -gt 0) { '^ISA8888: SB OPL [0-9]' } else { '^ISA8888: SB (OPL|DSP) [0-9]' }) } | ForEach-Object { $_.Line } }

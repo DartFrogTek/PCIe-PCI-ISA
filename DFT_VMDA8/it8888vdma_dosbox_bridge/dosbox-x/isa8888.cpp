@@ -338,6 +338,29 @@ static void isa8888_stop(void) {
                     st.sb_opl_keyons ? (double)st.sb_opl_keyon_tl_sum / (double)st.sb_opl_keyons : 0.0,
                     (unsigned)st.sb_opl_bank2, st.sb_opl_reg105 ? "last written " : "never written",
                     st.sb_opl_reg105 ? (st.sb_opl_reg105 - 1u ? "01h (on)" : "00h (off)") : "");
+        if (isa.cfg.card == ISA8888_CARD_SB) {
+            /* every DSP command the game sent, by value; "?" = one the bridge neither acts on nor knows to be harmless */
+            static const uint8_t known[] = {0x04,0x0E,0x0F,0x10,0x14,0x16,0x17,0x1C,0x1F,0x20,0x24,0x2C,0x40,0x41,0x42,0x48,
+                                            0x74,0x75,0x76,0x77,0x7D,0x7F,0x80,0x90,0x91,0x98,0x99,0xD0,0xD1,0xD3,0xD4,0xD5,0xD6,
+                                            0xD8,0xD9,0xDA,0xE0,0xE1,0xE2,0xE3,0xE4,0xE8,0xF2,0xF3,0xF8};
+            std::string list;
+            unsigned unk = 0, total = 0;
+            for (unsigned c = 0; c < 256; ++c) {
+                bool k = (c >= 0xB0 && c <= 0xCF);
+                char b[32];
+                if (!st.sb_dsp_cmd_n[c]) continue;
+                for (size_t i = 0; i < sizeof(known) && !k; ++i) k = known[i] == c;
+                if (!k) unk++;
+                total += st.sb_dsp_cmd_n[c];
+                snprintf(b, sizeof(b), "%s%02Xh x%u%s", list.empty() ? "" : ", ", c, (unsigned)st.sb_dsp_cmd_n[c], k ? "" : " ?");
+                list += b;
+            }
+            if (total)
+                LOG_MSG("ISA8888: SB DSP commands from the game: %s; %u unknown to the bridge (marked ?)", list.c_str(), unk);
+            if (st.sb_ring_arms)
+                LOG_MSG("ISA8888: SB session: %u transfers started, %u time constant changes (no re-arm), %u DSP resets by the game while the ring was armed",
+                        (unsigned)st.sb_ses_starts, (unsigned)st.sb_rate_changes, (unsigned)st.sb_ses_resets);
+        }
         if (st.sb_irq_card)
             LOG_MSG("ISA8888: SB card IRQs against the bridge's clock: estimate minus block end %+d to %+d bytes; %u seen after a stall or a held poll (position kept from the clock), "
                     "%u block ends found merged into one card IRQ (each one, the game got its own IRQ)",
@@ -395,6 +418,9 @@ static void isa8888_stop(void) {
                     "data writes came in %u 1 ms slices, at most %u in one 1 ms slice, at most %u in one 10 ms slice",
                     (unsigned)ss.opl_addr_writes, (unsigned)ss.opl_data_writes, (unsigned)ss.opl_timer_writes, (unsigned)ss.opl_status_reads,
                     (unsigned)ss.opl_ticks, (unsigned)ss.opl_max_per_tick, (unsigned)ss.opl_max_per_10ms);
+        LOG_MSG("ISA8888: SIM card speaker (SB 2.0 rule: D1h on, D3h and DSP reset off): %u D1h, %u D3h; %llu of %llu bytes played with the speaker OFF%s",
+                (unsigned)ss.speaker_ons, (unsigned)ss.speaker_offs, (unsigned long long)ss.played_muted, (unsigned long long)ss.played,
+                ss.played_muted ? " (silent on the PicoGUS)" : "");
         LOG_MSG("ISA8888: SIM card: %u card writes while it played, %u of them right after another card write with no read between (the wedge pattern)",
                 (unsigned)ss.writes_playing, (unsigned)ss.ww_playing);
         if (isa.pe_n)
@@ -447,6 +473,7 @@ static void isa8888_start(Section *sec) {
     isa.cfg.sb_opl_card_status = section->Get_bool("sb opl status from card") ? 1 : 0;
     isa.cfg.sb_opl_all_writes = section->Get_bool("sb opl all writes") ? 1 : 0;
     isa.cfg.sb_opl_log = (uint32_t)section->Get_int("sb opl log");
+    isa.cfg.sb_dsp_log = (uint32_t)section->Get_int("sb dsp log");
     {
         int fm = section->Get_int("sb mixer fm"), vo = section->Get_int("sb mixer voice");
         isa.cfg.sb_mixer_fm = (fm < 0 || fm > 255) ? 0u : (uint32_t)fm + 1u;
@@ -733,6 +760,8 @@ void ISA8888_AddConfigSection(void) {
                    "at the game's first SB access, card idle. -1 = leave it (default). 255 = FFh, the loudest.");
     Pint = secprop->Add_int("sb mixer voice", Property::Changeable::OnlyAtStart, -1);
     Pint->Set_help("sb: the same for mixer register 04h (voice / digital sound volume). -1 = leave it (default).");
+    Pint = secprop->Add_int("sb dsp log", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("Card sb: log the game's first N DSP commands (with arguments) and DSP resets, with the session ring's state (0 = none).");
     Pint = secprop->Add_int("sb opl log", Property::Changeable::OnlyAtStart, 0);
     Pint->Set_help("sb, AdLib on the card: log the first N OPL data writes of the game (register, value, and\n"
                    "whether the bridge skipped it as unchanged). 0 = none (default).");

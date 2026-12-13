@@ -3093,3 +3093,140 @@ boot.
   voice AAh.
 - `dev_sb.ps1 -DoomArgs "..."` adds Doom arguments, e.g. `-playdemo demo2`
   or `-warp 1 1`.
+
+## 37. Duke Nukem 3D and Rise of the Triad on SB 2.0 with AdLib music on the card: static review (code only, 2026-12-13)
+
+Both games use the Apogee Sound System (ROTT an older version). Its
+behaviour below is from memory of its released source. It is labelled
+**(guess)** where it matters, and the simulator run is the evidence.
+
+**Launchers**
+- `dev_sb.ps1 -Game duke3d|rott` and `sim\simrun.ps1 -Game duke3d|rott`
+  turn on AdLib on the card automatically: guest 388h-38Bh go to real
+  8220h-8223h. Both run with the same bridge options as Doom `-CardOpl`.
+- `sb_games.ps1` writes the game configs:
+  - **Duke3D** (`DUKE3D.CFG`): FXDevice 0 (Sound Blaster), MusicDevice 3
+    (AdLib), BlasterType 3 (SB 2.0), 220h IRQ 5 DMA 1, mono, 8-bit,
+    MixRate 11000, 8 voices.
+  - **ROTT** (`SOUND.ROT`, from `SOUND.GUS`): FXMode 2 (Sound Blaster),
+    MusicMode 10 (AdLib), mono, 8-bit, 8 voices. The card comes from
+    `BLASTER=A220 I5 D1 T3`.
+  - Copies are kept as `DUKE3D.SB` and `SOUND.SB`. The file as it was is
+    put back after the run. Checked on scratch copies: put back
+    byte-identical. The GUS setups are untouched.
+
+**What the games do on an SB 2.0, and what the bridge does**
+
+| Game does **(guess)** | Bridge today |
+|---|---|
+| Detection: DSP reset (226h 1/0, poll 22Eh, read 22Ah = AAh), E1h version | Passed to the card. The card is idle, before the arm (as Doom) |
+| D1h speaker on; D3h off at stop | Passed to the card; counted |
+| 40h A5h for 11000 Hz (10989 Hz), not Doom's A6h | Any time constant arms the ring once; a later 40h changes only the clock rate (rule iv) |
+| 48h FF 00 (256-byte blocks), then 1Ch auto-init over a 4096-byte buffer (16 blocks) | Block size from 48h, auto-init feed. Unit test: 64 IRQs in 1.5 s, stream exact |
+| High speed 90h/91h only above about 22 kHz | Not used at 11000. Handled (DSP parsing stops until a reset, like the card) but never run on the card |
+| Stop = D0h, D3h, DSP reset (no DAh) | D0h freezes the clock (+1 byte: the request the live ring serves); the reset keeps the ring armed and silences around the position (rule vi) |
+| Sound restart from the menu: stop, then reset, E1h, D1h, 40h, 48h, 1Ch again, maybe at a new rate | New transfer on the same ring, **no re-arm**. Unit test: 3 starts, 1 arm, 1 finish, 0 DDMA calls mid-session |
+| 8237 programmed once per start (auto-init, 4096 bytes) | The 8237 state is read at each start; a mask feeds silence |
+| Playback runs from FX_Init to FX_Shutdown; menus keep it going (it mixes silence) | One long transfer, like Doom |
+| No mixer use (SB 2.0) | The bridge's own 26h/04h writes, once, before the arm |
+| OPL: select, about 6 reads of 388h, data, about 35 reads of 388h | Reads answered by the bridge (timers off); the bridge's own read follows every card write |
+| OPL2 only with AdLib; maybe a timer detect at start | Status reads go to the card while a timer runs |
+
+**Against the proven rules**
+
+| Rule | Status |
+|---|---|
+| No card write during a transfer without a read after it | Same code path for every SB and OPL write as Doom |
+| No config or DDMA access during play | One arm at the first 40h; restarts reuse the ring |
+| One arm, one finish | Unit-tested |
+| No access between the block end and the finish | Exit after the game's own stop: card idle, read, finish. Window closed mid-game: DAh and wait for the block IRQ (Doom's path) |
+
+**New compared with Doom, not yet run on the card**
+- D0h + DSP reset while the ring is armed and the card was playing. The
+  live ring serves the request a D0h leaves (PicoGUS source, read, not
+  measured).
+- A second 1Ch on the same armed ring.
+- Time constant A5h.
+- 256-byte blocks.
+
+**Found by the new unit test:**
+- After a D0h stop, the bridge's position trails the card by up to one
+  tick: it sees a card block end only at the next 1 ms tick.
+- So a restarted stream starts 8-16 bytes off (about 1 ms) and stays
+  shifted for that transfer.
+- No safety effect. At most the first ms of a restarted sound is lost.
+  Left as it is.
+
+**Exit report additions:**
+- `SB DSP commands from the game: 40h xN, ...`: every command by its first
+  byte, with `?` marking any the bridge does not know.
+- `SB session: N transfers started, N time constant changes (no re-arm), N
+  DSP resets by the game while the ring was armed`.
+- `simrun.ps1` prints the ISA8888 summary lines at the end.
+
+**Checks run:**
+- Unit tests: all passed. New test: `test_sb_apogee`.
+- Builds: normal DOSBox-X 08:16:51; SimOnly 08:17:16, which passes
+  simrun's checks.
+
+**Simulator results (2026-12-13, run by the person)**
+
+The rott-sb3 and duke-sb3 runs ran with the ROTT SB keys and simrun's
+clean close; each game was quit from its own menu.
+
+| Run | Bytes compared | Wrong | Back-to-back | Arms / transfers | DSP commands | Exit |
+|---|---|---|---|---|---|---|
+| ROTT 76 s | 795,945 | 0 | 0 | 1 / 1 | 1Ch, 40h x3 (D2h then A5h), 48h, D0h x3, D1h, D3h x3, E1h x2; 0 unknown | card idle: read, finish |
+| Duke 58 s | 499,727 | 0 | 0 | 1 / 1 | 1Ch, 40h x4, 48h, D0h x5, D1h, D3h x5, E1h x3; 0 unknown | card idle: read, finish |
+
+- Both games arm at an init time constant, 40h D2h, then play at A5h.
+- D0h/D3h/reset come in groups during init, and once at quit.
+- Turning sound effects off and on in the menu did not start a second
+  transfer: both runs logged only transfer 1.
+- The earlier killed runs (rott-sb2, duke-sb2, 300 s) compared clean from
+  their WAVs: 3,264,468 and 3,162,068 bytes, 0 wrong. The first Duke run:
+  2,522,493 bytes, 0 wrong.
+- OPL peaks: 66 data writes in 1 ms and 139 in 10 ms.
+
+## 38. Apogee sequences on the card, and the tool stages that reproduce them (2026-12-13)
+
+What the card sees from Duke3D / ROTT through the bridge. Counts are from the sim runs. Order inside the init groups is a guess from the Apogee Sound System; the next sim with `-DspLog 60` prints it exactly.
+
+| Phase | Card traffic | Ring | Card asking? |
+|---|---|---|---|
+| (a) startup | DSP reset, E1h (2 reads), D1h, 40h D2 | armed after 40h D2 (ROTT: 1617.8 ms emu) | no |
+| (a) init | 2x (D0h, D3h, DSP reset, E1h) | armed, live | no |
+| (b) start | 40h A5, 48h FF 00, 1Ch (ROTT: 1678.3 ms emu) | no re-arm, clock only | yes, from 1Ch |
+| (c) quit | D0h, D3h, DSP reset (8226 = 01 / 00, AAh) | armed, live | one raised DREQ after D0h, served by the live ring |
+| bridge exit | card idle: read 022C, gate, FINISH | finished | no |
+
+Is the "card idle" judgement at exit safe? PicoGUS v4.1.1 keeps a raised DREQ across D0h and a DSP reset until one more DACK. The ring stays armed and unmasked from D0h to the exit, so that DACK comes within microseconds. The FINISH comes much later: the game has to exit to DOS and DOSBox-X has to close (a guess: hundreds of ms at least; in a dev_sb run, until the person closes the window). The fake now reports, at every DDMA_FINISH, whether the card was still asking. It says "not asking" for all apogee stages, and "STILL ASKING" for the injected-slow stop path (that path is expected to strand a request).
+
+Bridge change: with the ring armed, every card write is now followed by a read of base+0, also when the card is idle or paused. Before this change, that happened only during a transfer. So the D0h/D3h/reset writes of (a) and (c) now follow the tested pattern. The unit test checks it: 0 back-to-back writes from the arm on.
+
+Tool: `sb-step-test 7 mode=autoinit apogee=start|stop|restart [apowait=300] [seconds=10] [opl=400 oplread=2]`
+- start: (a), (b), 10 s with the session polling (256-byte blocks, 10989 Hz), DAh stop.
+- stop: (a), (b), 10 s, (c) with the card asking, apowait ms off the bus, mixer 82h / 822C / 822E states, a read of 822C, gate, FINISH.
+- restart: the stop up to the states, then 40h A5, 48h, 1Ch on the same ring for 5 s, DAh stop.
+- From the arm on: a read of 8220 after every DSP, reset and mixer write. The log counts back-to-back writes (expected 0) and writes while the card was asking (start 1, stop 4, restart 5).
+
+Fake dry-runs (seconds=3), all rc 0 and "no freeze": start, stop, restart, and stop with opl=400 oplread=2 (2420 writes while armed, 0 back to back). One more dry-run injected a slow access: it hit the stop path, rc 1.
+
+### 38a. First card runs: Duke3D and ROTT through the bridge (dev_sb.ps1 -Game, 10:10:08 and 10:11:56)
+
+Both games played music (the card's OPL) and sound effects (SB DMA) on the PicoGUS.
+
+| | Duke3D | ROTT |
+|---|---|---|
+| Length, speed | 92.5 s emulated, 99% | 62.6 s emulated, 99% |
+| Ring | armed once at 40h D2, 1 transfer (1Ch), no re-arm | same |
+| Guest IRQs from the card | 3191 | 2535 (+5 timed: 5 block ends merged into one card IRQ; the game still got each one) |
+| Card writes during the transfer | 57,253 (the game's; 0 by the bridge) | 22,033 (0 by the bridge) |
+| Back-to-back card writes | 0 | 0 |
+| Estimate minus block end | -19 to +19 bytes | -32 to +62 bytes |
+| DSP commands | as in the sim (1Ch x1, 40h x4, D0h x5, D1h x1, D3h x5, E1h x3) | as in the sim (1Ch x1, 40h x3, D0h x3, D1h x1, D3h x3, E1h x2) |
+| Exit | card idle: read 022C, finish; no freeze | same |
+
+Levels, for later (with the audio cable and the level tool): in both games the music is low and the sound effects much too loud. This was with mixer FM = FFh and voice = AAh, the Doom defaults. It is the same kind of problem as Doom's, but stronger. A guess: the Apogee games mix 8 voices at full scale into 8-bit samples, so the voice level they need is lower than Doom's. Measure it before changing any default.
+
+No "SB OPL exit: key off" line in either run: the games keyed their notes off themselves. `sb_opl_silence` runs in `isa8888_destroy` on every exit path, after the ring stops, the card-idle path included. It prints only when the bridge's register shadow still shows a channel keyed on (B0h-B8h bit 5, or the BDh drum bits), and it is skipped only if the bridge is dead or never wrote the OPL. Neither was the case here. Never kill DOSBox-X during a card run: then none of this exit code runs.

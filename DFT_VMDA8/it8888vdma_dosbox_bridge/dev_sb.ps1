@@ -8,6 +8,10 @@
 #                                #   (the SB build decodes OPL at its base+0..3, inside the proven SB
 #                                #   window; no new IT8888 window).  Doom snd_musicdevice 2 (AdLib).
 #                                #   UNPROVEN: run sb-step-test 8, 9, 10 and 7 session=1 opl= first.
+#   .\dev_sb.ps1 -Game duke3d   # Duke Nukem 3D shareware instead of Doom: SB 2.0 effects + AdLib
+#   .\dev_sb.ps1 -Game rott     #   music on the card (as -CardOpl); Rise of the Triad shareware.
+#                                #   Game configs written by sb_games.ps1 (and put back after).
+#                                #   UNPROVEN: run sim\simrun.ps1 -Game first.
 #   .\dev_sb.ps1 -Segments       # the older segments (sb ring=false) instead of the session ring
 #   .\dev_sb.ps1 -TimeIrq        # session ring with guest IRQs from the host clock only
 #                                #   (sb irq from card=false; default: the card's block IRQ)
@@ -36,6 +40,7 @@
 # auto-init and high-speed DMA (up to ~44 kHz), no SB Pro stereo and no SB Pro
 # mixer: choose "Sound Blaster" (not Pro/16) in a game's setup.
 param(
+    [ValidateSet("doom", "duke3d", "rott")][string]$Game = "doom",
     [string]$Cycles = "30000",
     [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
     [switch]$CardOpl,       # music on the card's OPL: isa8888 ports=220-22f,388-38b:8220, DOSBox-X OPL off
@@ -44,7 +49,8 @@ param(
     [int]$SfxVol = 8,       # Doom sfx_volume 0-15
     [int]$MixerFm = -1,     # -CardOpl: card mixer 26h (FM volume) written once at start, card idle; -1 leave, 255 = FFh loudest
     [int]$MixerVoice = -1,  # card mixer 04h (voice volume) the same way; -1 leave
-    [int]$OplLog = 0,       # -CardOpl: log the game's first N OPL writes to isa8888.log (slows startup; 0 = none)
+    [int]$OplLog = 0,
+    [int]$DspLog = 0,       # log the game's first N DSP commands and resets (isa8888 sb dsp log; each line about 3 ms, so keep it small)       # -CardOpl: log the game's first N OPL writes to isa8888.log (slows startup; 0 = none)
     [string]$DoomArgs = "",  # extra Doom arguments, e.g. "-playdemo demo2" or "-warp 1 3"
     [switch]$NoSfx,         # with -CardOpl: Doom snd_sfxdevice 0 (no SB digital sound, so no SB DMA at all): music only
     [switch]$Ring,          # accepted for old command lines: the session ring is the default now
@@ -58,6 +64,12 @@ param(
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
+# Other games: music on the card's OPL (emulated OPL with -Emulated).
+if ($Game -ne "doom") {
+    if ($Emulated) { $Music = [switch]$true } else { $CardOpl = [switch]$true }
+    if ($NoSfx -or $DoomArgs -or $PSBoundParameters.ContainsKey('MusicVol') -or $PSBoundParameters.ContainsKey('SfxVol')) {
+        Write-Host "-NoSfx, -DoomArgs, -MusicVol and -SfxVol are Doom's; the other games keep their own volumes." -ForegroundColor Red; exit 2 }
+}
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ctl    = Join-Path $here "..\it8888vdma_win10_predosbox\dist\Debug_x64\it8888ctl.exe"
@@ -70,6 +82,8 @@ $log    = Join-Path $t "isa8888.log"
 $report = Join-Path $t $(if ($ReportOnly) { "report-only.txt" } else { "last-report.txt" })
 $mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $doomDir = Join-Path $t "doom"
+. (Join-Path $here "sb_games.ps1")
+$gameName = @{ doom = "Doom"; duke3d = "Duke3D"; rott = "ROTT" }[$Game]
 
 $out = New-Object System.Collections.Generic.List[string]
 function Say([string]$s) { Write-Host $s; $out.Add($s) }
@@ -86,7 +100,7 @@ function Write-Report {
     Say ""
     Say "--- isa8888.log, ISA8888 and Sound Blaster lines:"
     if (Test-Path $log) {
-        Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Where-Object { $_.Line -notmatch '^ISA8888: (trace|SB OPL [0-9])' } |
+        Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Where-Object { $_.Line -notmatch '^ISA8888: (trace|SB OPL [0-9]|SB DSP [0-9])' } |
             Select-Object -First 80 | ForEach-Object { Say $_.Line }
         # the bridge's trace of the last 256 accesses, written when it stops on a slow access
         $trl = @(Select-String $log -Pattern '^ISA8888: trace')
@@ -108,7 +122,7 @@ function Write-Report {
     }
 }
 
-Say "=== ISA8888 SB Doom dev run $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')$(if ($DryRun) {' (DRY RUN)'}) ==="
+Say "=== ISA8888 SB $gameName dev run $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')$(if ($DryRun) {' (DRY RUN)'}) ==="
 foreach ($p in @($dosbox, $conf)) { if (-not (Test-Path $p)) { Say "MISSING: $p"; Finish } }
 if ($ReportOnly) { Say "(-ReportOnly: report from the existing files, nothing was run)"; Write-Report; Finish }
 
@@ -182,7 +196,7 @@ if ($CardOpl -and ($Music -or $Emulated)) { Write-Host "-CardOpl is the card's o
 $anyMusic = $Music -or $CardOpl
 $cfgName = $(if ($anyMusic) { "DOOMSBM.CFG" } else { "DOOMSB.CFG" })
 $cfgPath = Join-Path $doomDir $cfgName
-if (-not $DryRun) {
+if (-not $DryRun -and $Game -eq "doom") {
     (Get-Content (Join-Path $doomDir "DEFAULT.ORG")) `
         -replace '^(snd_sfxdevice\s+)\d+', $(if ($NoSfx) { '${1}0' } else { '${1}3' }) `
         -replace '^(snd_musicdevice\s+)\d+', $(if ($anyMusic) { '${1}2' } else { '${1}0' }) `
@@ -192,7 +206,9 @@ if (-not $DryRun) {
         -replace '^(snd_sbirq\s+)\d+', '${1}5' `
         -replace '^(snd_sbdma\s+)\d+', '${1}1' | Set-Content -Encoding ascii $cfgPath
 }
-Say "Wrote $cfgPath ($(if ($NoSfx) { 'snd_sfxdevice 0 = no sound effects (-NoSfx: no SB DMA at all)' } else { 'snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1' }), music_volume $MusicVol, sfx_volume $SfxVol, snd_musicdevice $(if ($CardOpl) { '2 = AdLib on the card''s OPL' } elseif ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))."
+$sbGame = $null
+if ($Game -ne "doom") { $sbGame = Set-SbGameConfig -Game $Game -Tests $t -DryRun:$DryRun; Say "Wrote $($sbGame.What)." }
+else { Say "Wrote $cfgPath ($(if ($NoSfx) { 'snd_sfxdevice 0 = no sound effects (-NoSfx: no SB DMA at all)' } else { 'snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1' }), music_volume $MusicVol, sfx_volume $SfxVol, snd_musicdevice $(if ($CardOpl) { '2 = AdLib on the card''s OPL' } elseif ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))." }
 
 foreach ($f in @($trace, $log)) {
     if (Test-Path $f) {
@@ -213,6 +229,7 @@ $dbArgs = @("-conf", $conf,
             "-set", "isa8888 trace file=$trace",
             "-set", "isa8888 ports=$(if ($CardOpl) { '220-22f,388-38b:8220' } else { '220-22f' })",
             "-set", "isa8888 sb opl log=$(if ($CardOpl) { $OplLog } else { 0 })",
+            "-set", "isa8888 sb dsp log=$DspLog",
             "-set", "isa8888 sb opl all writes=$(if ($OplAllWrites) { 'true' } else { 'false' })",
             "-set", "isa8888 sb mixer fm=$MixerFm",
             "-set", "isa8888 sb mixer voice=$MixerVoice",
@@ -239,15 +256,17 @@ if ($Emulated) {
                  "-set", "mixer nosound=true", "-set", "speaker pcspeaker=false")
 }
 if ($DoomArgs -notmatch '^[A-Za-z0-9 _.-]*$') { Write-Host "-DoomArgs: letters, digits, spaces, - _ . only" -ForegroundColor Red; exit 2 }
-if (-not $NoDoom) { $dbArgs += @("-c", ("doom -config $($cfgName.ToLower()) " + $DoomArgs).Trim()) }
+if ($sbGame) { foreach ($c in $sbGame.Commands) { $dbArgs += @("-c", $c) } }
+elseif (-not $NoDoom) { $dbArgs += @("-c", ("doom -config $($cfgName.ToLower()) " + $DoomArgs).Trim()) }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
 if (-not $Emulated) { Say "DOSBox-X's own audio is OFF for this card run (mixer nosound=true, pcspeaker=false): any sound you hear comes from the PicoGUS.$(if ($Music) { ' The emulated OPL music is muted too.' })" }
 Say "> dosbox-x $($quoted -join ' ')"
-Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), DMA $(if ($Segments) { 'in segments (-Segments)' } else { "by the session ring, armed once after the first 40h; IRQs $(if ($TimeIrq) { 'from time (-TimeIrq)' } else { 'from the card (mixer 82h)' }); delay $(if ($Lag) { 'one block, 11.5 ms (-Lag)' } else { 'none (add -Lag for a one-block delay)' })" })" }). Music: $(if ($CardOpl) { "the card's OPL (388h-38Bh -> 8220h-8223h)" } elseif ($Music) { 'emulated OPL' } else { 'off' }). Quit Doom, then close the DOSBox-X window."
+Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), DMA $(if ($Segments) { 'in segments (-Segments)' } else { "by the session ring, armed once after the first 40h; IRQs $(if ($TimeIrq) { 'from time (-TimeIrq)' } else { 'from the card (mixer 82h)' }); delay $(if ($Lag) { 'one block, 11.5 ms (-Lag)' } else { 'none (add -Lag for a one-block delay)' })" })" }). Music: $(if ($CardOpl) { "the card's OPL (388h-38Bh -> 8220h-8223h)" } elseif ($Music) { 'emulated OPL' } else { 'off' }). Quit $gameName, then close the DOSBox-X window."
 if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()
 Say "DOSBox-X exited (code $($p.ExitCode))."
+if ($sbGame) { Say (Restore-SbGameConfig $sbGame) }
 Write-Report
 Finish
