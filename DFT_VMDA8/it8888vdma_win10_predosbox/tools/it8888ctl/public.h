@@ -155,6 +155,13 @@ typedef UINT64 uint64_t;
 #ifndef IT8888_DDMA_FLAG_ALLOW_32BIT
 #define IT8888_DDMA_FLAG_ALLOW_32BIT      0x00001000u
 #endif
+/* 2026-12-12 (build only, unproven): program the 8237 mode register with
+   auto-initialize (bit 4).  At terminal count the channel reloads its base
+   address/count and stays live, so a looping RAM->ISA stream needs no re-arm.
+   Drivers without IT8888_FEATURE_DDMA_AUTOINIT ignore this bit. */
+#ifndef IT8888_DDMA_FLAG_AUTOINIT
+#define IT8888_DDMA_FLAG_AUTOINIT         0x00004000u
+#endif
 #ifndef IT8888_DDMA_FLAG_NO_READBACK_ARM
 #define IT8888_DDMA_FLAG_NO_READBACK_ARM  0x00002000u
 #endif
@@ -251,6 +258,7 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_CFG_SETTLE      0x00000001u /* It8888PciRead/Write do a throw-away config read first */
 #define IT8888_FEATURE_DDMA_CFG_SETTLE 0x00000002u /* a throw-away config read before every DDMA-window burst */
 #define IT8888_FEATURE_DDMA_MASK_FIX   0x00000004u /* finish masks with +F = 01h (else the old 04h) */
+#define IT8888_FEATURE_DDMA_AUTOINIT   0x00000008u /* DDMA_ARM honours IT8888_DDMA_FLAG_AUTOINIT */
 typedef struct IT8888_CFG_ACCESS
 {
   uint16_t Offset;

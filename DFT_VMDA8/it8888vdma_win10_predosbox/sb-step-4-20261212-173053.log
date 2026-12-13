@@ -1,0 +1,9 @@
+     0.010 ms  sb-step-test stage 4: one single-cycle DMA tone, nothing on the bus while it plays
+    10.796 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    16.686 ms  log: sb-step-4-20261212-173053.log (flushed before every step; after a freeze the last line is the step that hung)
+    25.723 ms  freeze probe: probe=each cfgafter=none (stops at the first refusal, all-ones after the first read, or access of 20 ms or more)
+    32.098 ms  refusing: an earlier SB run did not end cleanly (2026-12-12 17:30:44 sb-step-test stage 2, log sb-step-2-20261212-173044.log).
+    37.071 ms    It froze, stopped on a slow access, or could not rule out that the card still holds its DMA request (DREQ1).
+    41.676 ms    The card keeps that through a PC reset; at 16:59:47 it hung the IT8888 at the first DDMA access of the next boot.
+    46.387 ms    The card must be without power before the next run; then dev_sb_setup.ps1, dma-alloc-low, and this with cardoff=1.
+    51.008 ms  end: stage 4 refused (card-state marker; nothing sent)

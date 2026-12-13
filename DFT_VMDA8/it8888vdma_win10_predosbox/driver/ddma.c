@@ -66,6 +66,7 @@ ULONG It8888DdmaFeatures(VOID)
 #if IT8888_DDMA_MASK_FIX
          | IT8888_FEATURE_DDMA_MASK_FIX
 #endif
+         | IT8888_FEATURE_DDMA_AUTOINIT
       ;
 }
 /* Callable at <= DISPATCH_LEVEL (the interrupt DPC's auto-finish uses it):
@@ -174,6 +175,8 @@ NTSTATUS It8888DdmaArm(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REQUEST req, PIT8888_DD
     addr.QuadPart = ctx->Dma.Logical.QuadPart + req->BufferOffset;
     countMinus1 = req->Count - 1;
     mode = BuildMode(req->Channel, req->Direction);
+    if (req->Flags & IT8888_DDMA_FLAG_AUTOINIT)
+        mode |= 0x10; /* 8237 mode bit 4: auto-initialize at TC */
 
     if (req->Flags & IT8888_DDMA_FLAG_DRY_RUN) {
         RtlZeroMemory(&ctx->Ddma, sizeof(ctx->Ddma));

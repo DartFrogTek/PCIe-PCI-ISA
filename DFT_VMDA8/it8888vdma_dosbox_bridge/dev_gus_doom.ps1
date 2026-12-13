@@ -163,7 +163,18 @@ if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyCont
 }
 
 # Card setup, once per boot.
-$boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")
+# Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
+# every power-on, including a Windows Fast Startup resume, where LastBootUpTime
+# does NOT change (Shut down with Fast Startup on hibernates the kernel; the
+# card and the IT8888 lose power, Windows and the it8888vdma driver keep their
+# state).  BootType 0 = full boot, 1 = Fast Startup boot, 2 = hibernate resume.
+# ISA8888_TEST_BOOT="<id>|<type>" overrides it, for dry runs only.
+$bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
+if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
+else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
+if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
+$fastStartMsg = "This power-on was a Windows Fast Startup resume (boot type $bootType): the card and the IT8888 were powered off, but Windows and the it8888vdma driver kept their state from the boot at $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime). Card setup in that state is untested. Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall or PSU switch for 30 s, and boot."
+if ($bootType -gt 0 -and -not $Emulated) { Say $fastStartMsg; Say "(-Emulated still works.)"; Finish }
 # The boot marker is shared with dev_sb_setup.ps1 and pgus_set_sb_mode_safe.ps1:
 # "<boot time> <what>", what = gus, sb or pgus-mode (a marker with no word is
 # an older GUS one).  Only one setup per boot, and only the matching one.

@@ -23,7 +23,14 @@ in 95.2 s real (96% speed), 7,811 uploads, 6.7 ms and 873 port writes per
 512-byte upload, 4 us per port access. With byte address writes: 246 s real,
 19,411 uploads, 9.5 ms and 1,317 port writes per upload, 63% speed.
 
-**Unsupported for now:** SB mode (it locked the PC four times on 2026-12-11).
+**SB mode: step tests 2-7 pass on the card (2026-12-12); DOSBox-X not yet.**
+The earlier lock-ups came from the IT8888 window layout. With 8220h in
+cfg58, and the chip's default windows cfg5C = E3000330 and cfg60 = E2000388
+left enabled, one SB port read made the next IT8888 config read take 45 ms
+(all ones: a completion timeout), and a burst of those froze the PC. With
+the GUS-like layout (cfg5C = E3008340, cfg60 = E4008220, cfg58 not written)
+that read is lost in 0.02 ms and the next reads work. `dev_sb_setup.ps1`
+uses that layout by default. See `SB_STEP_TEST_REVIEW.md` section 6.
 
 **GUS uploads by DDMA: working (2026-12-12).** Doom ran at 96% speed with
 clean sound: 5,178 DDMA uploads, no timeouts, no fallbacks
@@ -80,6 +87,44 @@ music, MPU-401 output, and card setup tools such as `pgusinit`.
     to play is re-copied from guest RAM every millisecond (games refill after
     each IRQ). At the end of a segment the channel is masked and re-armed from
     where the 8237 shadow stands.
+  - Auto-init with `sb ring = true` (2026-12-12; the IT8888 auto-init was
+    proven by `sb-step-test 7 mode=autoinit refill=0`, 10 s of tone with no
+    gap, run 16:27:36; the bridge itself is not yet run on hardware):
+    the host buffer mirrors the game's whole auto-init DMA buffer and the
+    channel is armed once with 8237 auto-initialize (mode bit 4), so the
+    IT8888 reloads at every terminal count and is never re-armed. The PicoGUS
+    SB firmware buffers only 8 samples (0.7 ms at 11 kHz) and holds the last
+    sample when DREQ goes unanswered, so every re-arm gap longer than that is
+    heard. Needs `sb-step-test 7 mode=autoinit` to pass first; launcher:
+    `dev_sb.ps1 -Ring`.
+  - Stop rule (rule 5, 2026-12-12): never leave the card's channel masked
+    while the card may still ask for a byte. PicoGUS v4.1.1 keeps its last
+    DMA request (DREQ high) after D0h or a DSP reset until one more DACK, and
+    the command after a run that finished under a playing card froze. So the
+    guest's DSP reset is let through on a live channel and the finish waits
+    2 ms; D0h no longer finishes; DAh finishes one block + 50 ms after the
+    last block's IRQ; a guest mask keeps the real channel live on silence
+    until unmask, reset or exit; emulator exit and the 20 ms slow-access stop
+    send a DSP reset on the live channel before the finish. Segments mode
+    still finishes under the card if the emulator stalls past a segment's
+    watchdog deadline; the ring has no deadline. Prefer `sb ring = true`.
+  - Read-after-write rule (rule 6, 2026-12-12): in SB mode a config cycle or a
+    DDMA-window access is never the next bus cycle after a card write. A write
+    to 22Ch followed directly by a config read wedged the IT8888 and the IT8893
+    3 times out of 3 (root port logs a non-fatal error, the IT8893's own config
+    space stops answering, 100 ms of waiting does not clear it, only a power-off
+    does); the same write followed by one card read, then config, was clean 12
+    times out of 12. The bridge reads base+0Ch (DSP write-buffer status, no
+    side effect; base+0Eh would acknowledge the guest's IRQ) after any card
+    write before every DDMA arm, ring arm and finish, and when it lets go of
+    the card. The Windows backend does the same for the watchdog's and close's
+    finishes. A guard read that fails or takes 20 ms stops all DDMA calls (no
+    finish either) and asks for a power-off. The exit line counts the guard
+    reads. GUS mode is unchanged. it8888ctl does the same for every command
+    (`port-cfg-probe guard=0` turns it off to reproduce the wedge on purpose).
+  - A card port access of 20 ms or more stops the bridge (channel finished,
+    no more card access, the game hears silence). The bridge refuses to start
+    unless cfg5C = E3008340 and cfg60 = E4008220 (`dev_sb_setup.ps1`).
 - **IRQ**: an SB 2.0 has no status bit that can be read without acknowledging
   the interrupt, so block IRQs are **predicted from the sample rate** on the
   host clock. The game's read of 2xEh still goes to the card and drops its
@@ -300,9 +345,11 @@ every real-card run (it lasts until reboot; `-KeepAspm` skips it).
 - **Driver cleanup on close.** If DOSBox-X crashes with a channel armed, the
   watchdog dies with it. The driver should finish the channel when its handle
   closes.
-- **OPL window value** in `start_isa8888.ps1` for SB mode (`cfg5C =
-  e2008788`) and the SB window (`cfg58 = e4008220`) are not confirmed on
-  hardware.
+- **OPL window.** `dev_sb_setup.ps1 -Opl` prepares cfg64 = E2008788 (OPL
+  388h-38Bh at 8788h). It has not been probed yet: run
+  `port-cfg-probe 0x8788` first. The SB window is proven only as
+  cfg60 = E4008220 with cfg5C = E3008340 (2026-12-12 E3). The old layout,
+  `cfg58 = e4008220`, causes config timeouts.
 - **Second init in one boot froze the machine (2026-12-11).** The old
   `start_isa8888.ps1` re-ran `init` and both `bridge-iowin` commands on a
   bridge that was already set up that boot, and the PC hard-froze. The script

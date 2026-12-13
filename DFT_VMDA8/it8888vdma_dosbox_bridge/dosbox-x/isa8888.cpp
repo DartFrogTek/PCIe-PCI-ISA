@@ -194,6 +194,17 @@ static void isa8888_stop(void) {
         if (st.watch_samples)
             LOG_MSG("ISA8888: GUS voice watch: %u positions read, %u found a voice over 1 KB past its end",
                     (unsigned)st.watch_samples, (unsigned)st.watch_escapes);
+        if (st.sb_ring_arms)
+            LOG_MSG("ISA8888: SB auto-init rings: %u armed, %u refreshes from guest memory",
+                    (unsigned)st.sb_ring_arms, (unsigned)st.sb_ring_writes);
+        if (st.sb_holds || st.sb_card_stops)
+            LOG_MSG("ISA8888: SB channel kept live on silence %u times (guest masked under a playing card); %u DSP resets by the bridge before a finish",
+                    (unsigned)st.sb_holds, (unsigned)st.sb_card_stops);
+        if (isa.cfg.card == ISA8888_CARD_SB) {
+            uint32_t bblocks = 0, breads = isa8888_win32_guard_count(&isa.be, &bblocks);
+            LOG_MSG("ISA8888: SB rule 6: %u guard reads by the bridge (%u failed or slow), %u by the backend (%u failed or slow)",
+                    (unsigned)st.sb_guard_reads, (unsigned)st.sb_guard_blocks, (unsigned)breads, (unsigned)bblocks);
+        }
         if (st.irq_polls)
             LOG_MSG("ISA8888: %u extra GUS IRQ status polls (gus irq poll us)", (unsigned)st.irq_polls);
         if (st.dram_pokes || st.dram_reads)
@@ -253,6 +264,7 @@ static void isa8888_start(Section *sec) {
         isa.cfg.status_poll_ticks = poll > 0 ? (uint32_t)poll : 0;
     }
     isa.cfg.gus_pass_latches = section->Get_bool("gus pass latches") ? 1 : 0;
+    isa.cfg.sb_ring = section->Get_bool("sb ring") ? 1 : 0;
     isa.cfg.gus_raw_kick = section->Get_bool("gus raw kick") ? 1 : 0;
     isa.cfg.gus_pio_word = section->Get_bool("gus pio word") ? 1 : 0;
     isa.cfg.gus_pio_dword = section->Get_bool("gus pio dword") ? 1 : 0;
@@ -313,6 +325,41 @@ static void isa8888_start(Section *sec) {
     }
     isa.backend_open = true;
 
+    /* SB: only on the window layout proven on 2026-12-12 (dev_sb_setup.ps1):
+       cfg58 E4000220 (power-on), cfg5C E3008340, cfg60 E4008220.  With 8220h
+       in cfg58 and the power-on 5C/60 left enabled, one DSP read was followed
+       by config completion timeouts, and the PC froze twice. */
+    if (kind == ISA8888_CARD_SB) {
+        uint32_t c58 = 0, c5c = 0, c60 = 0;
+        trace_line("SB: reading the IT8888 I/O windows (cfg58, 5C, 60)");
+        const bool rd = isa8888_win32_cfg_read(&isa.be, 0x58, &c58) == 0 &&
+                        isa8888_win32_cfg_read(&isa.be, 0x5C, &c5c) == 0 &&
+                        isa8888_win32_cfg_read(&isa.be, 0x60, &c60) == 0;
+        char msg[200];
+        sprintf(msg, "SB: cfg58=%08X cfg5C=%08X cfg60=%08X", (unsigned)c58, (unsigned)c5c, (unsigned)c60);
+        trace_line(msg);
+        if (!rd || c58 == 0xFFFFFFFFu || c5c != 0xE3008340u || c60 != 0xE4008220u || c58 == 0xE4008220u) {
+            LOG_MSG("ISA8888: %s is not the proven SB layout (cfg5C E3008340, cfg60 E4008220, 8220h not in cfg58). "
+                    "Run dev_sb_setup.ps1 once after a full power-on. Bridge not started: no SB in this session.", msg + 4);
+            trace_line("SB: window layout refused, bridge not started");
+            isa8888_win32_close(&isa.be);
+            isa.backend_open = false;
+            if (isa.trace) { trace_line("bridge stopped"); fclose(isa.trace); isa.trace = NULL; }
+            return;
+        }
+        /* Rule 6: after a card write, the backend reads base+0Ch (DSP
+           write-buffer status) before any config or DDMA-window IOCTL. */
+        for (int i = 0; i < isa.cfg.n_ranges; ++i) {
+            const isa8888_port_range &r = isa.cfg.ranges[i];
+            const unsigned gp = (unsigned)isa.cfg.base + 0x0Cu;
+            if (gp >= r.guest_first && gp <= r.guest_last) {
+                isa8888_win32_set_guard(&isa.be, (uint16_t)(r.host_first + (gp - r.guest_first)));
+                sprintf(msg, "SB: rule 6 guard read port %04X", (unsigned)(r.host_first + (gp - r.guest_first)));
+                trace_line(msg);
+            }
+        }
+    }
+
     isa8888_host host;
     memset(&host, 0, sizeof(host));
     host.raise_irq = host_raise_irq;
@@ -351,7 +398,10 @@ static void isa8888_start(Section *sec) {
         LOG_MSG("ISA8888: GUS IRQ status also polled every %d us", isa.irq_poll_us);
     }
     LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
-            kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ? ", uploads by DDMA" : ", uploads by PIO") : "");
+            kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ? ", uploads by DDMA" :
+            ", uploads by PIO") : kind == ISA8888_CARD_SB && isa.cfg.dma >= 0 ? (isa.cfg.sb_ring ?
+            (isa.be.ddma_arm_ring ? ", auto-init by 8237 ring" : ", sb ring asked but this driver cannot: segments") :
+            ", auto-init in segments") : "");
 }
 
 static void ISA8888_ShutDown(Section * /*sec*/) { isa8888_stop(); }
@@ -413,6 +463,13 @@ void ISA8888_AddConfigSection(void) {
     Pint->Set_help("DDMA throughput in bytes per second used to time GUS uploads. The bridge stays\n"
                    "off the ISA bus until an upload would end at this rate, then polls for TC every\n"
                    "10 ms. Keep it at or above the real rate (110-120 KB/s measured).");
+
+    Pbool = secprop->Add_bool("sb ring", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("SB auto-init playback (DSP 1Ch/90h/C6h...): arm the IT8888 channel once with 8237\n"
+                    "auto-initialize over a copy of the game's whole DMA buffer, so it reloads by itself and\n"
+                    "is never re-armed (no dropout between segments). Off (default): re-armed in segments of\n"
+                    "whole blocks, the proven way, which drops out ~10 ms at every re-arm. Not yet proven on\n"
+                    "hardware: needs `sb-step-test 7 mode=autoinit` to pass first.");
 
     Pint = secprop->Add_int("gus dma poll ms", Property::Changeable::OnlyAtStart, 1);
     Pint->Set_help("GUS upload: after the expected transfer time, read reg 41h for TC every this many ms.");

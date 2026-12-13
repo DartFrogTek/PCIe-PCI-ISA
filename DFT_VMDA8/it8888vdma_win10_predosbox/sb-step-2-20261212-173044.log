@@ -1,0 +1,72 @@
+     0.011 ms  sb-step-test stage 2: DSP reset and version (port I/O only; stops if no SB DSP answers)
+    10.035 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    18.657 ms  log: sb-step-2-20261212-173044.log (flushed before every step; after a freeze the last line is the step that hung)
+    25.805 ms  freeze probe: probe=each cfgafter=none (stops at the first refusal, all-ones after the first read, or access of 20 ms or more)
+    43.371 ms  card-state marker (2026-12-12 17:12:07 sb-step-test stage 4, log sb-step-4-20261212-171207.log): cardoff=1 says the card has been without power since; marker removed
+    60.811 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 17:27:31
+    65.049 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    69.871 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 ddma ch1 base=8390 started=1
+    74.232 ms  preflight: 8220-822F mapped by cfg60 = E4008220
+    77.640 ms  preflight: OK
+    81.814 ms  card: read 822E (DSP read status)
+    86.030 ms  card:   822E = 7F in 0.029 ms
+    91.862 ms    config check after read 822E
+    96.350 ms    cfg (i): raw (one cycle) config read 00h
+   101.084 ms    cfg (i): = FFFFFFFF in 0.019 ms (the known lost first config cycle after I/O; not a failure)
+   105.732 ms    cfg (ii): raw (one cycle) config read 00h
+   121.096 ms    cfg (ii): = 88881283 in 0.019 ms
+   125.674 ms    cfg (iii): raw (one cycle) config read 04h
+   131.046 ms    cfg (iii): = 02800007 in 0.018 ms
+   135.385 ms  card: write 8226 = 01 (DSP reset on)
+   139.753 ms  card:   done in 0.017 ms
+   144.107 ms    config check after write 8226
+   148.443 ms    cfg (i): raw (one cycle) config read 00h
+   153.923 ms    cfg (i): = FFFFFFFF in 0.018 ms (the known lost first config cycle after I/O; not a failure)
+   158.369 ms    cfg (ii): raw (one cycle) config read 00h
+   162.857 ms    cfg (ii): = 88881283 in 0.019 ms
+   167.607 ms    cfg (iii): raw (one cycle) config read 04h
+   172.105 ms    cfg (iii): = 02800007 in 0.019 ms
+   177.425 ms  card: write 8226 = 00 (DSP reset off)
+   181.775 ms  card:   done in 0.018 ms
+   186.237 ms    config check after write 8226
+   190.710 ms    cfg (i): raw (one cycle) config read 00h
+   195.150 ms    cfg (i): = FFFFFFFF in 0.018 ms (the known lost first config cycle after I/O; not a failure)
+   199.756 ms    cfg (ii): raw (one cycle) config read 00h
+   204.278 ms    cfg (ii): = 88881283 in 0.018 ms
+   208.733 ms    cfg (iii): raw (one cycle) config read 04h
+   214.676 ms    cfg (iii): = 02800007 in 0.019 ms
+   219.176 ms  card: read 822E (DSP read status, bit 7 expected set)
+   223.676 ms  card:   822E = FF in 0.030 ms
+   229.660 ms    config check after read 822E
+   234.148 ms    cfg (i): raw (one cycle) config read 00h
+   238.672 ms    cfg (i): = FFFFFFFF in 0.018 ms (the known lost first config cycle after I/O; not a failure)
+   243.251 ms    cfg (ii): raw (one cycle) config read 00h
+   249.150 ms    cfg (ii): = 88881283 in 0.019 ms
+   253.676 ms    cfg (iii): raw (one cycle) config read 04h
+   258.211 ms    cfg (iii): = 02800007 in 0.019 ms
+   262.854 ms  card: read 822A (reset answer, AAh expected)
+   266.374 ms  card:   822A = AA in 0.026 ms
+   270.767 ms    config check after read 822A
+   275.074 ms    cfg (i): raw (one cycle) config read 00h
+   280.816 ms    cfg (i): = FFFFFFFF in 0.019 ms (the known lost first config cycle after I/O; not a failure)
+   285.299 ms    cfg (ii): raw (one cycle) config read 00h
+   289.771 ms    cfg (ii): = 88881283 in 0.032 ms
+   295.924 ms    cfg (iii): raw (one cycle) config read 04h
+   300.373 ms    cfg (iii): = 02800007 in 0.028 ms
+   305.139 ms  card: read 822C (DSP write status, bit 7 expected clear)
+   309.663 ms  card:   822C = 7F in 0.018 ms
+   314.184 ms    config check after read 822C
+   318.891 ms    cfg (i): raw (one cycle) config read 00h
+   323.462 ms    cfg (i): = FFFFFFFF in 0.018 ms (the known lost first config cycle after I/O; not a failure)
+   328.101 ms    cfg (ii): raw (one cycle) config read 00h
+   333.193 ms    cfg (ii): = 88881283 in 0.019 ms
+   338.348 ms    cfg (iii): raw (one cycle) config read 04h
+   342.868 ms    cfg (iii): = 02800007 in 0.019 ms
+   347.523 ms  card: write 822C = E1 (DSP command E1h (version))
+   352.090 ms  card:   done in 0.017 ms
+   358.169 ms    config check after write 822C
+   362.658 ms    cfg (i): raw (one cycle) config read 00h
+   412.479 ms    cfg (i): SLOW 45.201 ms (= FFFFFFFF): stopping, no more card or config access
+   418.947 ms  health: skipped (a slow or refused access was already seen): reboot before the next command
+   423.162 ms  card-state marker left set: the next sb-step-test refuses until the card has been without power (then cardoff=1)
+   427.331 ms  end: stage 2 STOPPED on an error (see above)

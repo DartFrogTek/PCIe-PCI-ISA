@@ -11,6 +11,16 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen);
 void isa8888_win32_close(isa8888_backend *be);
 /* Times the watchdog had to finish a transfer the emulator left armed. */
 uint32_t isa8888_win32_watchdog_count(const isa8888_backend *be);
+/* One IT8888 config dword read through the driver (which does its settle
+   read first).  0 = ok. */
+int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *val);
+/* Rule 6 (SB): after a card write, read this host port before any IOCTL that
+   makes the driver do a config cycle or a DDMA-window access (watchdog and
+   close finishes included), and once at close.  0 = off (GUS, the default). */
+void isa8888_win32_set_guard(isa8888_backend *be, uint16_t host_port);
+/* Guard reads done by the backend itself; *blocks = guard reads that failed or
+   took 20 ms or more (after one, every IOCTL is refused). */
+uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks);
 
 #ifdef __cplusplus
 }

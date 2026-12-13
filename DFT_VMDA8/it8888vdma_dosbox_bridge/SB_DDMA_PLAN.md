@@ -190,6 +190,13 @@ and reboot by the person.
 
 ## 6. Open questions
 
+- **Window layout: answered 2026-12-12.** cfg58 = E4008220, with the
+  defaults cfg5C = E3000330 and cfg60 = E2000388 left on, makes the first
+  IT8888 config read after one SB port read time out at 45 ms. The GUS-like
+  layout (cfg5C = E3008340, cfg60 = E4008220) does not, and step tests 2-7
+  then passed on the card. The OPL window (cfg64 = E2008788, `-Opl`) is
+  unproven. See SB_STEP_TEST_REVIEW.md section 6.
+
 - Does any ISA IRQ reach the host? Not needed: the bridge synthesizes the SB
   IRQ.
 - The PicoGUS ring prefetch size, and how far the card reads ahead of the
@@ -197,3 +204,23 @@ and reboot by the person.
   fetched cannot be refreshed.
 - `CMD_SBOPTS` (34h): which options to set. `fixTC` maps classic time
   constants to exact rates.
+
+## 7. Driver note for later: a guard read inside the driver (not built)
+
+Rule 6 (SB_STEP_TEST_REVIEW.md section 13) is enforced in user mode: it8888ctl
+wraps every IOCTL and the bridge/backend read base+0Ch after a card write before
+any config or DDMA call. Every caller has to get this right. A driver option
+would make it airtight for all callers:
+
+- a `GuardReadPort` value (0 = off), set by an IOCTL or the registry, and a
+  per-device "last card access was a write" flag set by PORT_WRITE and
+  PORT_BATCH (writes), cleared by PORT_READ;
+- before the settle read that already precedes every config access, and
+  before DDMA_ARM / START / FINISH window writes, the driver does one
+  READ_PORT_UCHAR(GuardReadPort) when the flag is set, timed with KeQueryPerformanceCounter, and
+  refuses the request (STATUS_IO_DEVICE_ERROR) if it took 20 ms or more;
+- GET_FEATURES reports it as a new feature bit, so the tools can see it.
+
+It needs a driver rebuild and reinstall, so it waits for the coordinator. The
+user-mode guards stay in place either way.
+

@@ -1,0 +1,131 @@
+     0.012 ms  sb-step-test stage 6: single-cycle DMA blocks back to back (count=)
+    10.790 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    16.939 ms  log: sb-step-6-20261212-155950.log (flushed before every step; after a freeze the last line is the step that hung)
+    28.735 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 15:57:07
+    38.275 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    43.384 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 ddma ch1 base=8390 started=1
+    48.003 ms  preflight: 8220-822F mapped by cfg60 = E4008220
+    53.645 ms  preflight: DMA buffer 65536 bytes at 0xff0000
+    58.314 ms  preflight: OK
+    62.980 ms  check: read 822E (DSP read status) once
+    68.835 ms  check:   822E = 7F
+    73.231 ms  DSP reset: 8226 = 01
+    80.609 ms  DSP reset: 8226 = 00
+    86.695 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+    91.183 ms  DSP read: AA
+    95.742 ms  DSP write E1 (version): wait for 822C bit 7 clear, then write it
+   100.371 ms  DSP read (version major): wait for 822E bit 7 set, then read 822A
+   104.952 ms  DSP read: 02
+   109.452 ms  DSP read (version minor): wait for 822E bit 7 set, then read 822A
+   114.176 ms  DSP read: 01
+   118.866 ms  DSP version 2.01 (SB 2.0)
+   123.593 ms  DMA_WRITE 2048 bytes of a 440 Hz square wave into the host buffer
+   128.215 ms  DSP write D1 (speaker on): wait for 822C bit 7 clear, then write it
+   133.177 ms  DSP write 40 (set time constant): wait for 822C bit 7 clear, then write it
+   143.149 ms  DSP write A6 (time constant): wait for 822C bit 7 clear, then write it
+   148.993 ms  #1 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+   153.617 ms  #1 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+   158.234 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+   162.832 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+   167.614 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+   172.381 ms  #1 playing 2048 bytes, 184.3 ms at 11111 Hz
+   177.073 ms  #1 nothing on the bus for 185 ms
+   361.853 ms  #1 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+   368.831 ms  #1   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+   373.499 ms  mixer: 8224 = 82, read 8225
+   378.094 ms  mixer 82h = 71
+   382.892 ms  #1 block end IRQ pending: the card finished the block (mixer 82h = 71)
+   387.501 ms  #1 acknowledge: read 822E
+   392.177 ms  #2 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+   396.785 ms  #2 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+   401.470 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+   406.172 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+   410.786 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+   415.513 ms  #2 playing 2048 bytes, 184.3 ms at 11111 Hz
+   420.187 ms  #2 nothing on the bus for 185 ms
+   610.274 ms  #2 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+   615.060 ms  #2   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+   619.636 ms  mixer: 8224 = 82, read 8225
+   624.160 ms  mixer 82h = 71
+   628.824 ms  #2 block end IRQ pending: the card finished the block (mixer 82h = 71)
+   633.480 ms  #2 acknowledge: read 822E
+   638.164 ms  #3 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+   643.032 ms  #3 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+   647.643 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+   652.189 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+   656.741 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+   661.339 ms  #3 playing 2048 bytes, 184.3 ms at 11111 Hz
+   665.849 ms  #3 nothing on the bus for 185 ms
+   860.248 ms  #3 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+   864.834 ms  #3   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+   869.255 ms  mixer: 8224 = 82, read 8225
+   873.670 ms  mixer 82h = 71
+   878.199 ms  #3 block end IRQ pending: the card finished the block (mixer 82h = 71)
+   882.876 ms  #3 acknowledge: read 822E
+   887.567 ms  #4 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+   892.199 ms  #4 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+   897.229 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+   901.954 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+   906.706 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+   911.466 ms  #4 playing 2048 bytes, 184.3 ms at 11111 Hz
+   916.179 ms  #4 nothing on the bus for 185 ms
+  1112.316 ms  #4 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+  1116.991 ms  #4   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  1121.531 ms  mixer: 8224 = 82, read 8225
+  1126.167 ms  mixer 82h = 71
+  1130.440 ms  #4 block end IRQ pending: the card finished the block (mixer 82h = 71)
+  1134.731 ms  #4 acknowledge: read 822E
+  1138.962 ms  #5 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+  1148.624 ms  #5 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+  1154.481 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+  1158.652 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+  1162.759 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+  1166.917 ms  #5 playing 2048 bytes, 184.3 ms at 11111 Hz
+  1171.054 ms  #5 nothing on the bus for 185 ms
+  1358.673 ms  #5 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+  1364.689 ms  #5   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  1368.992 ms  mixer: 8224 = 82, read 8225
+  1373.092 ms  mixer 82h = 71
+  1377.216 ms  #5 block end IRQ pending: the card finished the block (mixer 82h = 71)
+  1381.393 ms  #5 acknowledge: read 822E
+  1385.525 ms  #6 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+  1390.040 ms  #6 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+  1395.425 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+  1399.991 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+  1404.541 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+  1409.117 ms  #6 playing 2048 bytes, 184.3 ms at 11111 Hz
+  1413.433 ms  #6 nothing on the bus for 185 ms
+  1610.628 ms  #6 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+  1616.846 ms  #6   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  1625.902 ms  mixer: 8224 = 82, read 8225
+  1630.309 ms  mixer 82h = 71
+  1634.626 ms  #6 block end IRQ pending: the card finished the block (mixer 82h = 71)
+  1639.065 ms  #6 acknowledge: read 822E
+  1647.345 ms  #7 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+  1651.871 ms  #7 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+  1656.219 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+  1660.600 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+  1664.954 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+  1669.403 ms  #7 playing 2048 bytes, 184.3 ms at 11111 Hz
+  1673.883 ms  #7 nothing on the bus for 185 ms
+  1864.081 ms  #7 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+  1868.852 ms  #7   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  1873.374 ms  mixer: 8224 = 82, read 8225
+  1883.163 ms  mixer 82h = 71
+  1888.174 ms  #7 block end IRQ pending: the card finished the block (mixer 82h = 71)
+  1892.696 ms  #7 acknowledge: read 822E
+  1897.237 ms  #8 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+  1901.805 ms  #8 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+  1906.351 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+  1910.953 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+  1916.906 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+  1921.625 ms  #8 playing 2048 bytes, 184.3 ms at 11111 Hz
+  1926.324 ms  #8 nothing on the bus for 185 ms
+  2112.541 ms  #8 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+  2117.290 ms  #8   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+  2121.827 ms  mixer: 8224 = 82, read 8225
+  2126.495 ms  mixer 82h = 71
+  2131.116 ms  #8 block end IRQ pending: the card finished the block (mixer 82h = 71)
+  2135.744 ms  #8 acknowledge: read 822E
+  2141.922 ms  DSP write D3 (speaker off): wait for 822C bit 7 clear, then write it
+  2146.466 ms  end: stage 6 done, no freeze

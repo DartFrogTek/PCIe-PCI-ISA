@@ -117,6 +117,24 @@ typedef struct isa8888_config {
   uint32_t sb_slack;         /* spare bytes armed past the run (0 = 2048) */
   uint32_t sb_single_guard_us; /* wait past predicted end of a single-cycle
                                   block before finishing (0 = 3000) */
+  /* SB auto-init playback through an 8237 auto-init ring (2026-12-12, not
+     yet proven on hardware): the host DMA buffer mirrors the guest's whole
+     auto-init DMA buffer and the IT8888 channel is armed once with mode bit 4,
+     so it reloads at every terminal count and is never re-armed (no gap).
+     Needs the backend's ddma_arm_ring.  0 = segments (the proven default). */
+  int sb_ring;
+  /* Rule 6 (2026-12-13): off-bus wait after the guard read of base+0Ch before
+     a DDMA call.  Every clean read-then-config on hardware had 12-20 ms there;
+     a guard read 4.5 ms before a config cycle did not stop the wedge.  Each
+     DDMA arm/finish after a card write pays it (segments mode arms often, the
+     ring once).  0 = default 10000 us; set ISA8888_SB_GUARD_GAP_NONE for none. */
+  uint32_t sb_guard_gap_us;
+#define ISA8888_SB_GUARD_GAP_NONE 0xFFFFFFFFu
+  /* Stop at the first card port access that takes this long (us): finish
+     any DDMA channel, then no more card access (the guest reads FFh, hears
+     silence).  The IT8888 retrying a cycle is how both 2026-12-12 freezes
+     began.  0 = off.  Default 20000 for sb, 0 for gus and generic. */
+  uint32_t slow_stop_us;
 } isa8888_config;
 
 /* Emulated 8237 channel as the core needs to see it (8-bit channels). */
@@ -174,6 +192,12 @@ typedef struct isa8888_backend {
   /* Optional: n (<= ISA8888_BATCH_MAX) port writes in order, in one driver
      call (it8888vdma IOCTL_IT8888_PORT_BATCH).  NULL when the driver lacks it. */
   int (*port_batch)(void *ctx, const isa8888_port_op *ops, unsigned n);
+  /* Optional: program + unmask a RAM->ISA DDMA transfer of `count` bytes
+     from buffer offset 0 with 8237 auto-initialize: at terminal count the
+     channel reloads address and count and keeps serving DREQ until
+     ddma_finish.  No watchdog deadline (a stalled emulator leaves the card
+     looping the buffer, which is not the single-cycle TC hazard). */
+  int (*ddma_arm_ring)(void *ctx, unsigned ch, uint32_t count);
 } isa8888_backend;
 
 /* The emulator. */
@@ -214,6 +238,13 @@ typedef struct isa8888_stats {
   uint64_t gap_us;        /* and microseconds waited */
   uint64_t io_us_total;  /* wall time spent in backend port reads/writes */
   uint32_t io_us_max;    /* slowest single port access */
+  uint32_t sb_ring_arms;  /* SB auto-init rings armed (sb ring) */
+  uint32_t sb_ring_writes; /* refreshes of the ring from guest memory */
+  uint32_t sb_holds;      /* card's channel kept live on silence (guest masked) */
+  uint32_t sb_card_stops; /* bridge's own DSP reset before a finish (exit, slow stop) */
+  uint32_t sb_guard_reads;  /* rule 6: reads of base+0Ch between a card write and a DDMA call */
+  uint32_t sb_guard_blocks; /* rule 6: guard read failed or slow: DDMA calls stopped */
+  uint64_t sb_guard_wait_us; /* rule 6: off-bus waits after the guard reads */
 } isa8888_stats;
 
 typedef struct isa8888_bridge isa8888_bridge;

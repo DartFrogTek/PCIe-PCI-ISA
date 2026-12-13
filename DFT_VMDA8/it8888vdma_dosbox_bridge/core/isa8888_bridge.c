@@ -12,6 +12,17 @@
  *     configured on, and only 1 or 3 (the channels with a DREQ source).
  *  4. If the IT8888 stops answering after a finish the bridge goes dead and
  *     refuses every further access until the emulator is restarted.
+ *  5. (SB, 2026-12-12) Never leave the card's channel masked while the card
+ *     may still be asking for a byte.  PicoGUS v4.1.1: D0h and a DSP reset
+ *     keep the request the card's DMA state machine already holds (DREQ
+ *     stays high until one more DACK); a finish under a playing card leaves
+ *     that DREQ pending, and the next command after such a stop froze
+ *     (sb-step-test 7 16:27:36 -> 16:28:12).  So: stop the card while the
+ *     channel is live (guest DAh + last block, D0h, DSP reset), give the live
+ *     channel SB_DRQ_SETTLE_US to serve the last request, then finish; while
+ *     the guest has its channel masked, keep the real one live on silence.
+ *     A finish immediately followed by a re-arm (segment boundary) is the
+ *     proven exception: the card waits a few ms, then is served.
  */
 #include "isa8888_bridge.h"
 
@@ -46,6 +57,15 @@ typedef struct sb_run {
   uint32_t reported; /* bytes of this segment already applied to the 8237 */
   uint64_t t0;       /* host time the segment started */
   stream_map map;
+  int ring;          /* armed as an 8237 auto-init ring (cfg.sb_ring) */
+  uint32_t ring_len; /* = the guest's auto-init buffer length */
+  /* rule 5 */
+  int hold;          /* real channel live on silence: guest's channel masked */
+  int hold_ring;     /* ... as an auto-init ring (else a re-armed segment) */
+  uint32_t hold_len;
+  uint64_t hold_t0;
+  int stopping;      /* DAh: last block crossed; finish at stop_at */
+  uint64_t stop_at;
 } sb_run;
 
 struct isa8888_bridge {
@@ -106,6 +126,10 @@ struct isa8888_bridge {
   uint8_t dsp_highspeed;
   uint8_t dsp_reset_high;
   uint8_t sb_just_started; /* a run began during the current DSP write */
+  uint8_t in_card_stop;    /* sb_card_stop running (no recursion from io_time) */
+  uint8_t r6_wpend;        /* SB: the last card access was a write (rule 6) */
+  uint8_t r6_block;        /* SB: a guard read failed: no more DDMA IOCTLs */
+  uint64_t t_reset_hi;     /* host us when the guest's DSP reset 1 reached the card */
   uint32_t sb_tc_rate;   /* bytes/s from time constant (0x40) */
   uint32_t sb16_rate;    /* samples/s from 0x41 */
   uint32_t sb_block;     /* bytes, from 0x48 */
@@ -155,11 +179,29 @@ static int map_port(const isa8888_bridge *br, uint16_t port, uint16_t *hostp) {
   return 0;
 }
 
+static void ddma_finish(isa8888_bridge *br);
+static void sb_card_stop(isa8888_bridge *br, const char *why);
+
 static void io_time(isa8888_bridge *br, uint64_t t0) {
   uint64_t dt = br->be.now_us(br->be.ctx) - t0;
   br->stats.io_us_total += dt;
   if (dt > br->stats.io_us_max)
     br->stats.io_us_max = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
+  if (br->cfg.slow_stop_us && dt >= br->cfg.slow_stop_us && !br->dead) {
+    logf_(br, ISA8888_LOG_ERROR,
+          "a card port access took %u us (limit %u): stopping the bridge before "
+          "the IT8888 hangs. No more card access; the guest hears silence. "
+          "Close DOSBox-X and reboot before using the card again.",
+          (unsigned)dt, (unsigned)br->cfg.slow_stop_us);
+    /* Rule 5: one attempt to stop a playing card while its channel is live
+       (two timed writes; a slow one ends the attempt), then finish. */
+    if (!br->in_card_stop && br->cfg.card == ISA8888_CARD_SB && br->armed &&
+        br->run.active && !br->run.silence)
+      sb_card_stop(br, "slow-access stop");
+    ddma_finish(br);
+    br->run.active = 0;
+    br->dead = 1;
+  }
 }
 
 /* Send the queued writes in one backend call, in order. */
@@ -170,6 +212,8 @@ static void bq_flush(isa8888_bridge *br) {
     return;
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_batch(br->be.ctx, br->bq, br->bq_n);
+  if (br->cfg.card == ISA8888_CARD_SB)
+    br->r6_wpend = 1;
   {
     uint64_t dt = br->be.now_us(br->be.ctx) - t0;
     br->stats.batch_us += dt;
@@ -216,6 +260,8 @@ static uint8_t raw_read(isa8888_bridge *br, uint16_t guest_port) {
     bq_flush(br); /* reads see every write queued before them */
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_read(br->be.ctx, hp, &v);
+  if (rc == 0)
+    br->r6_wpend = 0;
   io_time(br, t0);
   if (rc != 0)
     return 0xFF;
@@ -235,6 +281,8 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   }
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_write(br->be.ctx, hp, val);
+  if (br->cfg.card == ISA8888_CARD_SB)
+    br->r6_wpend = 1; /* set even when the call failed: the cycle may have run */
   io_time(br, t0);
   if (rc == 0)
     br->stats.port_writes++;
@@ -253,11 +301,93 @@ static void irq_lower(isa8888_bridge *br) {
   br->host.lower_irq(br->host.ctx, (unsigned)br->cfg.irq);
 }
 
+/* Rule 6 (2026-12-12, it8888ctl port-cfg-probe, boots 17:27-18:30): in SB
+   mode a config cycle or DDMA-window access must never be the next bus cycle
+   after a card write.  Write to 22Ch then config: 3 of 3 wedged the IT8888 and
+   the IT8893 (root port non-fatal error; 100 ms of waiting did not clear it);
+   write, one card read, then config: 12 of 12 clean.  So before every DDMA
+   IOCTL (arm, ring arm, finish: each makes the driver do a config read and
+   window writes) and when the bridge lets go of the card, a pending write is
+   followed by one timed read of base+0Ch (DSP write-buffer status: no side
+   effect in the PicoGUS v4.1.1 firmware; base+0Eh would acknowledge the
+   guest's 8-bit IRQ).  A failed or slow guard read (slow stop limit, or 20 ms
+   when that is 0) blocks every later DDMA IOCTL: the bridge goes dead with the
+   channel as it is, and the log says to reboot.  GUS mode is unchanged.
+   Returns 0 when the IOCTL may go ahead. */
+static int r6_guard(isa8888_bridge *br, const char *why) {
+  uint16_t hp;
+  uint8_t v = 0xFF;
+  uint64_t t0, dt, lim;
+  int rc;
+#ifdef ISA8888_NO_RULE6 /* tests only: show the wedge model catches the old bridge */
+  return 0;
+#endif
+  if (br->cfg.card != ISA8888_CARD_SB)
+    return 0;
+  if (br->r6_block)
+    return -1;
+  if (br->batching)
+    bq_flush(br);
+  if (!br->r6_wpend)
+    return 0;
+  if (!map_port(br, (uint16_t)(br->cfg.base + 0x0C), &hp)) {
+    br->r6_block = 1;
+    br->stats.sb_guard_blocks++;
+    logf_(br, ISA8888_LOG_ERROR, "rule 6: base+0Ch is not mapped, so no guard read is "
+          "possible before %s: no more DDMA calls (reboot before using the card again)", why);
+    br->dead = 1;
+    return -1;
+  }
+  lim = br->cfg.slow_stop_us ? br->cfg.slow_stop_us : 20000u;
+  t0 = br->be.now_us(br->be.ctx);
+  rc = br->be.port_read(br->be.ctx, hp, &v);
+  dt = br->be.now_us(br->be.ctx) - t0;
+  br->stats.sb_guard_reads++;
+  br->stats.io_us_total += dt;
+  if (dt > br->stats.io_us_max)
+    br->stats.io_us_max = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
+  if (rc != 0 || dt >= lim) {
+    br->r6_block = 1;
+    br->stats.sb_guard_blocks++;
+    logf_(br, ISA8888_LOG_ERROR, "rule 6: the guard read of %04X before %s %s (%u us): "
+          "no more DDMA calls and no more card access; the channel is left as it is. "
+          "Close DOSBox-X and power the PC off before using the card again.",
+          hp, why, rc ? "failed" : "was slow", (unsigned)dt);
+    br->run.active = 0;
+    br->dead = 1;
+    return -1;
+  }
+  br->r6_wpend = 0;
+  {
+    uint32_t gap = br->cfg.sb_guard_gap_us == ISA8888_SB_GUARD_GAP_NONE ? 0u
+                 : br->cfg.sb_guard_gap_us ? br->cfg.sb_guard_gap_us : 10000u;
+    uint64_t until = t0 + dt + gap;
+    if (gap) {
+      if (gap >= 3000u && br->be.sleep_ms)
+        br->be.sleep_ms(br->be.ctx, (gap - 1000u) / 1000u);
+      if (br->be.spin_us) {
+        uint64_t now = br->be.now_us(br->be.ctx);
+        if (now < until)
+          br->be.spin_us(br->be.ctx, (uint32_t)(until - now));
+      } else {
+        while (br->be.now_us(br->be.ctx) < until) {
+        }
+      }
+      br->stats.sb_guard_wait_us += gap;
+    }
+  }
+  return 0;
+}
+
 /* Rule 2 + 4: tear the channel down, go dead if the bridge vanished. */
 static void ddma_finish(isa8888_bridge *br) {
   int gone = 0;
   if (!br->armed)
     return;
+  if (r6_guard(br, "ddma-finish") != 0) {
+    br->armed = 0; /* not ours any more; the backend watchdog will not touch it either */
+    return;
+  }
   br->armed = 0;
   br->stats.ddma_finishes++;
   if (br->be.ddma_finish(br->be.ctx, &gone) != 0 || gone) {
@@ -282,6 +412,8 @@ static int ddma_arm(isa8888_bridge *br, const uint8_t *data, uint32_t n,
     return -1;
   }
   memcpy(br->shadow, data, n);
+  if (r6_guard(br, "ddma-arm") != 0)
+    return -1;
   if (br->be.ddma_arm_start(br->be.ctx, (unsigned)br->cfg.dma, n,
                             deadline_us) != 0) {
     logf_(br, ISA8888_LOG_ERROR, "ddma arm/start failed (ch %d, %u bytes)",
@@ -1227,6 +1359,99 @@ static uint32_t usec_for(uint32_t bytes, uint32_t rate) {
   return (uint32_t)(((uint64_t)bytes * 1000000u) / rate);
 }
 
+/* Rule 5 timings.  The card holds at most one request after D0h or a DSP
+   reset; a live channel serves it within microseconds (one DDMA cycle). */
+#define SB_DRQ_SETTLE_US 2000u
+/* DAh: finish this long after the estimated end of the last block, so the
+   card is past its last byte even if its clock runs a little slow. */
+#define SB_STOP_GUARD_US 50000u
+#define SB_HOLD_RING 4096u
+
+static void sb_wait_until(isa8888_bridge *br, uint64_t t) {
+  uint64_t now = br->be.now_us(br->be.ctx);
+  if (now >= t)
+    return;
+  if (br->be.spin_us)
+    br->be.spin_us(br->be.ctx, (uint32_t)(t - now));
+  else if (br->be.sleep_ms)
+    br->be.sleep_ms(br->be.ctx, (uint32_t)((t - now + 999u) / 1000u));
+}
+
+/* Rule 5 stop by the bridge itself (emulator exit, slow-access stop): a DSP
+   reset while the channel is live, then SB_DRQ_SETTLE_US for the live
+   channel to serve the card's last request.  The caller finishes. */
+static void sb_card_stop(isa8888_bridge *br, const char *why) {
+  uint16_t rp = (uint16_t)(br->cfg.base + SB_RESET);
+  if (br->in_card_stop || br->dead || !br->armed)
+    return;
+  br->in_card_stop = 1;
+  logf_(br, ISA8888_LOG_INFO,
+        "SB %s: DSP reset while the DMA channel is still live, then %u us for "
+        "the card's last request, then finish", why, SB_DRQ_SETTLE_US);
+  raw_write(br, rp, 0x01);
+  sb_wait_until(br, br->be.now_us(br->be.ctx) + 10u);
+  raw_write(br, rp, 0x00);
+  sb_wait_until(br, br->be.now_us(br->be.ctx) + SB_DRQ_SETTLE_US);
+  br->stats.sb_card_stops++;
+  br->in_card_stop = 0;
+}
+
+static void sb_arm_segment(isa8888_bridge *br);
+
+/* Rule 5: the guest masked its channel (or has not unmasked it yet) while
+   the card may ask for bytes.  A real 8237 would just leave DREQ waiting;
+   here the real channel stays live and the card hears silence until the
+   guest unmasks, stops or resets the card.  A ring stays armed (its data
+   becomes silence); otherwise a silence buffer is armed (finish + arm, the
+   short gap of a segment boundary): an auto-init ring with sb ring, else a
+   segment that sb_service re-arms before it runs out. */
+static void sb_hold(isa8888_bridge *br) {
+  sb_run *r = &br->run;
+  uint32_t n;
+  int ring;
+  if (r->hold || br->dead || !br->dma_ok)
+    return;
+  if (r->ring && br->armed) {
+    n = r->ring_len;
+    memset(br->scratch, 0x80, n);
+    if (br->be.dma_write(br->be.ctx, 0, br->scratch, n) == 0)
+      memcpy(br->shadow, br->scratch, n);
+    ring = 1;
+  } else {
+    ring = br->cfg.sb_ring && br->be.ddma_arm_ring != NULL;
+    n = ring ? SB_HOLD_RING : br->buf_size;
+    if (n > br->buf_size)
+      n = br->buf_size;
+    memset(br->scratch, 0x80, n);
+    if (ring) {
+      if (br->armed)
+        ddma_finish(br);
+      if (br->dead)
+        return;
+      if (br->be.dma_write(br->be.ctx, 0, br->scratch, n) != 0 ||
+          r6_guard(br, "ddma ring arm (hold)") != 0 ||
+          br->be.ddma_arm_ring(br->be.ctx, (unsigned)br->cfg.dma, n) != 0) {
+        logf_(br, ISA8888_LOG_ERROR, "SB: could not keep the DMA channel live on "
+              "silence; the card's DREQ may stay pending (reboot before the next run)");
+        return;
+      }
+      memcpy(br->shadow, br->scratch, n);
+      br->armed = 1;
+      br->stats.ddma_arms++;
+    } else if (ddma_arm(br, br->scratch, n, 0) != 0) {
+      logf_(br, ISA8888_LOG_ERROR, "SB: could not keep the DMA channel live on "
+            "silence; the card's DREQ may stay pending (reboot before the next run)");
+      return;
+    }
+    r->ring = 0;
+  }
+  r->hold = 1;
+  r->hold_ring = ring;
+  r->hold_len = n;
+  r->hold_t0 = br->be.now_us(br->be.ctx);
+  br->stats.sb_holds++;
+}
+
 static void sb_arm_segment(isa8888_bridge *br) {
   sb_run *r = &br->run;
   isa8888_dma_state st;
@@ -1234,22 +1459,61 @@ static void sb_arm_segment(isa8888_bridge *br) {
   uint64_t now, deadline;
 
   r->wait_unmask = 0;
-  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0) {
-    r->active = 0;
-    return;
-  }
-  if (st.masked) {
+  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0 ||
+      st.masked || !dma_state_ok(br, &st)) {
+    /* Nothing to play from (yet): the card still asks once its command
+       lands, so keep the channel live on silence (rule 5) until the guest
+       unmasks a usable channel, stops or resets the card. */
     r->wait_unmask = 1;
+    sb_hold(br);
     return;
   }
-  if (!dma_state_ok(br, &st)) {
-    r->active = 0;
-    return;
-  }
+  r->hold = 0;
+  r->hold_ring = 0;
   map_from_state(&r->map, &st);
 
   if (r->into_block >= r->block)
     r->into_block %= r->block;
+  r->ring = 0;
+  /* Ring: only from the top of the guest's auto-init buffer, so the IT8888's
+     reload address is the guest's base address (a real 8237 reloads there). */
+  if (r->autoinit && br->cfg.sb_ring && br->be.ddma_arm_ring && st.autoinit &&
+      st.cur_addr == st.base_addr && st.cur_count == st.base_count &&
+      r->map.base_len <= br->buf_size && r->map.base_len >= 64u) {
+    r->ring_len = r->map.base_len;
+    stream_read(br, &r->map, 0, br->scratch, r->ring_len);
+    if (br->dead || !br->dma_ok)
+      goto fail;
+    if (br->armed)
+      ddma_finish(br);
+    if (br->dead)
+      goto fail;
+    if (br->be.dma_write(br->be.ctx, 0, br->scratch, r->ring_len) != 0) {
+      logf_(br, ISA8888_LOG_ERROR, "host DMA buffer write of %u bytes failed",
+            (unsigned)r->ring_len);
+      goto fail;
+    }
+    memcpy(br->shadow, br->scratch, r->ring_len);
+    if (r6_guard(br, "ddma ring arm") != 0)
+      goto fail;
+    if (br->be.ddma_arm_ring(br->be.ctx, (unsigned)br->cfg.dma, r->ring_len) != 0) {
+      logf_(br, ISA8888_LOG_ERROR, "ddma auto-init ring arm failed (ch %d, %u bytes)",
+            br->cfg.dma, (unsigned)r->ring_len);
+      goto fail;
+    }
+    br->armed = 1;
+    br->stats.ddma_arms++;
+    br->stats.sb_ring_arms++;
+    r->ring = 1;
+    r->seg_len = r->armed_len = r->ring_len;
+    r->reported = 0;
+    r->t0 = br->be.now_us(br->be.ctx);
+    br->sb_just_started = 1;
+    return;
+  fail:
+    r->active = 0;
+    return;
+  }
   if (r->autoinit) {
     /* Whole blocks up to sb_run_max, so the segment ends on an IRQ. */
     uint32_t k = br->cfg.sb_run_max / r->block;
@@ -1295,6 +1559,8 @@ static uint32_t sb_estimate(isa8888_bridge *br, uint64_t now, uint64_t *el) {
   uint32_t cap = r->silence ? r->block : r->armed_len;
   if (el)
     *el = elapsed;
+  if (r->ring) /* never ends by itself; 2^32 bytes is days of audio */
+    return est > 0xFFFFFFF0u ? 0xFFFFFFF0u : (uint32_t)est;
   return est > cap ? cap : (uint32_t)est;
 }
 
@@ -1341,14 +1607,56 @@ static void sb_refresh(isa8888_bridge *br, uint32_t est) {
     memcpy(br->shadow + est + first, br->scratch + first, last - first + 1);
 }
 
+/* Ring: the IT8888 reads the host buffer as a real 8237 would read guest
+   memory, live.  Mirror every guest change into it (one span per call). */
+static void sb_ring_refresh(isa8888_bridge *br) {
+  sb_run *r = &br->run;
+  uint32_t first, last, n = r->ring_len;
+  stream_read(br, &r->map, 0, br->scratch, n);
+  if (memcmp(br->scratch, br->shadow, n) == 0)
+    return;
+  first = 0;
+  while (br->scratch[first] == br->shadow[first])
+    first++;
+  last = n - 1;
+  while (br->scratch[last] == br->shadow[last])
+    last--;
+  if (br->be.dma_write(br->be.ctx, first, br->scratch + first,
+                       last - first + 1) == 0) {
+    memcpy(br->shadow + first, br->scratch + first, last - first + 1);
+    br->stats.sb_ring_writes++;
+  }
+}
+
 static void sb_service(isa8888_bridge *br) {
   sb_run *r = &br->run;
   uint64_t now, elapsed;
   uint32_t est;
 
-  if (!r->active || r->paused || r->wait_unmask)
+  if (!r->active)
     return;
   now = br->be.now_us(br->be.ctx);
+  if (r->stopping) {
+    /* DAh: the card is past its last byte; finish (rule 5). */
+    if (now >= r->stop_at) {
+      ddma_finish(br);
+      r->active = 0;
+      r->stopping = 0;
+    }
+    return;
+  }
+  if (r->hold) {
+    /* Silence segment: re-arm before the card reaches its end. */
+    if (!r->hold_ring && br->armed &&
+        now - r->hold_t0 >= (uint64_t)usec_for(r->hold_len / 4u * 3u, r->rate ? r->rate : 11025u)) {
+      memset(br->scratch, 0x80, r->hold_len);
+      if (ddma_arm(br, br->scratch, r->hold_len, 0) == 0)
+        r->hold_t0 = br->be.now_us(br->be.ctx);
+    }
+    return;
+  }
+  if (r->paused || r->wait_unmask)
+    return;
   est = sb_estimate(br, now, &elapsed);
 
   if (r->silence) {
@@ -1381,11 +1689,42 @@ static void sb_service(isa8888_bridge *br) {
     return;
   }
 
+  if (r->ring) {
+    unsigned crossed = sb_account(br, est);
+    if (crossed && r->exit_auto) {
+      /* Rule 5: the card's last block ends within one block of here (its
+         block phase can differ from ours after a silence hold); finish
+         after that.  The ring keeps feeding it meanwhile. */
+      r->stopping = 1;
+      r->stop_at = now + usec_for(r->block, r->rate) + SB_STOP_GUARD_US;
+      irq_raise(br);
+      return;
+    }
+    sb_ring_refresh(br);
+    if (crossed)
+      irq_raise(br);
+    return;
+  }
+
   /* Auto-init. */
   {
     unsigned crossed = sb_account(br, est);
     if (crossed && r->exit_auto) {
-      sb_stop(br);
+      /* Rule 5: as for the ring, finish one block + guard from here.  The
+         segment must still hold a block or more for the card's last bytes:
+         if not, re-arm from the 8237 shadow first (segment boundary). */
+      if (r->armed_len < est + r->block + 1024u) {
+        ddma_finish(br);
+        if (br->dead) {
+          r->active = 0;
+          return;
+        }
+        sb_arm_segment(br);
+        if (!r->active)
+          return;
+      }
+      r->stopping = 1;
+      r->stop_at = br->be.now_us(br->be.ctx) + usec_for(r->block, r->rate) + SB_STOP_GUARD_US;
       irq_raise(br);
       return;
     }
@@ -1435,15 +1774,16 @@ static void sb_start(isa8888_bridge *br, int autoinit, uint32_t bytes,
   sb_arm_segment(br);
 }
 
+/* D0h.  The card stops after one more byte, which the still-live channel
+   serves (rule 5): no finish here, ring or segment.  The clock stops. */
 static void sb_pause(isa8888_bridge *br) {
   sb_run *r = &br->run;
-  if (!r->active || r->paused || r->silence)
+  if (!r->active || r->paused || r->silence || r->stopping)
     return;
-  if (!r->wait_unmask && br->armed) {
+  if (!r->wait_unmask && !r->hold && br->armed) {
     uint32_t est = sb_estimate(br, br->be.now_us(br->be.ctx), NULL);
-    if (est > r->seg_len)
+    if (!r->ring && est > r->seg_len)
       est = r->seg_len;
-    ddma_finish(br);
     sb_account(br, est);
   }
   r->paused = 1;
@@ -1454,6 +1794,15 @@ static void sb_continue(isa8888_bridge *br) {
   if (!r->active || !r->paused)
     return;
   r->paused = 0;
+  /* The card asks again once D4h lands.  sb_arm_segment looks at the guest's
+     channel: still masked -> silence hold (rule 5), else re-arm from the
+     8237 shadow (the old segment's finish is safe: the card was idle). */
+  if (r->ring && br->armed && !r->hold && !r->wait_unmask) {
+    /* Resume the clock where the pause left the 8237 shadow. */
+    r->t0 = br->be.now_us(br->be.ctx) -
+            ((uint64_t)r->reported * 1000000u) / r->rate;
+    return;
+  }
   sb_arm_segment(br);
 }
 
@@ -1550,6 +1899,10 @@ static void sb_exec(isa8888_bridge *br) {
 }
 
 static void sb_dsp_reset(isa8888_bridge *br) {
+  /* The guest's reset 1 reached the card while the channel was live: give
+     that channel time to serve the card's last request (rule 5). */
+  if (br->run.active && br->armed && br->t_reset_hi)
+    sb_wait_until(br, br->t_reset_hi + SB_DRQ_SETTLE_US);
   sb_stop(br);
   br->dsp_in_cmd = 0;
   br->dsp_highspeed = 0;
@@ -1588,6 +1941,8 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
     }
   }
   raw_write(br, port, val);
+  if (off == SB_RESET && (val & 1))
+    br->t_reset_hi = br->be.now_us(br->be.ctx);
   /* The card starts clocking when the last command byte lands. */
   if (br->sb_just_started && br->run.active)
     br->run.t0 = br->be.now_us(br->be.ctx);
@@ -1619,6 +1974,7 @@ void isa8888_config_defaults(isa8888_config *cfg, int card) {
     cfg->base = 0x220;
     cfg->irq = 5;
     cfg->dma = 1;
+    cfg->slow_stop_us = 20000; /* sb-step-test's 20 ms stop */
   }
 }
 
@@ -1906,12 +2262,16 @@ void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked) {
     if (!r->active || r->silence)
       return;
     if (masked) {
-      /* The guest stopped the channel under a running transfer. */
-      if (br->armed)
-        ddma_finish(br);
+      /* The guest stopped the channel under a running transfer.  Rule 5:
+         no finish while the card may ask; it hears silence instead.  A
+         paused card is idle, a stopping one finishes its last block. */
       r->wait_unmask = 1;
-    } else if (r->wait_unmask && !r->paused) {
+      if (!r->paused && !r->stopping)
+        sb_hold(br);
+    } else if (r->wait_unmask && !r->paused && !r->stopping) {
       sb_arm_segment(br);
+    } else if (r->stopping) {
+      r->wait_unmask = 0;
     }
   }
 }
@@ -1937,7 +2297,14 @@ void isa8888_tick(isa8888_bridge *br) {
 }
 
 void isa8888_quiesce(isa8888_bridge *br) {
+  /* Rule 5: a playing (or held) card is stopped while its channel is live. */
+  if (br->cfg.card == ISA8888_CARD_SB && br->run.active && !br->run.silence)
+    sb_card_stop(br, "emulator letting go of the card");
   ddma_finish(br);
+  /* Rule 6: never leave a card write as the last cycle (the next process's
+     first config read would follow it: the 16:28 freeze). */
+  if (!br->dead)
+    r6_guard(br, "letting go of the card");
   br->run.active = 0;
   br->gus_kick_pending = 0;
 }

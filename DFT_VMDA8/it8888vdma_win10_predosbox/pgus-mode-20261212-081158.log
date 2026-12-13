@@ -1,0 +1,94 @@
+﻿08:11:58.562  pgus_set_sb_mode_safe: boot mode SB (5), check only, nothing written
+08:11:58.578  log: C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_win10_predosbox\pgus-mode-20261212-081158.log
+08:11:58.775  boot 2026-12-12T08:09:57.7905941-05:00: no card setup has run this boot
+08:11:58.775  marker: 2026-12-12T08:09:57.7905941-05:00 pgus-mode (from here on no other setup runs this boot, and this script will not repeat steps 1-2)
+08:11:58.791  step 1: init and the high bridge window, as on 12-11
+08:11:58.791  > it8888ctl.exe init
+08:11:58.869      exit 0, 64 ms (whole program run)
+08:11:58.869  > it8888ctl.exe bridge-iowin 0 28 3 0x8000 0x8fff
+08:11:58.900      bridge-iowin 0:28.3 0x8000-0x8fff
+08:11:58.900        command old=0x0404 new=0x0405
+08:11:58.900        io base  old=0xf0 upper=0x0000  new=0x80 upper=0x0000
+08:11:58.900        io limit old=0x00 upper=0x0000  new=0x80 upper=0x0000
+08:11:58.900        status=3320
+08:11:58.900      exit 0, 12 ms (whole program run)
+08:11:58.900  > it8888ctl.exe bridge-iowin 3 0 0 0x8000 0x8fff
+08:11:58.922      bridge-iowin 3:0.0 0x8000-0x8fff
+08:11:58.922        command old=0x0007 new=0x0007
+08:11:58.922        io base  old=0x00 upper=0x0000  new=0x80 upper=0x0000
+08:11:58.922        io limit old=0x00 upper=0x0000  new=0x80 upper=0x0000
+08:11:58.922        status=3320
+08:11:58.922      exit 0, 10 ms (whole program run)
+08:11:58.938  step 2: map the PicoGUS control port 1D0h at 81D0h (cfg60; nothing else uses cfg60 this boot)
+08:11:58.938  > it8888ctl.exe cfgwrite 0x60 4 0xe20081d0
+08:11:58.953      exit 0, 10 ms (whole program run)
+08:11:58.953  step 3: read-only check (timed; stops at the first access of 20 ms or more): protocol, firmware string, boot mode, SB settings
+08:11:58.953  > it8888ctl_dev.exe pgus-check log=C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_win10_predosbox\pgus-check-20261212-081158.log
+08:11:59.548      0.005 ms  pgus-check: read-only PicoGUS control port check at 81D0 (log C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_win10_predosbox\pgus-check-20261212-081158.log, flushed before every step)
+08:11:59.564      17.754 ms  select 01 (protocol): write 81D0 = CC, then 81D0 = 01
+08:11:59.564      26.924 ms  read 81D2 (protocol)
+08:11:59.564      36.101 ms    81D2 = 04
+08:11:59.564      42.149 ms  select 02 (firmware string): write 81D0 = CC, then 81D0 = 02
+08:11:59.564      52.520 ms  read 81D2 (firmware string byte)
+08:11:59.564      59.742 ms    81D2 = 70
+08:11:59.564      69.853 ms  read 81D2 (firmware string byte)
+08:11:59.579      76.840 ms    81D2 = 69
+08:11:59.579      82.503 ms  read 81D2 (firmware string byte)
+08:11:59.579      87.552 ms    81D2 = 63
+08:11:59.579      92.437 ms  read 81D2 (firmware string byte)
+08:11:59.579      97.386 ms    81D2 = 6F
+08:11:59.579      102.275 ms  read 81D2 (firmware string byte)
+08:11:59.579      107.194 ms    81D2 = 67
+08:11:59.595      111.992 ms  read 81D2 (firmware string byte)
+08:11:59.595      116.630 ms    81D2 = 75
+08:11:59.595      121.434 ms  read 81D2 (firmware string byte)
+08:11:59.595      126.412 ms    81D2 = 73
+08:11:59.595      131.140 ms  read 81D2 (firmware string byte)
+08:11:59.595      136.151 ms    81D2 = 2D
+08:11:59.611      141.186 ms  read 81D2 (firmware string byte)
+08:11:59.611      145.791 ms    81D2 = 67
+08:11:59.611      150.554 ms  read 81D2 (firmware string byte)
+08:11:59.611      155.230 ms    81D2 = 75
+08:11:59.611      159.871 ms  read 81D2 (firmware string byte)
+08:11:59.611      170.446 ms    81D2 = 73
+08:11:59.611      174.974 ms  read 81D2 (firmware string byte)
+08:11:59.626      179.551 ms    81D2 = 20
+08:11:59.626      184.200 ms  read 81D2 (firmware string byte)
+08:11:59.626      188.805 ms    81D2 = 76
+08:11:59.626      193.310 ms  read 81D2 (firmware string byte)
+08:11:59.626      197.744 ms    81D2 = 34
+08:11:59.626      202.266 ms  read 81D2 (firmware string byte)
+08:11:59.626      206.806 ms    81D2 = 2E
+08:11:59.642      211.391 ms  read 81D2 (firmware string byte)
+08:11:59.642      216.013 ms    81D2 = 31
+08:11:59.642      220.561 ms  read 81D2 (firmware string byte)
+08:11:59.642      225.204 ms    81D2 = 2E
+08:11:59.642      229.802 ms  read 81D2 (firmware string byte)
+08:11:59.642      234.343 ms    81D2 = 31
+08:11:59.658      238.732 ms  read 81D2 (firmware string byte)
+08:11:59.658      243.200 ms    81D2 = 00
+08:11:59.658      247.875 ms  select 03 (boot mode): write 81D0 = CC, then 81D0 = 03
+08:11:59.658      252.431 ms  read 81D2 (boot mode)
+08:11:59.658      256.857 ms    81D2 = 01
+08:11:59.658      266.898 ms  select 06 (SB port): write 81D0 = CC, then 81D0 = 06
+08:11:59.658      273.406 ms  read 81D1 (SB port low)
+08:11:59.658      277.991 ms    81D1 = 20
+08:11:59.658      282.587 ms  read 81D2 (SB port high)
+08:11:59.673      287.129 ms    81D2 = 02
+08:11:59.673      291.628 ms  select 31 (SB type): write 81D0 = CC, then 81D0 = 31
+08:11:59.673      296.209 ms  read 81D2 (SB type)
+08:11:59.673      300.825 ms    81D2 = 03
+08:11:59.673      305.407 ms  select 32 (SB IRQ): write 81D0 = CC, then 81D0 = 32
+08:11:59.673      310.144 ms  read 81D2 (SB IRQ)
+08:11:59.673      315.013 ms    81D2 = 05
+08:11:59.689      320.097 ms  select 33 (SB DMA): write 81D0 = CC, then 81D0 = 33
+08:11:59.689      325.241 ms  read 81D2 (SB DMA)
+08:11:59.689      330.494 ms    81D2 = 01
+08:11:59.689      335.661 ms  PGUS protocol=4
+08:11:59.689      340.741 ms  PGUS fwstring=picogus-gus v4.1.1
+08:11:59.689      345.742 ms  PGUS bootmode=1 (GUS)
+08:11:59.689      350.596 ms  PGUS sbport=220 sbtype=3 sbirq=5 sbdma=1
+08:11:59.689      355.449 ms  end: pgus-check OK, nothing written
+08:11:59.720  card: protocol 4, firmware 'picogus-gus v4.1.1', boot mode 1, SB port 220h type 3 IRQ 5 DMA 1
+08:11:59.720  check OK
+08:11:59.720  end: check done, nothing written to the card, no freeze. The windows stay open for this boot: paste this output, then (same boot) run with -WriteOnly, or shut down.

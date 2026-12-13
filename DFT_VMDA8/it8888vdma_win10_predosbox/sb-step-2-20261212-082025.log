@@ -1,0 +1,10 @@
+     0.011 ms  sb-step-test stage 2: DSP reset and version (port I/O only; stops if no SB DSP answers)
+    11.504 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    19.910 ms  log: sb-step-2-20261212-082025.log (flushed before every step; after a freeze the last line is the step that hung)
+    27.896 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 08:19:04
+    37.311 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    42.383 ms  preflight: cmd/status=02800007 cfg40=00000000 cfg44=00000000 cfg48=000200FF cfg4C=00020002 cfg50=00000003 cfg54=8C000000 cfg58=E4000220 cfg5C=E3000330 cfg60=E2000388 ddma ch1 base=0000 started=1
+    47.088 ms  preflight: FAIL - cfg40-54 differ from what init writes (83918381 83B183A1 83D30000 83F383E3 01FFF023 8C003F3F)
+    51.730 ms  preflight: FAIL - cfg58 is not E4008220 (SB 220h-22Fh at 8220h): run dev_sb_setup.ps1 once this boot
+    56.340 ms  preflight failed: nothing was sent to the card
+    60.903 ms  end: stage 2 refused by the preflight (nothing sent)

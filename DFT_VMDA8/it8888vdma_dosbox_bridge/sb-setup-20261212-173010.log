@@ -1,0 +1,25 @@
+﻿17:30:10.036  === ISA8888 SB-mode setup, once per boot ===
+17:30:10.051  log: C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_dosbox_bridge\sb-setup-20261212-173010.log
+17:30:11.255  Card setup (first run this boot):
+17:30:11.255  > it8888ctl.exe init
+17:30:11.318  > it8888ctl.exe bridge-iowin 0 28 3 0x8000 0x8fff
+17:30:11.349      bridge-iowin 0:28.3 0x8000-0x8fff
+17:30:11.349        command old=0x0404 new=0x0405
+17:30:11.364        io base  old=0xf0 upper=0x0000  new=0x80 upper=0x0000
+17:30:11.364        io limit old=0x00 upper=0x0000  new=0x80 upper=0x0000
+17:30:11.380        status=3320
+17:30:11.380  > it8888ctl.exe bridge-iowin 3 0 0 0x8000 0x8fff
+17:30:11.380      bridge-iowin 3:0.0 0x8000-0x8fff
+17:30:11.396        command old=0x0007 new=0x0007
+17:30:11.396        io base  old=0x00 upper=0x0000  new=0x80 upper=0x0000
+17:30:11.396        io limit old=0x00 upper=0x0000  new=0x80 upper=0x0000
+17:30:11.396        status=3320
+17:30:11.396  Windows (GUS-like, proven 2026-12-12 E3): cfg5C = E3008340 (as GUS), cfg60 = E4008220 (SB 220h-22Fh at 8220h). cfg58 is not written.
+17:30:11.396  > it8888ctl.exe cfgwrite 0x5C 4 0xe3008340
+17:30:11.411  > it8888ctl.exe cfgwrite 0x60 4 0xe4008220
+17:30:11.427  marker: 2026-12-12T17:27:31.8275679-05:00 sb
+17:30:11.427  > it8888ctl_dev.exe aspm off
+17:30:11.614    link control @50 = 0003: ASPM=3 (L0s+L1), common clock=0; link status 7011: x1 gen1
+17:30:11.614    writing link control 0003 -> 0000 (only bits 1:0 differ)
+17:30:11.614    read back 0000: ASPM=0 (took)
+17:30:11.614  end: SB setup done. Next, from ..\it8888vdma_win10_predosbox: .\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe sb-step-test 2

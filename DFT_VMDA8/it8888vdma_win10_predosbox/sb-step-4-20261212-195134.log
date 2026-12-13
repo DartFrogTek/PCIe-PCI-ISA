@@ -1,0 +1,39 @@
+     0.009 ms  sb-step-test stage 4: one single-cycle DMA tone, nothing on the bus while it plays
+    10.814 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    20.482 ms  rule 6: after a card write, one read of 822C, then 10 ms off the bus, before any config or DDMA call (guardgap=)
+    26.780 ms  log: sb-step-4-20261212-195134.log (flushed before every step; after a freeze the last line is the step that hung)
+    42.106 ms  card-state marker (2026-12-12 19:26:26 sb-step-test stage 7, log sb-step-7-20261212-192626.log): cardoff=1 says the card has been without power since; marker removed
+    60.356 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 19:47:11
+    64.664 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    69.216 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 ddma ch1 base=8390 started=1
+    73.627 ms  preflight: 8220-822F mapped by cfg60 = E4008220
+    78.206 ms  preflight: DMA buffer 65536 bytes at 0xff0000
+    82.775 ms  preflight: OK
+    87.309 ms  check: read 822E (DSP read status) once
+    92.565 ms  check:   822E = 7F
+    97.193 ms  DSP reset: 8226 = 01
+   118.093 ms  DSP reset: 8226 = 00
+   122.658 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+   128.673 ms  DSP read: AA
+   133.462 ms  DSP write E1 (version): wait for 822C bit 7 clear, then write it
+   138.001 ms  DSP read (version major): wait for 822E bit 7 set, then read 822A
+   142.486 ms  DSP read: 02
+   147.045 ms  DSP read (version minor): wait for 822E bit 7 set, then read 822A
+   151.593 ms  DSP read: 01
+   156.091 ms  DSP version 2.01 (SB 2.0)
+   160.886 ms  DMA_WRITE 2048 bytes of a 440 Hz square wave into the host buffer
+   165.389 ms  DSP write D1 (speaker on): wait for 822C bit 7 clear, then write it
+   170.785 ms  DSP write 40 (set time constant): wait for 822C bit 7 clear, then write it
+   175.251 ms  DSP write A6 (time constant): wait for 822C bit 7 clear, then write it
+   179.729 ms  #1 gate: timed raw config read 00h before the DDMA window
+   184.175 ms  rule 6: guard read 822C = 7F in 0.026 ms (last card access was a write to 822C; next: ioctl 88882004)
+   194.194 ms  #1 gate:   00h = FFFFFFFF in 0.046 ms (the known lost first cycle, fast)
+   198.746 ms  #1 DDMA_ARM ch1 count 2048 (master clear, address/count/command/mode; channel stays masked)
+   203.251 ms  #1 DDMA_START (unmask: the channel goes live; the card asks only once its DSP command is complete)
+   207.660 ms  DSP write 14 (8-bit single-cycle DMA output): wait for 822C bit 7 clear, then write it
+   212.075 ms  DSP write FF (length-1 low): wait for 822C bit 7 clear, then write it
+   217.311 ms  DSP write 07 (length-1 high: the card starts asking for data): wait for 822C bit 7 clear, then write it
+   221.858 ms  #1 playing 2048 bytes, 184.3 ms at 11111 Hz
+   226.809 ms  #1 nothing on the bus for 184 ms
+   426.518 ms  #1 throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+   432.814 ms  rule 6: guard read 822C = 7F in 0.018 ms (last card access was a write to 822C; next: ioctl 88882004)

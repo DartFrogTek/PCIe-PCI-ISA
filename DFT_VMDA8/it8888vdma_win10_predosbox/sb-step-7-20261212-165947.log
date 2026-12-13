@@ -1,0 +1,32 @@
+     0.011 ms  sb-step-test stage 7: auto-init DMA (48h + 1Ch) for seconds=, re-armed in segments like the bridge
+    11.024 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    20.258 ms  log: sb-step-7-20261212-165947.log (flushed before every step; after a freeze the last line is the step that hung)
+    26.517 ms  stage 7 mode=autoinit (8237 auto-init ring, never re-armed) refill=0 via=auto
+    35.866 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    40.601 ms  auto-init via the installed driver's DDMA_ARM, then one write of the 8237 mode register (8390h+0Bh) with bit 4 added, after a throw-away config read
+    47.081 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 16:29:08
+    51.610 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    56.068 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 ddma ch1 base=8390 started=1
+    60.353 ms  preflight: 8220-822F mapped by cfg60 = E4008220
+    64.647 ms  preflight: DMA buffer 65536 bytes at 0xff0000
+    69.007 ms  preflight: OK
+    73.276 ms  check: read 822E (DSP read status) once
+    77.571 ms  check:   822E = 7F
+    81.701 ms  DSP reset: 8226 = 01
+    91.944 ms  DSP reset: 8226 = 00
+    96.489 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+   100.809 ms  DSP read: AA
+   106.887 ms  DSP write E1 (version): wait for 822C bit 7 clear, then write it
+   111.451 ms  DSP read (version major): wait for 822E bit 7 set, then read 822A
+   115.869 ms  DSP read: 02
+   120.482 ms  DSP read (version minor): wait for 822E bit 7 set, then read 822A
+   124.997 ms  DSP read: 01
+   129.468 ms  DSP version 2.01 (SB 2.0)
+   134.143 ms  DSP write D1 (speaker on): wait for 822C bit 7 clear, then write it
+   138.588 ms  DSP write 40 (set time constant): wait for 822C bit 7 clear, then write it
+   142.923 ms  DSP write A6 (time constant): wait for 822C bit 7 clear, then write it
+   147.549 ms  DMA_WRITE the ring: 16384 bytes (8 blocks of 2048), steady 440.13 Hz square wave of whole periods, continuous phase across the wrap
+   152.173 ms  DSP write 48 (set block size): wait for 822C bit 7 clear, then write it
+   156.675 ms  DSP write FF (block-1 low): wait for 822C bit 7 clear, then write it
+   161.242 ms  DSP write 07 (block-1 high): wait for 822C bit 7 clear, then write it
+   165.797 ms  ring DDMA_ARM ch1 count 16384 (mode 49h, as always) (master clear, address/count/command/mode; channel stays masked)

@@ -1,0 +1,48 @@
+     0.002 ms  port-cfg-probe: ONE write 822C = E1 (and the then= read), then raw config reads 00h, 00h, 04h
+     9.974 ms  options: wait=0 ms between the card access and the first config read; status=1; again=0 s
+    18.865 ms  options: then=: 4 read(s) after the card access, before the config check (first 822E)
+    24.814 ms  log: port-cfg-probe-822C-20261212-183731.log (flushed before every step; after a freeze the last line is the step that hung)
+    37.166 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 18:30:18
+    42.070 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    46.580 ms  preflight: settle read, GET_INFO, config 58h-6Ch (driver path)
+    51.250 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 cfg64=00000000 cfg68=00000000 cfg6C=00000000 started=1
+    55.919 ms  preflight: 822C is mapped by cfg60 (fast DEVSEL, 16 bytes at 8220)
+    61.447 ms  preflight: OK
+    66.106 ms  status (before the card access): root port 0:28.3 and IT8893 (buses 0 and 2 only; the IT8888 is not read)
+    71.120 ms    RP status 0010: recv-master-abort=0 recv-target-abort=0 signaled-SERR=0
+    75.754 ms    RP secondary status 0000: recv-master-abort=0 recv-target-abort=0 recv-SERR=0 (bus 2)
+    80.043 ms    RP device status 0010: corr=0 nonfatal=0 fatal=0 unsupported-req=0 transaction-pending=0
+    84.392 ms    RP device control 2 0400: completion timeout value 0, disabled=0
+    88.793 ms    RP link control 0000 (ASPM=0); link status 3011: x1 gen1 training=0 DLL-active=1
+    93.523 ms    RP root status 00000000 (AER, extended config 100h+, is not reachable through this driver path)
+    98.239 ms    IT8893 status 0010: recv-master-abort=0 recv-target-abort=0
+   102.912 ms    IT8893 secondary status 2220: recv-master-abort=1 recv-target-abort=0 signaled-target-abort=0
+   107.581 ms    IT8893 bridge control 0200: discard-status=0 (a delayed completion was discarded by the discard timer)
+   112.261 ms  card: write 822C = E1 (the one write)
+   117.346 ms  card:   done in 0.362 ms
+   121.840 ms  card: read 822E (then= read)
+   126.342 ms  card:   822E = FF in 0.027 ms
+   130.838 ms  card: read 822A (then= read)
+   135.291 ms  card:   822A = 02 in 0.009 ms
+   139.716 ms  card: read 822E (then= read)
+   145.436 ms  card:   822E = FF in 0.018 ms
+   149.972 ms  card: read 822A (then= read)
+   154.530 ms  card:   822A = 01 in 0.018 ms
+   158.984 ms    config check after write 822C, 4 read(s), last 822A
+   163.855 ms    cfg (i): raw (one cycle) config read 00h
+   168.558 ms    cfg (i): = FFFFFFFF in 0.027 ms (the known lost first config cycle after I/O; not a failure)
+   173.194 ms    cfg (ii): raw (one cycle) config read 00h
+   177.895 ms    cfg (ii): = 88881283 in 0.028 ms
+   182.518 ms    cfg (iii): raw (one cycle) config read 04h
+   187.007 ms    cfg (iii): = 02800007 in 0.027 ms
+   192.164 ms  status (after the check): root port 0:28.3 and IT8893 (buses 0 and 2 only; the IT8888 is not read)
+   196.755 ms    RP status 0010: recv-master-abort=0 recv-target-abort=0 signaled-SERR=0
+   201.281 ms    RP secondary status 2000: recv-master-abort=1 recv-target-abort=0 recv-SERR=0 (bus 2)
+   205.828 ms    RP device status 0010: corr=0 nonfatal=0 fatal=0 unsupported-req=0 transaction-pending=0
+   210.362 ms    RP device control 2 0400: completion timeout value 0, disabled=0
+   214.890 ms    RP link control 0000 (ASPM=0); link status 3011: x1 gen1 training=0 DLL-active=1
+   219.345 ms    RP root status 00000000 (AER, extended config 100h+, is not reachable through this driver path)
+   223.978 ms    IT8893 status 0010: recv-master-abort=0 recv-target-abort=0
+   228.478 ms    IT8893 secondary status 2220: recv-master-abort=1 recv-target-abort=0 signaled-target-abort=0
+   233.084 ms    IT8893 bridge control 0200: discard-status=0 (a delayed completion was discarded by the discard timer)
+   237.702 ms  end: port-cfg-probe done: all three config reads fast, no freeze

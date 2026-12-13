@@ -1,0 +1,95 @@
+     0.000 ms  port-cfg-probe: ONE write 822C = E1 (and the then= read), then raw config reads 00h, 00h, 04h
+    16.603 ms  options: wait=10 ms between the card access and the first config read; status=0; again=0 s
+    22.580 ms  rule 6 on: after a write to 8220-822F, one read of 822C comes before any config or DDMA-window access
+    31.836 ms  options: repeat=5 (card access and config check, stopping at the first slow read)
+    39.284 ms  options: then=: 1 read(s) after the card access, before the config check (first 822C)
+    51.040 ms  options: wgap=10 ms (last write to the then= reads), gap=15 ms (last read to the config check), drain=1: lines buffered from the card access to the end of the check
+    55.875 ms  options: rule 6 guardgap=10 ms
+    61.359 ms  log: port-cfg-probe-822C-20261212-194913.log (flushed before every step; after a freeze the last line is the step that hung)
+    67.544 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 19:47:11
+    72.163 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    76.775 ms  preflight: settle read, GET_INFO, config 58h-6Ch (driver path)
+    81.573 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 cfg64=00000000 cfg68=00000000 cfg6C=00000000 started=1
+    87.778 ms  preflight: 822C is mapped by cfg60 (fast DEVSEL, 16 bytes at 8220)
+    92.885 ms  preflight: OK
+    97.554 ms  repeat 1 of 5
+   102.249 ms  tight section: the card access, wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   118.041 ms  card: write 822C = E1 (the one write)
+   118.101 ms  card:   done in 0.025 ms
+   128.108 ms  waited 10.000 ms off the bus after the card access (no log line in between; buffered)
+   128.113 ms  card: read 822C (then= read)
+   128.130 ms  card:   822C = 7F in 0.016 ms
+   128.177 ms  drain (drain=1): 2 stale byte(s) read from 822A: 02 01
+   143.178 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   143.181 ms    config check after write 822C, the wait, 1 read(s), last 822C
+   143.185 ms    cfg (i): raw (one cycle) config read 00h
+   143.197 ms    cfg (i): = FFFFFFFF in 0.010 ms (the known lost first config cycle after I/O; not a failure)
+   143.198 ms    cfg (ii): raw (one cycle) config read 00h
+   143.206 ms    cfg (ii): = 88881283 in 0.006 ms
+   143.207 ms    cfg (iii): raw (one cycle) config read 04h
+   143.215 ms    cfg (iii): = 02800007 in 0.007 ms
+   148.395 ms  repeat 2 of 5
+   152.820 ms  tight section: the card access, wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   157.228 ms  card: write 822C = E1 (the one write)
+   157.264 ms  card:   done in 0.017 ms
+   167.267 ms  waited 10.000 ms off the bus after the card access (no log line in between; buffered)
+   167.271 ms  card: read 822C (then= read)
+   167.281 ms  card:   822C = 7F in 0.009 ms
+   167.316 ms  drain (drain=1): 2 stale byte(s) read from 822A: 02 01
+   182.318 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   182.327 ms    config check after write 822C, the wait, 1 read(s), last 822C
+   182.328 ms    cfg (i): raw (one cycle) config read 00h
+   182.349 ms    cfg (i): = FFFFFFFF in 0.019 ms (the known lost first config cycle after I/O; not a failure)
+   182.351 ms    cfg (ii): raw (one cycle) config read 00h
+   182.359 ms    cfg (ii): = 88881283 in 0.007 ms
+   182.360 ms    cfg (iii): raw (one cycle) config read 04h
+   182.367 ms    cfg (iii): = 02800007 in 0.006 ms
+   186.923 ms  repeat 3 of 5
+   191.441 ms  tight section: the card access, wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   195.891 ms  card: write 822C = E1 (the one write)
+   195.924 ms  card:   done in 0.020 ms
+   205.939 ms  waited 10.000 ms off the bus after the card access (no log line in between; buffered)
+   205.945 ms  card: read 822C (then= read)
+   205.964 ms  card:   822C = 7F in 0.017 ms
+   205.999 ms  drain (drain=1): 2 stale byte(s) read from 822A: 02 01
+   221.000 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   221.002 ms    config check after write 822C, the wait, 1 read(s), last 822C
+   221.003 ms    cfg (i): raw (one cycle) config read 00h
+   221.013 ms    cfg (i): = FFFFFFFF in 0.009 ms (the known lost first config cycle after I/O; not a failure)
+   221.015 ms    cfg (ii): raw (one cycle) config read 00h
+   221.022 ms    cfg (ii): = 88881283 in 0.006 ms
+   221.024 ms    cfg (iii): raw (one cycle) config read 04h
+   221.031 ms    cfg (iii): = 02800007 in 0.006 ms
+   225.754 ms  repeat 4 of 5
+   230.289 ms  tight section: the card access, wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   234.697 ms  card: write 822C = E1 (the one write)
+   234.725 ms  card:   done in 0.014 ms
+   244.738 ms  waited 10.000 ms off the bus after the card access (no log line in between; buffered)
+   244.741 ms  card: read 822C (then= read)
+   244.753 ms  card:   822C = 7F in 0.011 ms
+   244.788 ms  drain (drain=1): 2 stale byte(s) read from 822A: 02 01
+   259.790 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   259.798 ms    config check after write 822C, the wait, 1 read(s), last 822C
+   259.799 ms    cfg (i): raw (one cycle) config read 00h
+   259.817 ms    cfg (i): = FFFFFFFF in 0.017 ms (the known lost first config cycle after I/O; not a failure)
+   259.819 ms    cfg (ii): raw (one cycle) config read 00h
+   259.827 ms    cfg (ii): = 88881283 in 0.007 ms
+   259.828 ms    cfg (iii): raw (one cycle) config read 04h
+   259.835 ms    cfg (iii): = 02800007 in 0.006 ms
+   264.426 ms  repeat 5 of 5
+   268.875 ms  tight section: the card access, wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   273.344 ms  card: write 822C = E1 (the one write)
+   273.369 ms  card:   done in 0.021 ms
+   283.373 ms  waited 10.000 ms off the bus after the card access (no log line in between; buffered)
+   283.377 ms  card: read 822C (then= read)
+   283.391 ms  card:   822C = FF in 0.012 ms
+   283.426 ms  drain (drain=1): 2 stale byte(s) read from 822A: 02 01
+   298.428 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   298.437 ms    config check after write 822C, the wait, 1 read(s), last 822C
+   298.438 ms    cfg (i): raw (one cycle) config read 00h
+   298.459 ms    cfg (i): = FFFFFFFF in 0.019 ms (the known lost first config cycle after I/O; not a failure)
+   298.461 ms    cfg (ii): raw (one cycle) config read 00h
+   298.468 ms    cfg (ii): = 88881283 in 0.007 ms
+   298.469 ms    cfg (iii): raw (one cycle) config read 04h
+   298.477 ms    cfg (iii): = 02800007 in 0.006 ms
+   303.467 ms  end: port-cfg-probe done: all three config reads fast, no freeze

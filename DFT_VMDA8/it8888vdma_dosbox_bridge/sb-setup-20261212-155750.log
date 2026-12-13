@@ -1,0 +1,25 @@
+﻿15:57:50.348  === ISA8888 SB-mode setup, once per boot ===
+15:57:50.364  log: C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_dosbox_bridge\sb-setup-20261212-155750.log
+15:57:51.661  Card setup (first run this boot):
+15:57:51.676  > it8888ctl.exe init
+15:57:51.739  > it8888ctl.exe bridge-iowin 0 28 3 0x8000 0x8fff
+15:57:51.770      bridge-iowin 0:28.3 0x8000-0x8fff
+15:57:51.770        command old=0x0404 new=0x0405
+15:57:51.770        io base  old=0xf0 upper=0x0000  new=0x80 upper=0x0000
+15:57:51.770        io limit old=0x00 upper=0x0000  new=0x80 upper=0x0000
+15:57:51.770        status=3320
+15:57:51.770  > it8888ctl.exe bridge-iowin 3 0 0 0x8000 0x8fff
+15:57:51.786      bridge-iowin 3:0.0 0x8000-0x8fff
+15:57:51.786        command old=0x0007 new=0x0007
+15:57:51.786        io base  old=0x00 upper=0x0000  new=0x80 upper=0x0000
+15:57:51.786        io limit old=0x00 upper=0x0000  new=0x80 upper=0x0000
+15:57:51.801        status=3320
+15:57:51.801  GUS-like windows (-GusLikeWindows): cfg5C = E3008340 (as GUS), cfg60 = E4008220 (SB 220h-22Fh at 8220h). cfg58 is not written.
+15:57:51.801  > it8888ctl.exe cfgwrite 0x5C 4 0xe3008340
+15:57:51.817  > it8888ctl.exe cfgwrite 0x60 4 0xe4008220
+15:57:51.833  marker: 2026-12-12T15:57:07.7935081-05:00 sb
+15:57:51.833  > it8888ctl_dev.exe aspm off
+15:57:52.020    link control @50 = 0003: ASPM=3 (L0s+L1), common clock=0; link status 7011: x1 gen1
+15:57:52.020    writing link control 0003 -> 0000 (only bits 1:0 differ)
+15:57:52.020    read back 0000: ASPM=0 (took)
+15:57:52.020  end: SB setup done (GUS-like windows). Next, from ..\it8888vdma_win10_predosbox, only what was agreed for this boot (E3: .\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe port-cfg-probe 0x822E)

@@ -1,0 +1,14 @@
+     0.011 ms  sb-step-test stage 2: DSP reset and version (port I/O only; stops if no SB DSP answers)
+    13.402 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    20.550 ms  log: sb-step-2-20261212-083450.log (flushed before every step; after a freeze the last line is the step that hung)
+    31.708 ms  freeze probe: probe=each cfgafter=set (stops at the first refusal, all-ones after the first read, or access of 20 ms or more)
+    42.618 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 08:22:45
+    47.424 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    52.092 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4008220 cfg5C=E3000330 cfg60=E2000388 ddma ch1 base=8390 started=1
+    56.761 ms  preflight: OK
+    61.350 ms  card: read 822E (DSP read status)
+    65.769 ms  card:   822E = 7F in 0.016 ms
+    70.731 ms    config check after read 822E
+    75.298 ms    cfg (i): raw (one cycle) config read 00h
+   125.223 ms    cfg (i): SLOW 45.500 ms (= FFFFFFFF): stopping, no more card or config access
+   129.811 ms  end: stage 2 STOPPED on an error (see above)

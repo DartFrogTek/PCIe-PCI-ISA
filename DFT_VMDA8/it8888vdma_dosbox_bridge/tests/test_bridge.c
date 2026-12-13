@@ -42,12 +42,17 @@ typedef struct sim {
   unsigned arm_ch;
   int finish_gone; /* make the next finish report a dead bridge */
   unsigned arms, finishes;
+  int ring_mode;      /* armed with 8237 auto-init: wraps to 0 at the count */
+  uint32_t io_stall_us; /* the next port read takes this long */
+  unsigned ring_arms;
 
   /* rule police */
   int tc_seen_unfinished; /* bridge saw TC and has not finished yet */
   unsigned v_io_after_tc;
   unsigned v_overrun;      /* card wanted a byte past the armed count */
-  unsigned v_early_finish; /* finish cut a single-cycle block short */
+  unsigned v_early_finish; /* finish cut a single-cycle block short (and no re-arm followed) */
+  int early_pending;       /* such a finish, waiting to see whether an arm follows at once */
+  uint64_t early_at;
   unsigned v_bad_port;
   uint16_t last_port; /* last real port the bridge touched */
   uint8_t last_wval;  /* last value written */
@@ -84,6 +89,21 @@ typedef struct sim {
   uint8_t *played;
   uint32_t played_n, played_cap;
   uint64_t s_stall_us;
+  /* card DREQ (PicoGUS v4.1.1 sbdsp.cpp): a byte request outstanding.  D0h
+     and a DSP reset stop playing but keep it until one more byte is served;
+     only a block end with auto-init off (single cycle, DAh) drops it. */
+  int s_req;
+  uint64_t strand_since;   /* request pending with no live channel since */
+  int strand_flag;
+  unsigned v_strand;       /* request left pending > 20 ms under no live channel */
+  unsigned s_resets;       /* DSP reset writes (2x6h = 1) the card saw */
+  unsigned s_resets_live;  /* ... of them while the channel was live */
+  /* rule 6 (2026-12-12, port-cfg-probe 12/12 vs 3/3): in SB mode a DDMA call
+     (the driver's config read and window writes) as the next bus cycle after
+     a card write wedges the IT8888/IT8893. */
+  int r6_lastw;            /* the last card access was a write */
+  unsigned v_wedge;        /* DDMA calls (or a next process) right after a card write */
+  uint32_t r6_stall_us;    /* the next read that follows a card write takes this long */
 
   /* emulator side */
   uint8_t ram[1 << 20];
@@ -119,12 +139,38 @@ static void sim_gus_advance(sim *s) {
   }
 }
 
+static int sim_sb_live(const sim *s) {
+  return s->armed && (s->ring_mode || s->pos < s->count);
+}
+
+static void sim_sb_strand(sim *s) {
+  if (s->s_req && !sim_sb_live(s)) {
+    if (!s->strand_since)
+      s->strand_since = s->now ? s->now : 1;
+    else if (s->now - s->strand_since > 20000u && !s->strand_flag) {
+      s->v_strand++;
+      s->strand_flag = 1;
+    }
+  } else {
+    s->strand_since = 0;
+    s->strand_flag = 0;
+  }
+}
+
 static void sim_sb_advance(sim *s) {
   uint64_t dt = s->now - s->s_last;
   uint64_t bytes;
   s->s_last = s->now;
-  if (!s->s_playing)
+  if (!s->s_playing) {
+    if (s->s_req && sim_sb_live(s)) { /* the live channel serves the last request */
+      if (s->pos >= s->count)
+        s->pos = 0;
+      s->pos++;
+      s->s_req = 0;
+    }
+    sim_sb_strand(s);
     return;
+  }
   s->s_frac += dt * s->s_rate;
   bytes = s->s_frac / 1000000u;
   s->s_frac %= 1000000u;
@@ -133,6 +179,8 @@ static void sim_sb_advance(sim *s) {
       s->s_stall_us += 1000000u / s->s_rate;
       continue;
     }
+    if (s->pos >= s->count && s->ring_mode)
+      s->pos = 0; /* 8237 auto-init: reload at terminal count */
     if (s->pos >= s->count) { /* real hardware would wrap past the buffer */
       s->v_overrun++;
       continue;
@@ -146,13 +194,19 @@ static void sim_sb_advance(sim *s) {
         s->s_left = s->s_block;
       else {
         s->s_playing = 0;
+        s->s_req = 0;
         break;
       }
     }
   }
+  sim_sb_strand(s);
 }
 
 static void sim_advance(sim *s) {
+  if (s->early_pending && s->now > s->early_at) {
+    s->v_early_finish++;
+    s->early_pending = 0;
+  }
   if (s->card == ISA8888_CARD_GUS)
     sim_gus_advance(s);
   else if (s->card == ISA8888_CARD_SB)
@@ -174,6 +228,8 @@ static void police_io(sim *s, uint16_t port) {
     s->v_io_after_tc++;
 }
 
+static void r6_police(sim *s);
+
 /* backend */
 static int b_port_read(void *c, uint16_t port, uint8_t *val) {
   sim *s = (sim *)c;
@@ -181,6 +237,15 @@ static int b_port_read(void *c, uint16_t port, uint8_t *val) {
   police_io(s, port);
   sim_advance(s);
   *val = 0xFF;
+  if (s->r6_lastw && s->r6_stall_us) {
+    s->now += s->r6_stall_us;
+    s->r6_stall_us = 0;
+  }
+  s->r6_lastw = 0;
+  if (s->io_stall_us) { /* the IT8888 retrying this cycle */
+    s->now += s->io_stall_us;
+    s->io_stall_us = 0;
+  }
   if (s->card == ISA8888_CARD_GUS) {
     if (p == 0x246) {
       *val = s->g_irqstat;
@@ -223,10 +288,10 @@ static void sim_sb_cmd(sim *s) {
   switch (s->s_cmd) {
   case 0x40: s->s_rate = 1000000u / (256u - s->s_args[0]); break;
   case 0x48: s->s_block = len; break;
-  case 0x14: s->s_left = len; s->s_auto = 0; s->s_playing = 1; break;
-  case 0x1C: s->s_left = s->s_block; s->s_auto = 1; s->s_playing = 1; break;
+  case 0x14: s->s_left = len; s->s_auto = 0; s->s_playing = 1; s->s_req = 1; break;
+  case 0x1C: s->s_left = s->s_block; s->s_auto = 1; s->s_playing = 1; s->s_req = 1; break;
   case 0xD0: s->s_playing = 0; break;
-  case 0xD4: s->s_playing = 1; break;
+  case 0xD4: s->s_playing = 1; s->s_req = 1; break;
   case 0xDA: s->s_auto = 0; break;
   default: break;
   }
@@ -250,6 +315,7 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
   uint16_t p = (uint16_t)(port - ALIAS);
   police_io(s, port);
   s->last_wval = val;
+  s->r6_lastw = 1;
   sim_advance(s);
   if (s->card == ISA8888_CARD_GUS) {
     if (p == 0x344 || p == 0x345) {
@@ -282,6 +348,15 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
         s->g_dma_active = 1;
         s->g_last = s->now;
       }
+    }
+  } else if (s->card == ISA8888_CARD_SB && p == 0x226) {
+    if (val & 1) { /* DSP reset: stops playing; the request stays (rule 5) */
+      s->s_resets++;
+      if (sim_sb_live(s))
+        s->s_resets_live++;
+      s->s_playing = 0;
+      s->s_auto = 0;
+      s->s_in = 0;
     }
   } else if (s->card == ISA8888_CARD_SB && p == 0x22C) {
     if (!s->s_in) {
@@ -359,11 +434,14 @@ static int b_dma_write(void *c, uint32_t off, const uint8_t *d, uint32_t n) {
 static int b_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline) {
   sim *s = (sim *)c;
   (void)deadline;
+  r6_police(s);
   sim_advance(s);
   if (s->arm_fail) {
     s->arm_fail = 0;
     return -1;
   }
+  if (s->early_pending && s->now == s->early_at)
+    s->early_pending = 0; /* finish + immediate re-arm: the card just waits */
   if (s->last_finish_at && (!s->min_finish_to_arm ||
                             s->now - s->last_finish_at < s->min_finish_to_arm))
     s->min_finish_to_arm = s->now - s->last_finish_at;
@@ -372,21 +450,36 @@ static int b_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline) {
   s->count = count;
   s->pos = 0;
   s->arms++;
+  s->ring_mode = 0;
   s->g_last = s->now;
   return 0;
 }
 
+static int b_arm_ring(void *c, unsigned ch, uint32_t count) {
+  sim *s = (sim *)c;
+  int rc = b_arm(c, ch, count, 0);
+  if (rc == 0) {
+    s->ring_mode = 1;
+    s->ring_arms++;
+  }
+  return rc;
+}
+
 static int b_finish(void *c, int *gone) {
   sim *s = (sim *)c;
+  r6_police(s);
   sim_advance(s);
-  if (s->armed && s->card == ISA8888_CARD_SB && !s->s_auto && s->s_playing)
-    s->v_early_finish++;
+  if (s->armed && s->card == ISA8888_CARD_SB && !s->s_auto && s->s_playing) {
+    s->early_pending = 1;
+    s->early_at = s->now;
+  }
   if (s->armed && s->g_tc_at && s->now - s->g_tc_at > s->max_tc_gap)
     s->max_tc_gap = s->now - s->g_tc_at;
   s->g_tc_at = 0;
   if (s->armed)
     s->last_finish_at = s->now;
   s->armed = 0;
+  s->ring_mode = 0;
   s->tc_seen_unfinished = 0;
   s->finishes++;
   *gone = s->finish_gone;
@@ -426,6 +519,7 @@ static int make_batch;            /* backend has port_batch */
 static int make_batch_off;        /* gus batch = off */
 static uint32_t make_gap;
 static uint32_t make_watch;
+static int make_ring;             /* sb ring = true, backend has ddma_arm_ring */
 
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config cfg;
@@ -448,6 +542,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   cfg.gus_reg_gap_us = make_gap;
   cfg.gus_watch_ms = make_watch;
   cfg.gus_pio_verify = make_verify;
+  cfg.sb_ring = make_ring;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
   be.port_read = b_port_read;
@@ -460,6 +555,8 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   be.dma_write = b_dma_write;
   be.ddma_arm_start = b_arm;
   be.ddma_finish = b_finish;
+  if (make_ring)
+    be.ddma_arm_ring = b_arm_ring;
   be.now_us = b_now;
   be.sleep_ms = b_sleep;
   be.spin_us = b_spin;
@@ -486,7 +583,25 @@ static void program_8237(sim *s, uint32_t phys, uint32_t bytes, int autoinit) {
 
 static unsigned violations(const sim *s) {
   return s->v_io_after_tc + s->v_overrun + s->v_early_finish + s->v_bad_port +
-         s->v_kick_unarmed;
+         s->v_kick_unarmed + s->v_strand + (unsigned)s->early_pending + s->v_wedge;
+}
+
+/* rule 6 model: a DDMA call right after an SB card write */
+static void r6_police(sim *s) {
+  if (s->card == ISA8888_CARD_SB && s->r6_lastw)
+    s->v_wedge++;
+  s->r6_lastw = 0;
+}
+
+/* Let 30 ms pass with the bridge ticking, so a request left pending under no
+   live channel shows up as v_strand. */
+static void settle(sim *s, isa8888_bridge *br) {
+  int k;
+  for (k = 0; k < 30; ++k) {
+    sim_step(s, 1000);
+    if (br)
+      isa8888_tick(br);
+  }
 }
 
 /* ------------------------------------------------------------------ tests */
@@ -1400,9 +1515,10 @@ static void test_sb_autoinit(void) {
     CHECK(s->dma.cur_count < ring, "8237 count in range");
     if (failures > 20) break;
   }
-  /* stop the way games do: pause, then reset */
+  /* stop the way games do: pause, then reset.  Rule 5: D0h leaves the
+     channel live (the card's last request is served), the reset finishes. */
   dsp(br, 0xD0);
-  CHECK(!s->armed, "pause finishes the channel");
+  CHECK(s->armed, "pause keeps the channel live");
 
   {
     uint32_t expect_bytes = (uint32_t)(8000ull * 22222ull / 1000ull);
@@ -1438,12 +1554,305 @@ static void test_sb_autoinit(void) {
          (unsigned)glitches, (unsigned long long)s->s_stall_us);
   CHECK(glitches <= s->arms, "stream continuity (%u glitches over %u segments)",
         (unsigned)glitches, s->arms);
+  isa8888_io_write(br, 0x226, 1);
+  isa8888_io_write(br, 0x226, 0);
+  CHECK(!s->armed && s->s_resets_live == 1, "reset reached the card on a live channel, then finished");
+  settle(s, br);
   CHECK(s->arms >= 5 && s->arms == s->finishes, "re-armed in segments (%u/%u)", s->arms, s->finishes);
   CHECK(s->s_stall_us < 2000, "card never starved for long");
+  CHECK(s->v_strand == 0, "card DREQ never left pending under a masked channel");
   CHECK(violations(s) == 0, "rule violations: io_after_tc=%u overrun=%u early=%u",
         s->v_io_after_tc, s->v_overrun, s->v_early_finish);
   isa8888_destroy(br);
   free(s->played);
+  free(s);
+}
+
+/* sb ring: the same game loop, but the channel is armed once as an 8237
+   auto-init ring over the guest's whole buffer.  The card must hear the
+   stream with no glitch at all, never stall, and the 8237 shadow and IRQs
+   must follow it.  Then pause/continue keeps the ring, a guest mask and
+   unmask re-arms it, and DAh ends it. */
+static void test_sb_ring(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  const uint32_t ring = 4096, blk = 2048, phys = 0x6A000;
+  uint32_t i, ms, filled, e, glitches = 0, irqs_seen = 0, played_before;
+  isa8888_stats st;
+  printf("SB auto-init ring (sb ring)\n");
+  make_ring = 1;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  make_ring = 0;
+  CHECK(br != NULL, "create");
+  s->played_cap = 1 << 20;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  for (i = 0; i < ring; ++i)
+    s->ram[phys + i] = tone(i);
+  filled = ring;
+  program_8237(s, phys, ring, 1);
+  dsp(br, 0x40); dsp(br, 256 - 45);
+  dsp(br, 0x48); dsp(br, (uint8_t)((blk - 1) & 0xFF)); dsp(br, (uint8_t)((blk - 1) >> 8));
+  dsp(br, 0x1C);
+  CHECK(s->arms == 1 && s->ring_arms == 1 && s->count == ring, "armed once as a ring of %u (arms %u, rings %u, count %u)",
+        (unsigned)ring, s->arms, s->ring_arms, (unsigned)s->count);
+
+  for (ms = 0; ms < 8000; ++ms) {
+    unsigned before = s->irq_raised;
+    sim_step(s, 1000);
+    isa8888_tick(br);
+    if (s->irq_raised != before) {
+      uint32_t half = irqs_seen & 1;
+      (void)isa8888_io_read(br, 0x22E);
+      for (i = 0; i < blk; ++i)
+        s->ram[phys + half * blk + i] = tone(filled + i);
+      filled += blk;
+      irqs_seen++;
+    }
+    CHECK(s->dma.cur_count < ring, "8237 count in range");
+    if (failures > 20) break;
+  }
+  CHECK(s->arms == 1 && s->finishes == 0, "never re-armed in 8 s (arms %u, finishes %u)", s->arms, s->finishes);
+  {
+    uint32_t expect_bytes = (uint32_t)(8000ull * 22222ull / 1000ull);
+    uint32_t expect_irqs = expect_bytes / blk;
+    CHECK(s->played_n + 64 >= expect_bytes && s->played_n <= expect_bytes + 64,
+          "played %u of ~%u bytes", (unsigned)s->played_n, (unsigned)expect_bytes);
+    CHECK(irqs_seen + 1 >= expect_irqs && irqs_seen <= expect_irqs + 1,
+          "IRQs %u of ~%u", (unsigned)irqs_seen, (unsigned)expect_irqs);
+  }
+  e = 0;
+  for (i = 0; i < s->played_n; ++i, ++e)
+    if (s->played[i] != tone(e))
+      glitches++;
+  printf("  ring: glitch bytes=%u card stall=%llu us\n", (unsigned)glitches, (unsigned long long)s->s_stall_us);
+  CHECK(glitches == 0, "stream exact (%u bytes differ)", (unsigned)glitches);
+  CHECK(s->s_stall_us == 0, "card never starved");
+
+  /* pause / continue: the ring stays armed */
+  dsp(br, 0xD0);
+  CHECK(s->armed && s->finishes == 0, "pause keeps the ring armed");
+  played_before = s->played_n;
+  s->s_playing = 0; /* the card stops asking on D0h */
+  for (ms = 0; ms < 50; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(s->played_n == played_before, "nothing played while paused");
+  dsp(br, 0xD4);
+  s->s_playing = 1;
+  for (ms = 0; ms < 200; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(s->arms == 1 && s->played_n > played_before, "continue resumes on the same ring");
+
+  /* guest masks and unmasks the channel.  Rule 5: the ring stays live and
+     plays silence; unmask re-arms from the 8237 (mid-buffer now, so a
+     segment), finish and arm back to back. */
+  s->dma.masked = 1;
+  isa8888_dma_mask_event(br, 1, 1);
+  CHECK(s->armed && s->finishes == 0, "mask keeps the ring live");
+  played_before = s->played_n;
+  for (ms = 0; ms < 100; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(s->played_n > played_before + 1000 && s->played[s->played_n - 1] == 0x80,
+        "silence while the guest has the channel masked");
+  s->dma.masked = 0;
+  isa8888_dma_mask_event(br, 1, 0);
+  CHECK(s->armed && s->arms == 2 && s->finishes == 1, "unmask arms again");
+
+  /* DAh: exit auto-init at the next block */
+  dsp(br, 0xDA);
+  for (ms = 0; ms < 300 && s->armed; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(!s->armed, "DAh ends the transfer");
+  settle(s, br);
+  CHECK(s->v_strand == 0, "card DREQ never left pending under a masked channel");
+  isa8888_get_stats(br, &st);
+  CHECK(st.sb_ring_arms == 1 && st.sb_ring_writes > 10, "stats: rings %u, refreshes %u",
+        (unsigned)st.sb_ring_arms, (unsigned)st.sb_ring_writes);
+  CHECK(violations(s) == 0, "rule violations: io_after_tc=%u overrun=%u early=%u",
+        s->v_io_after_tc, s->v_overrun, s->v_early_finish);
+  isa8888_destroy(br);
+  free(s->played);
+  free(s);
+}
+
+/* SB: a port access of 20 ms or more stops the bridge: channel finished
+   first, then no more card access. */
+static void test_sb_slow_stop(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  uint32_t i, ports_before;
+  printf("SB slow access stop\n");
+  for (i = 0; i < 4096; ++i)
+    s->ram[0x6A000 + i] = tone(i);
+  program_8237(s, 0x6A000, 4096, 1);
+  dsp(br, 0x40); dsp(br, 256 - 45);
+  dsp(br, 0x48); dsp(br, 0xFF); dsp(br, 0x07);
+  dsp(br, 0x1C);
+  CHECK(s->armed, "armed");
+  s->io_stall_us = 19000;
+  (void)isa8888_io_read(br, 0x22E);
+  CHECK(!isa8888_is_dead(br) && s->armed, "19 ms is not a stop");
+  s->io_stall_us = 25000;
+  (void)isa8888_io_read(br, 0x22E);
+  CHECK(isa8888_is_dead(br) && !s->armed && s->log_errors == 1, "25 ms stops: finished, dead, one error");
+  ports_before = s->g_kicks; /* unused counter: just make sure no access happens */
+  CHECK(isa8888_io_read(br, 0x22A) == 0xFF, "guest reads FFh afterwards");
+  isa8888_tick(br);
+  CHECK(s->arms == 1 && s->g_kicks == ports_before, "nothing armed again");
+  isa8888_destroy(br);
+  free(s);
+}
+
+/* Rule 5 (2026-12-12 16:28 freeze): every way playback ends must leave the
+   card with no DMA request pending under a masked channel.  The sim card
+   keeps its request after D0h / reset until one more byte is served, like
+   PicoGUS v4.1.1. */
+static isa8888_bridge *sb_play(sim *s, int ring, uint32_t phys, uint32_t len, int autoinit,
+                               uint32_t ms) {
+  isa8888_bridge *br;
+  uint32_t i, k;
+  make_ring = ring;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  make_ring = 0;
+  s->played_cap = 1 << 20;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  for (i = 0; i < len; ++i)
+    s->ram[phys + i] = tone(i);
+  program_8237(s, phys, len, autoinit);
+  dsp(br, 0x40); dsp(br, 256 - 90); /* 11111 Hz */
+  if (autoinit) {
+    dsp(br, 0x48); dsp(br, (uint8_t)((len / 2 - 1) & 0xFF)); dsp(br, (uint8_t)((len / 2 - 1) >> 8));
+    dsp(br, 0x1C);
+  } else {
+    dsp(br, 0x14); dsp(br, (uint8_t)((len - 1) & 0xFF)); dsp(br, (uint8_t)((len - 1) >> 8));
+  }
+  for (k = 0; k < ms; ++k) {
+    unsigned before = s->irq_raised;
+    sim_step(s, 1000);
+    isa8888_tick(br);
+    if (s->irq_raised != before)
+      (void)isa8888_io_read(br, 0x22E);
+  }
+  return br;
+}
+
+static void sb_done(sim *s, isa8888_bridge *br, const char *what) {
+  if (br) {
+    settle(s, br);
+    isa8888_destroy(br);
+  }
+  settle(s, NULL);
+  r6_police(s); /* the next process's first config read (16:28) */
+  CHECK(s->v_strand == 0 && !s->armed, "%s: card DREQ left pending under no live channel (%u), channel %s",
+        what, s->v_strand, s->armed ? "left armed" : "finished");
+  CHECK(violations(s) == 0, "%s: rule violations: io_after_tc=%u overrun=%u early=%u strand=%u wedge=%u",
+        what, s->v_io_after_tc, s->v_overrun, s->v_early_finish, s->v_strand, s->v_wedge);
+  free(s->played);
+}
+
+static void test_sb_stop_paths(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  uint32_t ms, before;
+  printf("SB stop paths (rule 5: no DREQ left under a masked channel)\n");
+
+  /* 1. guest resets the DSP mid-ring */
+  br = sb_play(s, 1, 0x6A000, 8192, 1, 500);
+  CHECK(s->ring_mode && s->s_playing, "ring playing");
+  isa8888_io_write(br, 0x226, 1);
+  isa8888_io_write(br, 0x226, 0);
+  CHECK(s->s_resets_live == 1 && !s->armed, "reset on a live channel, then finished");
+  sb_done(s, br, "reset mid-ring");
+
+  /* 2. guest masks, then resets (a common exit order) */
+  br = sb_play(s, 1, 0x6A000, 8192, 1, 500);
+  s->dma.masked = 1;
+  isa8888_dma_mask_event(br, 1, 1);
+  for (ms = 0; ms < 300; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(s->armed && s->v_strand == 0, "masked: channel live on silence");
+  isa8888_io_write(br, 0x226, 1);
+  isa8888_io_write(br, 0x226, 0);
+  CHECK(s->s_resets_live == 1 && !s->armed, "reset while masked reached a live channel");
+  sb_done(s, br, "mask then reset");
+
+  /* 3. segments: D0h for 2 s (longer than any segment slack), D4h, DAh */
+  br = sb_play(s, 0, 0x6A000, 8192, 1, 400);
+  CHECK(!s->ring_mode && s->armed, "segments playing");
+  dsp(br, 0xD0);
+  for (ms = 0; ms < 2000; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(s->v_strand == 0, "pause: no DREQ left pending");
+  before = s->played_n;
+  dsp(br, 0xD4);
+  for (ms = 0; ms < 300; ++ms) { sim_step(s, 1000); isa8888_tick(br); if (s->irq_line) (void)isa8888_io_read(br, 0x22E); }
+  CHECK(s->played_n > before + 2000, "continue plays again (%u bytes; stall %llu us, arms %u, pos %u/%u, playing %d)",
+        (unsigned)(s->played_n - before), (unsigned long long)s->s_stall_us, s->arms, s->pos, s->count, s->s_playing);
+  dsp(br, 0xDA);
+  for (ms = 0; ms < 1000 && s->armed; ++ms) { sim_step(s, 1000); isa8888_tick(br); if (s->irq_line) (void)isa8888_io_read(br, 0x22E); }
+  CHECK(!s->armed && !s->s_playing, "DAh: card stopped, then finished");
+  sb_done(s, br, "segments pause/continue/DAh");
+
+  /* 4. segments: guest masks for 3 s (silence segments re-armed), unmasks */
+  br = sb_play(s, 0, 0x6A000, 8192, 1, 400);
+  s->dma.masked = 1;
+  isa8888_dma_mask_event(br, 1, 1);
+  for (ms = 0; ms < 3000; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(s->armed && s->v_strand == 0 && s->s_stall_us == 0, "masked 3 s: card fed silence, never starved");
+  s->dma.masked = 0;
+  isa8888_dma_mask_event(br, 1, 0);
+  before = s->played_n;
+  for (ms = 0; ms < 200; ++ms) { sim_step(s, 1000); isa8888_tick(br); if (s->irq_line) (void)isa8888_io_read(br, 0x22E); }
+  CHECK(s->played_n > before && s->played[s->played_n - 1] != 0x80, "unmask: guest data again");
+  isa8888_io_write(br, 0x226, 1);
+  isa8888_io_write(br, 0x226, 0);
+  sb_done(s, br, "segments mask/unmask");
+
+  /* 5. single cycle with the guest's channel still masked at the command */
+  make_ring = 0;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  s->played_cap = 1 << 20;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  program_8237(s, 0x52000, 2000, 0);
+  s->dma.masked = 1;
+  dsp(br, 0x40); dsp(br, 256 - 90);
+  dsp(br, 0x14); dsp(br, (uint8_t)((2000 - 1) & 0xFF)); dsp(br, (uint8_t)((2000 - 1) >> 8));
+  CHECK(s->armed, "command under a masked guest channel: channel live on silence");
+  sim_step(s, 1000);
+  s->dma.masked = 0;
+  isa8888_dma_mask_event(br, 1, 0);
+  for (ms = 0; ms < 400 && s->irq_raised == 0; ++ms) { sim_step(s, 1000); isa8888_tick(br); }
+  CHECK(s->irq_raised == 1 && !s->armed, "block IRQ, channel finished after the card stopped");
+  sb_done(s, br, "single cycle, unmask late");
+
+  /* 6. emulator exit mid-ring: the bridge resets the card on a live channel */
+  br = sb_play(s, 1, 0x6A000, 8192, 1, 500);
+  isa8888_destroy(br);
+  CHECK(s->s_resets_live == 1 && !s->armed, "exit: DSP reset on a live channel, then finished");
+  sb_done(s, NULL, "exit mid-ring");
+
+  /* 7. slow-access stop mid-ring: one card stop attempt, then finished, dead */
+  br = sb_play(s, 1, 0x6A000, 8192, 1, 500);
+  s->io_stall_us = 25000;
+  (void)isa8888_io_read(br, 0x22E);
+  CHECK(isa8888_is_dead(br) && !s->armed && s->s_resets_live == 1, "slow stop: reset on a live channel, finished, dead");
+  sb_done(s, br, "slow stop mid-ring");
+
+  /* 8. segments: emulator exit mid-segment */
+  br = sb_play(s, 0, 0x6A000, 8192, 1, 500);
+  isa8888_destroy(br);
+  CHECK(s->s_resets_live == 1 && !s->armed, "exit mid-segment: reset on a live channel, finished");
+  sb_done(s, NULL, "exit mid-segment");
+  free(s);
+}
+
+/* sb ring asked for but the backend cannot: the proven segments. */
+static void test_sb_ring_fallback(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  uint32_t i;
+  printf("SB ring fallback\n");
+  for (i = 0; i < 4096; ++i)
+    s->ram[0x6A000 + i] = tone(i);
+  program_8237(s, 0x6A000, 4096, 1);
+  dsp(br, 0x40); dsp(br, 256 - 45);
+  dsp(br, 0x48); dsp(br, 0xFF); dsp(br, 0x07);
+  dsp(br, 0x1C);
+  CHECK(s->arms == 1 && s->ring_arms == 0 && s->count != 4096, "segments without sb ring (count %u)", (unsigned)s->count);
+  isa8888_destroy(br);
   free(s);
 }
 
@@ -1477,6 +1886,50 @@ static void test_refuse_channel(void) {
   free(s);
 }
 
+/* Rule 6: every DDMA call and the bridge letting go of the card come after a
+   card read; a slow guard read stops all DDMA calls (no finish either). */
+static void test_sb_rule6(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  uint32_t fin, arms;
+  printf("SB rule 6 (a card read between a card write and any DDMA call)\n");
+
+  br = sb_play(s, 0, 0x6A000, 8192, 1, 400);
+  isa8888_get_stats(br, &st);
+  CHECK(st.sb_guard_reads > 0 && s->v_wedge == 0, "segments: %u guard reads, %u wedges", st.sb_guard_reads, s->v_wedge);
+  CHECK(st.sb_guard_wait_us >= 10000ull * st.sb_guard_reads, "segments: 10 ms off the bus after each guard read (%llu us for %u)",
+        (unsigned long long)st.sb_guard_wait_us, st.sb_guard_reads);
+  dsp(br, 0xDA);
+  sb_done(s, br, "rule 6 segments");
+
+  br = sb_play(s, 1, 0x6A000, 8192, 1, 400);
+  isa8888_get_stats(br, &st);
+  CHECK(st.sb_guard_reads > 0 && s->v_wedge == 0, "ring: %u guard reads, %u wedges", st.sb_guard_reads, s->v_wedge);
+  dsp(br, 0xD3); /* the guest's last access is a write: quiesce must read first */
+  sb_done(s, br, "rule 6 last guest write D3h");
+
+  br = sb_play(s, 0, 0x52000, 2000, 0, 50);
+  sb_done(s, br, "rule 6 single cycle");
+
+  /* a slow guard read (the IT8888 already retrying): no DDMA call after it */
+  br = sb_play(s, 1, 0x6A000, 8192, 1, 300);
+  fin = s->finishes; arms = s->arms;
+  s->r6_stall_us = 25000;
+  isa8888_io_write(br, 0x226, 1); /* guest resets: bridge finishes after a guard read */
+  isa8888_io_write(br, 0x226, 0);
+  isa8888_get_stats(br, &st);
+  CHECK(st.sb_guard_blocks == 1 && isa8888_is_dead(br), "slow guard read: blocked (%u), dead %d",
+        st.sb_guard_blocks, isa8888_is_dead(br));
+  CHECK(s->finishes == fin && s->v_wedge == 0, "slow guard read: no finish after it (%u -> %u), wedges %u",
+        fin, s->finishes, s->v_wedge);
+  isa8888_tick(br);
+  isa8888_destroy(br);
+  CHECK(s->arms == arms && s->finishes == fin && s->v_wedge == 0, "after the block: no arm or finish, even at exit");
+  free(s->played);
+  free(s);
+}
+
 int main(void) {
   test_ports();
   test_port_syntax();
@@ -1493,6 +1946,11 @@ int main(void) {
   test_gus_batch();
   test_sb_single();
   test_sb_autoinit();
+  test_sb_ring();
+  test_sb_ring_fallback();
+  test_sb_slow_stop();
+  test_sb_stop_paths();
+  test_sb_rule6();
   test_refuse_channel();
   printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);
   return failures ? 1 : 0;

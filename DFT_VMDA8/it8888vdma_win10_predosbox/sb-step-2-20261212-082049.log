@@ -1,0 +1,20 @@
+     0.012 ms  sb-step-test stage 2: DSP reset and version (port I/O only; stops if no SB DSP answers)
+    11.317 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    21.493 ms  log: sb-step-2-20261212-082049.log (flushed before every step; after a freeze the last line is the step that hung)
+    33.136 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 08:19:04
+    54.223 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    59.213 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4008220 cfg5C=E3000330 cfg60=E2000388 ddma ch1 base=8390 started=1
+    63.811 ms  preflight: OK
+    68.533 ms  check: read 822E (DSP read status) once
+    73.270 ms  check:   822E = 7F
+    78.010 ms  DSP reset: 8226 = 01
+    85.458 ms  DSP reset: 8226 = 00
+    90.162 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+    94.830 ms  DSP read: AA
+    99.431 ms  DSP write E1 (version): wait for 822C bit 7 clear, then write it
+   104.098 ms  DSP read (version major): wait for 822E bit 7 set, then read 822A
+   108.785 ms  DSP read: 02
+   113.430 ms  DSP read (version minor): wait for 822E bit 7 set, then read 822A
+   118.038 ms  DSP read: 01
+   122.714 ms  DSP version 2.01 (SB 2.0)
+   127.358 ms  end: stage 2 done, no freeze

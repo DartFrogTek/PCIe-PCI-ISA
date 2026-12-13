@@ -1,0 +1,186 @@
+     0.000 ms  port-cfg-probe: 3 DSP byte(s) (seq=), then the then= read(s), then raw config reads 00h, 00h, 04h
+    13.415 ms  options: wait=0 ms between the card access and the first config read; status=1; again=0 s
+    24.895 ms  rule 6 on: after a write to 8220-822F, one read of 822C comes before any config or DDMA-window access
+    32.156 ms  options: repeat=10 (card access and config check, stopping at the first slow read)
+    41.549 ms  options: then=: 1 read(s) after the card access, before the config check (first 822C)
+    47.922 ms  options: seq=: 3 DSP byte(s) to 822C first (first 48, last 07), each after a bit-7-clear poll
+    52.861 ms  options: wgap=0 ms (last write to the then= reads), gap=15 ms (last read to the config check), drain=0: lines buffered from the card access to the end of the check
+    57.355 ms  options: rule 6 guardgap=10 ms
+    62.085 ms  log: port-cfg-probe-822C-20261212-194924.log (flushed before every step; after a freeze the last line is the step that hung)
+    68.824 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 19:47:11
+    73.306 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    77.888 ms  preflight: settle read, GET_INFO, config 58h-6Ch (driver path)
+    82.473 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 cfg64=00000000 cfg68=00000000 cfg6C=00000000 started=1
+    86.938 ms  preflight: 822C is mapped by cfg60 (fast DEVSEL, 16 bytes at 8220)
+    91.484 ms  preflight: OK
+    95.987 ms  status (before the card access): root port 0:28.3 and IT8893 (buses 0 and 2 only; the IT8888 is not read)
+   100.618 ms    RP status 0010: recv-master-abort=0 recv-target-abort=0 signaled-SERR=0
+   105.057 ms    RP secondary status 2000: recv-master-abort=1 recv-target-abort=0 recv-SERR=0 (bus 2)
+   109.450 ms    RP device status 0010: corr=0 nonfatal=0 fatal=0 unsupported-req=0 transaction-pending=0
+   113.896 ms    RP device control 2 0400: completion timeout value 0, disabled=0
+   118.221 ms    RP link control 0000 (ASPM=0); link status 3011: x1 gen1 training=0 DLL-active=1
+   122.773 ms    RP root status 00000000 (AER, extended config 100h+, is not reachable through this driver path)
+   127.400 ms    IT8893 status 0010: recv-master-abort=0 recv-target-abort=0
+   131.909 ms    IT8893 secondary status 2220: recv-master-abort=1 recv-target-abort=0 signaled-target-abort=0
+   136.340 ms    IT8893 bridge control 0200: discard-status=0 (a delayed completion was discarded by the discard timer)
+   146.632 ms  repeat 1 of 10
+   151.304 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   156.297 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   156.364 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   156.378 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   156.394 ms  card: read 822C (then= read)
+   156.401 ms  card:   822C = 7F in 0.006 ms
+   171.404 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   171.410 ms    config check after seq/read 822C, 1 read(s), last 822C
+   171.417 ms    cfg (i): raw (one cycle) config read 00h
+   171.434 ms    cfg (i): = FFFFFFFF in 0.015 ms (the known lost first config cycle after I/O; not a failure)
+   171.436 ms    cfg (ii): raw (one cycle) config read 00h
+   171.444 ms    cfg (ii): = 88881283 in 0.007 ms
+   171.445 ms    cfg (iii): raw (one cycle) config read 04h
+   171.452 ms    cfg (iii): = 02800007 in 0.006 ms
+   176.086 ms  repeat 2 of 10
+   180.769 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   185.358 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   185.394 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   185.407 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   185.422 ms  card: read 822C (then= read)
+   185.429 ms  card:   822C = 7F in 0.006 ms
+   200.432 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   200.436 ms    config check after seq/read 822C, 1 read(s), last 822C
+   200.437 ms    cfg (i): raw (one cycle) config read 00h
+   200.450 ms    cfg (i): = FFFFFFFF in 0.012 ms (the known lost first config cycle after I/O; not a failure)
+   200.452 ms    cfg (ii): raw (one cycle) config read 00h
+   200.459 ms    cfg (ii): = 88881283 in 0.006 ms
+   200.461 ms    cfg (iii): raw (one cycle) config read 04h
+   200.468 ms    cfg (iii): = 02800007 in 0.006 ms
+   205.293 ms  repeat 3 of 10
+   214.703 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   223.472 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   223.506 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   223.526 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   223.540 ms  card: read 822C (then= read)
+   223.548 ms  card:   822C = 7F in 0.006 ms
+   238.550 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   238.552 ms    config check after seq/read 822C, 1 read(s), last 822C
+   238.553 ms    cfg (i): raw (one cycle) config read 00h
+   238.564 ms    cfg (i): = FFFFFFFF in 0.009 ms (the known lost first config cycle after I/O; not a failure)
+   238.565 ms    cfg (ii): raw (one cycle) config read 00h
+   238.572 ms    cfg (ii): = 88881283 in 0.006 ms
+   238.574 ms    cfg (iii): raw (one cycle) config read 04h
+   238.581 ms    cfg (iii): = 02800007 in 0.006 ms
+   243.040 ms  repeat 4 of 10
+   247.451 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   253.642 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   253.677 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   253.691 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   253.705 ms  card: read 822C (then= read)
+   253.713 ms  card:   822C = 7F in 0.007 ms
+   268.715 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   268.720 ms    config check after seq/read 822C, 1 read(s), last 822C
+   268.722 ms    cfg (i): raw (one cycle) config read 00h
+   268.736 ms    cfg (i): = FFFFFFFF in 0.013 ms (the known lost first config cycle after I/O; not a failure)
+   268.738 ms    cfg (ii): raw (one cycle) config read 00h
+   268.745 ms    cfg (ii): = 88881283 in 0.007 ms
+   268.747 ms    cfg (iii): raw (one cycle) config read 04h
+   268.753 ms    cfg (iii): = 02800007 in 0.006 ms
+   273.864 ms  repeat 5 of 10
+   278.559 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   288.971 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   289.004 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   289.018 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   289.032 ms  card: read 822C (then= read)
+   289.039 ms  card:   822C = 7F in 0.006 ms
+   304.042 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   304.045 ms    config check after seq/read 822C, 1 read(s), last 822C
+   304.046 ms    cfg (i): raw (one cycle) config read 00h
+   304.057 ms    cfg (i): = FFFFFFFF in 0.010 ms (the known lost first config cycle after I/O; not a failure)
+   304.059 ms    cfg (ii): raw (one cycle) config read 00h
+   304.066 ms    cfg (ii): = 88881283 in 0.006 ms
+   304.067 ms    cfg (iii): raw (one cycle) config read 04h
+   304.074 ms    cfg (iii): = 02800007 in 0.006 ms
+   308.700 ms  repeat 6 of 10
+   313.466 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   318.096 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   318.139 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   318.152 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   318.173 ms  card: read 822C (then= read)
+   318.181 ms  card:   822C = 7F in 0.006 ms
+   333.183 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   333.185 ms    config check after seq/read 822C, 1 read(s), last 822C
+   333.186 ms    cfg (i): raw (one cycle) config read 00h
+   333.197 ms    cfg (i): = FFFFFFFF in 0.010 ms (the known lost first config cycle after I/O; not a failure)
+   333.199 ms    cfg (ii): raw (one cycle) config read 00h
+   333.206 ms    cfg (ii): = 88881283 in 0.006 ms
+   333.207 ms    cfg (iii): raw (one cycle) config read 04h
+   333.215 ms    cfg (iii): = 02800007 in 0.007 ms
+   337.925 ms  repeat 7 of 10
+   342.533 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   348.720 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   348.753 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   348.767 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   348.781 ms  card: read 822C (then= read)
+   348.788 ms  card:   822C = 7F in 0.006 ms
+   363.791 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   363.793 ms    config check after seq/read 822C, 1 read(s), last 822C
+   363.794 ms    cfg (i): raw (one cycle) config read 00h
+   363.804 ms    cfg (i): = FFFFFFFF in 0.009 ms (the known lost first config cycle after I/O; not a failure)
+   363.806 ms    cfg (ii): raw (one cycle) config read 00h
+   363.813 ms    cfg (ii): = 88881283 in 0.006 ms
+   363.814 ms    cfg (iii): raw (one cycle) config read 04h
+   363.822 ms    cfg (iii): = 02800007 in 0.006 ms
+   368.547 ms  repeat 8 of 10
+   373.244 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   380.166 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   380.199 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   380.213 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   380.227 ms  card: read 822C (then= read)
+   380.235 ms  card:   822C = 7F in 0.006 ms
+   395.237 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   395.241 ms    config check after seq/read 822C, 1 read(s), last 822C
+   395.242 ms    cfg (i): raw (one cycle) config read 00h
+   395.253 ms    cfg (i): = FFFFFFFF in 0.010 ms (the known lost first config cycle after I/O; not a failure)
+   395.255 ms    cfg (ii): raw (one cycle) config read 00h
+   395.262 ms    cfg (ii): = 88881283 in 0.006 ms
+   395.263 ms    cfg (iii): raw (one cycle) config read 04h
+   395.270 ms    cfg (iii): = 02800007 in 0.006 ms
+   400.053 ms  repeat 9 of 10
+   404.836 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   411.209 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   411.243 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   411.258 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   411.272 ms  card: read 822C (then= read)
+   411.279 ms  card:   822C = 7F in 0.006 ms
+   426.282 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   426.285 ms    config check after seq/read 822C, 1 read(s), last 822C
+   426.286 ms    cfg (i): raw (one cycle) config read 00h
+   426.296 ms    cfg (i): = FFFFFFFF in 0.010 ms (the known lost first config cycle after I/O; not a failure)
+   426.298 ms    cfg (ii): raw (one cycle) config read 00h
+   426.305 ms    cfg (ii): = 88881283 in 0.007 ms
+   426.307 ms    cfg (iii): raw (one cycle) config read 04h
+   426.314 ms    cfg (iii): = 02800007 in 0.006 ms
+   430.926 ms  repeat 10 of 10
+   435.543 ms  tight section: the card accesses (seq=), wgap, reads, gap and the config check run with buffered log lines; after a freeze the step is inside this section
+   440.080 ms  DSP write 48 (seq=): wait for 822C bit 7 clear, then write it
+   440.122 ms  DSP write FF (seq=): wait for 822C bit 7 clear, then write it
+   440.136 ms  DSP write 07 (seq=): wait for 822C bit 7 clear, then write it
+   440.151 ms  card: read 822C (then= read)
+   440.158 ms  card:   822C = 7F in 0.006 ms
+   455.160 ms  gap: 15.000 ms off the bus after the last card access, before the config check
+   455.166 ms    config check after seq/read 822C, 1 read(s), last 822C
+   455.167 ms    cfg (i): raw (one cycle) config read 00h
+   455.181 ms    cfg (i): = FFFFFFFF in 0.013 ms (the known lost first config cycle after I/O; not a failure)
+   455.183 ms    cfg (ii): raw (one cycle) config read 00h
+   455.190 ms    cfg (ii): = 88881283 in 0.007 ms
+   455.191 ms    cfg (iii): raw (one cycle) config read 04h
+   455.198 ms    cfg (iii): = 02800007 in 0.006 ms
+   459.641 ms  status (after the check): root port 0:28.3 and IT8893 (buses 0 and 2 only; the IT8888 is not read)
+   464.116 ms    RP status 0010: recv-master-abort=0 recv-target-abort=0 signaled-SERR=0
+   468.513 ms    RP secondary status 2000: recv-master-abort=1 recv-target-abort=0 recv-SERR=0 (bus 2)
+   473.026 ms    RP device status 0010: corr=0 nonfatal=0 fatal=0 unsupported-req=0 transaction-pending=0
+   477.692 ms    RP device control 2 0400: completion timeout value 0, disabled=0
+   482.347 ms    RP link control 0000 (ASPM=0); link status 3011: x1 gen1 training=0 DLL-active=1
+   486.957 ms    RP root status 00000000 (AER, extended config 100h+, is not reachable through this driver path)
+   491.772 ms    IT8893 status 0010: recv-master-abort=0 recv-target-abort=0
+   496.374 ms    IT8893 secondary status 2220: recv-master-abort=1 recv-target-abort=0 signaled-target-abort=0
+   500.833 ms    IT8893 bridge control 0200: discard-status=0 (a delayed completion was discarded by the discard timer)
+   505.295 ms  end: port-cfg-probe done: all three config reads fast, no freeze

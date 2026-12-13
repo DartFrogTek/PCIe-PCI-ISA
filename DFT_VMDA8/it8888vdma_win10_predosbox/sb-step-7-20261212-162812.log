@@ -1,0 +1,8 @@
+     0.010 ms  sb-step-test stage 7: auto-init DMA (48h + 1Ch) for seconds=, re-armed in segments like the bridge
+     9.901 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=30 poll=0 ms hz=440; driver IRQ count 0
+    18.317 ms  log: sb-step-7-20261212-162812.log (flushed before every step; after a freeze the last line is the step that hung)
+    26.886 ms  stage 7 mode=autoinit (8237 auto-init ring, never re-armed) refill=1 via=auto
+    32.868 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    37.880 ms  auto-init via the installed driver's DDMA_ARM, then one write of the 8237 mode register (8390h+0Bh) with bit 4 added, after a throw-away config read
+    44.364 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 15:57:07
+    48.892 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)

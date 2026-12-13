@@ -35,12 +35,94 @@ typedef struct win32_ctx {
   IT8888_DMA_WRITE *wr;
   IT8888_DDMA_FINISH_RESULT last_finish; /* what the driver saw at the last finish */
   uint8_t *batch;                        /* IOCTL_IT8888_PORT_BATCH buffer */
+  uint16_t ddma_base[8];                 /* DDMA slave window per channel (GET_INFO) */
+  /* Rule 6 (SB, 2026-12-12): no IOCTL that makes the driver do a config cycle
+     or a DDMA-window access may be the next bus cycle after a card write.
+     The bridge core already reads base+0Ch before its own DDMA calls; this
+     catches the watchdog's and close's finishes, and anything else. */
+  CRITICAL_SECTION io_lock;              /* guard read + IOCTL as one unit */
+  uint16_t g_port;                       /* guard read port (host), 0 = off (GUS) */
+  int g_wpend;                           /* the last card access was a write */
+  int g_block;                           /* a guard read failed or was slow */
+  volatile LONG g_reads, g_blocks;
 } win32_ctx;
 
-static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
+static BOOL raw_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
                       DWORD outb) {
   DWORD r = 0;
   return DeviceIoControl(c->dev, code, in, inb, out, outb, &r, NULL);
+}
+
+static double qpc_ms(win32_ctx *c, LARGE_INTEGER a, LARGE_INTEGER b) {
+  return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)c->qpf.QuadPart;
+}
+
+static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
+                      DWORD outb) {
+  BOOL ok;
+  LARGE_INTEGER t0, t1;
+  if (!c->g_port)
+    return raw_ioctl(c, code, in, inb, out, outb);
+  EnterCriticalSection(&c->io_lock);
+  if (c->g_block) {
+    LeaveCriticalSection(&c->io_lock);
+    SetLastError(ERROR_IO_DEVICE);
+    return FALSE;
+  }
+  switch (code) {
+  case IOCTL_IT8888_PORT_WRITE:
+  case IOCTL_IT8888_PORT_BATCH:
+    ok = raw_ioctl(c, code, in, inb, out, outb);
+    c->g_wpend = 1;
+    break;
+  case IOCTL_IT8888_PORT_READ:
+    QueryPerformanceCounter(&t0);
+    ok = raw_ioctl(c, code, in, inb, out, outb);
+    QueryPerformanceCounter(&t1);
+    if (c->g_wpend && (!ok || qpc_ms(c, t0, t1) >= 20.0)) {
+      c->g_block = 1;
+      InterlockedIncrement(&c->g_blocks);
+    } else if (ok) {
+      c->g_wpend = 0;
+    }
+    break;
+  case IOCTL_IT8888_DMA_ALLOC: case IOCTL_IT8888_DMA_FREE: case IOCTL_IT8888_DMA_INFO:
+  case IOCTL_IT8888_DMA_FILL: case IOCTL_IT8888_DMA_DUMP: case IOCTL_IT8888_DMA_WRITE:
+  case IOCTL_IT8888_DMA_CHECK: case IOCTL_IT8888_IRQ_STATUS: case IOCTL_IT8888_WAIT_IRQ:
+  case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR: case IOCTL_IT8888_GET_FEATURES:
+    ok = raw_ioctl(c, code, in, inb, out, outb); /* host memory / driver state only */
+    break;
+  default:
+    if (c->g_wpend) {
+      IT8888_PORT_ACCESS a;
+      BOOL gok;
+      memset(&a, 0, sizeof(a));
+      a.Port = c->g_port;
+      a.Width = 1;
+      QueryPerformanceCounter(&t0);
+      gok = raw_ioctl(c, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a));
+      QueryPerformanceCounter(&t1);
+      InterlockedIncrement(&c->g_reads);
+      if (!gok || qpc_ms(c, t0, t1) >= 20.0) {
+        c->g_block = 1;
+        InterlockedIncrement(&c->g_blocks);
+        LeaveCriticalSection(&c->io_lock);
+        SetLastError(ERROR_IO_DEVICE);
+        return FALSE;
+      }
+      c->g_wpend = 0;
+      /* 2026-12-13: a config cycle 4.5 ms after the guard read still wedged;
+         every clean case had 12-20 ms.  Stay off the bus 10 ms. */
+      {
+        LARGE_INTEGER t2;
+        do { QueryPerformanceCounter(&t2); } while (qpc_ms(c, t1, t2) < 10.0);
+      }
+    }
+    ok = raw_ioctl(c, code, in, inb, out, outb);
+    break;
+  }
+  LeaveCriticalSection(&c->io_lock);
+  return ok;
 }
 
 static uint64_t w_now_us(void *ctx) {
@@ -225,6 +307,64 @@ static int w_ddma_arm_start(void *ctx, unsigned ch, uint32_t count,
   return rc;
 }
 
+/* 8237 auto-init ring (sb ring).  With a driver that has the auto-init flag
+   (feature 08h) DDMA_ARM programs mode bit 4 itself.  Otherwise, as
+   `sb-step-test 7 mode=autoinit via=port`: DDMA_ARM leaves the channel
+   masked, one throw-away config read settles the bus, one write of the 8237
+   mode register (+0Bh) adds bit 4, and DDMA_START unmasks.  No deadline. */
+static int w_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  IT8888_DDMA_REQUEST q;
+  IT8888_DDMA_STATUS st;
+  ULONG f = 0;
+  int via_driver, rc = -1;
+
+  if (ch != 1 && ch != 3)
+    return -1;
+  via_driver = dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
+               (f & IT8888_FEATURE_DDMA_AUTOINIT);
+  if (!via_driver && (c->ddma_base[ch] < 0x8380 || c->ddma_base[ch] > 0x83F0))
+    return -1;
+  memset(&q, 0, sizeof(q));
+  q.Channel = (uint8_t)ch;
+  q.Direction = IT8888_DIR_RAM_TO_ISA;
+  q.BufferOffset = 0;
+  q.Count = count;
+  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT |
+            (via_driver ? IT8888_DDMA_FLAG_AUTOINIT : 0u);
+
+  EnterCriticalSection(&c->lock);
+  if (dev_ioctl(c, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &st, sizeof(st))) {
+    int ok = 1;
+    c->armed = 1;
+    c->deadline_us = 0;
+    if (!via_driver) {
+      IT8888_CFG_ACCESS ca;
+      IT8888_PORT_ACCESS pa;
+      uint64_t t0 = w_now_us(c);
+      memset(&ca, 0, sizeof(ca));
+      ca.Offset = 0;
+      ca.Width = 4;
+      ca.Reserved = IT8888_CFG_FLAG_RAW;
+      ok = dev_ioctl(c, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca)) &&
+           w_now_us(c) - t0 < 20000u;
+      if (ok) {
+        memset(&pa, 0, sizeof(pa));
+        pa.Port = (uint16_t)(c->ddma_base[ch] + 0x0B);
+        pa.Width = 1;
+        pa.Value = 0x40u | 0x10u | 0x08u | (ch & 3u); /* single, auto-init, read */
+        ok = dev_ioctl(c, IOCTL_IT8888_PORT_WRITE, &pa, sizeof(pa), NULL, 0);
+      }
+    }
+    if (ok && dev_ioctl(c, IOCTL_IT8888_DDMA_START, NULL, 0, &st, sizeof(st)))
+      rc = 0;
+    else
+      finish_locked(c, NULL);
+  }
+  LeaveCriticalSection(&c->lock);
+  return rc;
+}
+
 static int w_ddma_finish(void *ctx, int *gone) {
   win32_ctx *c = (win32_ctx *)ctx;
   int rc;
@@ -287,8 +427,14 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
     free(c);
     return -1;
   }
+  {
+    int i;
+    for (i = 0; i < 8; ++i)
+      c->ddma_base[i] = (uint16_t)info.DdmaBase[i];
+  }
   QueryPerformanceFrequency(&c->qpf);
   InitializeCriticalSection(&c->lock);
+  InitializeCriticalSection(&c->io_lock);
   c->wd_stop = CreateEventA(NULL, TRUE, FALSE, NULL);
   c->wd_thread = CreateThread(NULL, 0, watchdog_main, c, 0, NULL);
 
@@ -314,8 +460,10 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   {
     ULONG f = 0;
     if (dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
-        (f & IT8888_FEATURE_DDMA_CFG_SETTLE))
+        (f & IT8888_FEATURE_DDMA_CFG_SETTLE)) {
       be->ddma_arm_start = w_ddma_arm_start;
+      be->ddma_arm_ring = w_ddma_arm_ring; /* used only with sb ring = true */
+    }
   }
   be->ddma_finish = w_ddma_finish;
   be->finish_info = w_finish_info;
@@ -339,7 +487,18 @@ void isa8888_win32_close(isa8888_backend *be) {
   if (c->armed)
     finish_locked(c, NULL);
   LeaveCriticalSection(&c->lock);
+  /* Rule 6: the next process's first config read must not follow a card write. */
+  if (c->g_port && c->g_wpend && !c->g_block) {
+    IT8888_PORT_ACCESS a;
+    memset(&a, 0, sizeof(a));
+    a.Port = c->g_port;
+    a.Width = 1;
+    if (raw_ioctl(c, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a)))
+      c->g_wpend = 0;
+    InterlockedIncrement(&c->g_reads);
+  }
   DeleteCriticalSection(&c->lock);
+  DeleteCriticalSection(&c->io_lock);
   CloseHandle(c->dev);
   free(c->wr);
   free(c->batch);
@@ -350,6 +509,33 @@ void isa8888_win32_close(isa8888_backend *be) {
 uint32_t isa8888_win32_watchdog_count(const isa8888_backend *be) {
   const win32_ctx *c = (const win32_ctx *)be->ctx;
   return c ? (uint32_t)c->wd_fired : 0;
+}
+
+void isa8888_win32_set_guard(isa8888_backend *be, uint16_t host_port) {
+  win32_ctx *c = (win32_ctx *)be->ctx;
+  if (c)
+    c->g_port = host_port;
+}
+
+uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
+  const win32_ctx *c = (const win32_ctx *)be->ctx;
+  if (blocks)
+    *blocks = c ? (uint32_t)c->g_blocks : 0;
+  return c ? (uint32_t)c->g_reads : 0;
+}
+
+int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *val) {
+  win32_ctx *c = (win32_ctx *)be->ctx;
+  IT8888_CFG_ACCESS a;
+  if (!c)
+    return -1;
+  memset(&a, 0, sizeof(a));
+  a.Offset = off;
+  a.Width = 4;
+  if (!dev_ioctl(c, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a)))
+    return -1;
+  *val = (uint32_t)a.Value;
+  return 0;
 }
 
 #else /* !_WIN32 */
@@ -366,6 +552,17 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
 void isa8888_win32_close(isa8888_backend *be) { (void)be; }
 uint32_t isa8888_win32_watchdog_count(const isa8888_backend *be) {
   (void)be;
+  return 0;
+}
+int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *val) {
+  (void)be; (void)off; (void)val;
+  return -1;
+}
+void isa8888_win32_set_guard(isa8888_backend *be, uint16_t host_port) { (void)be; (void)host_port; }
+uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
+  (void)be;
+  if (blocks)
+    *blocks = 0;
   return 0;
 }
 

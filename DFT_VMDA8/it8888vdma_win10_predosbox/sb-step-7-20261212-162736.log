@@ -1,0 +1,47 @@
+     0.009 ms  sb-step-test stage 7: auto-init DMA (48h + 1Ch) for seconds=, re-armed in segments like the bridge
+    10.352 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    19.372 ms  log: sb-step-7-20261212-162736.log (flushed before every step; after a freeze the last line is the step that hung)
+    25.830 ms  stage 7 mode=autoinit (8237 auto-init ring, never re-armed) refill=0 via=auto
+    36.053 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    40.835 ms  auto-init via the installed driver's DDMA_ARM, then one write of the 8237 mode register (8390h+0Bh) with bit 4 added, after a throw-away config read
+    47.352 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 15:57:07
+    51.950 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    56.762 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 ddma ch1 base=8390 started=1
+    61.371 ms  preflight: 8220-822F mapped by cfg60 = E4008220
+    66.116 ms  preflight: DMA buffer 65536 bytes at 0xff0000
+    70.754 ms  preflight: OK
+    75.262 ms  check: read 822E (DSP read status) once
+    79.824 ms  check:   822E = 7F
+    84.255 ms  DSP reset: 8226 = 01
+   103.921 ms  DSP reset: 8226 = 00
+   108.463 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+   113.039 ms  DSP read: AA
+   117.590 ms  DSP write E1 (version): wait for 822C bit 7 clear, then write it
+   122.160 ms  DSP read (version major): wait for 822E bit 7 set, then read 822A
+   126.857 ms  DSP read: 02
+   131.277 ms  DSP read (version minor): wait for 822E bit 7 set, then read 822A
+   135.791 ms  DSP read: 01
+   140.211 ms  DSP version 2.01 (SB 2.0)
+   144.703 ms  DSP write D1 (speaker on): wait for 822C bit 7 clear, then write it
+   149.250 ms  DSP write 40 (set time constant): wait for 822C bit 7 clear, then write it
+   153.977 ms  DSP write A6 (time constant): wait for 822C bit 7 clear, then write it
+   158.623 ms  DMA_WRITE the ring: 16384 bytes (8 blocks of 2048), steady 440.13 Hz square wave of whole periods, continuous phase across the wrap
+   163.362 ms  DSP write 48 (set block size): wait for 822C bit 7 clear, then write it
+   167.918 ms  DSP write FF (block-1 low): wait for 822C bit 7 clear, then write it
+   172.496 ms  DSP write 07 (block-1 high): wait for 822C bit 7 clear, then write it
+   177.181 ms  ring DDMA_ARM ch1 count 16384 (mode 49h, as always) (master clear, address/count/command/mode; channel stays masked)
+   181.888 ms  ring throw-away IT8888 config read (settle) before the one DDMA-window write
+   187.571 ms  ring   config 00h = 88881283 in 0.019 ms (the value does not matter; FFFFFFFF is the known lost first read)
+   192.239 ms  ring write 839B = 59: 8237 mode register again, auto-initialize added (channel still masked)
+   198.654 ms  ring DDMA_START (unmask: the channel goes live and now reloads itself at every terminal count)
+   203.578 ms  DSP write 1C (8-bit auto-init DMA output: the card starts asking): wait for 822C bit 7 clear, then write it
+   208.036 ms  ring: playing 10 s with no re-arm (lines not flushed one by one)
+ 10210.424 ms  ring: 10002 ms played, 0 refills, 0 reads of 2xEh (last 00, longest time between two polls 0.000 ms)
+ 10215.100 ms  ring throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)
+ 10219.812 ms  ring   finish: cfg04=02800007 retries=0 cfg54=8C003F3F auto_finish=0
+ 10224.463 ms  DSP reset: 8226 = 01
+ 10241.688 ms  DSP reset: 8226 = 00
+ 10246.121 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+ 10250.578 ms  DSP read: AA
+ 10254.991 ms  DSP write D3 (speaker off): wait for 822C bit 7 clear, then write it
+ 10259.457 ms  end: stage 7 done, no freeze

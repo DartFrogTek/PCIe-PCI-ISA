@@ -1,0 +1,4 @@
+﻿08:01:06.749  pgus_set_sb_mode_safe: boot mode SB (5), check only, nothing written
+08:01:06.765  log: C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_win10_predosbox\pgus-mode-20261212-080106.log
+08:01:06.874  STOP: this boot was already set up for 'gus'. The mode switch needs a fresh boot (a second init + bridge-iowin in one boot froze the PC on 2026-12-11). Shut down, power off, boot, and run this first.
+08:01:06.874  end: nothing more was sent to the card.

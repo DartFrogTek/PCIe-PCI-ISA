@@ -1,0 +1,37 @@
+     0.010 ms  sb-step-test stage 7: auto-init DMA (48h + 1Ch) for seconds=, re-armed in segments like the bridge
+    11.234 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    20.546 ms  log: sb-step-7-20261212-192626.log (flushed before every step; after a freeze the last line is the step that hung)
+    26.777 ms  stage 7 mode=autoinit (8237 auto-init ring, never re-armed) refill=0 via=auto
+    36.416 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    41.224 ms  auto-init via the installed driver's DDMA_ARM, then one write of the 8237 mode register (8390h+0Bh) with bit 4 added, after a throw-away config read
+    58.266 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 19:20:45
+    62.681 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    67.168 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 ddma ch1 base=8390 started=1
+    76.385 ms  preflight: 8220-822F mapped by cfg60 = E4008220
+    82.457 ms  preflight: DMA buffer 65536 bytes at 0xff0000
+    86.979 ms  preflight: OK
+    91.449 ms  check: read 822E (DSP read status) once
+    95.974 ms  check:   822E = FF
+   100.456 ms  DSP reset: 8226 = 01
+   107.614 ms  DSP reset: 8226 = 00
+   113.706 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+   118.353 ms  DSP read: AA
+   122.969 ms  DSP write E1 (version): wait for 822C bit 7 clear, then write it
+   127.740 ms  DSP read (version major): wait for 822E bit 7 set, then read 822A
+   132.392 ms  DSP read: 02
+   137.030 ms  DSP read (version minor): wait for 822E bit 7 set, then read 822A
+   141.742 ms  DSP read: 01
+   146.335 ms  DSP version 2.01 (SB 2.0)
+   151.044 ms  DSP write D1 (speaker on): wait for 822C bit 7 clear, then write it
+   155.641 ms  DSP write 40 (set time constant): wait for 822C bit 7 clear, then write it
+   160.193 ms  DSP write A6 (time constant): wait for 822C bit 7 clear, then write it
+   164.857 ms  DMA_WRITE the ring: 16384 bytes (8 blocks of 2048), steady 440.13 Hz square wave of whole periods, continuous phase across the wrap
+   169.629 ms  DSP write 48 (set block size): wait for 822C bit 7 clear, then write it
+   174.356 ms  DSP write FF (block-1 low): wait for 822C bit 7 clear, then write it
+   179.025 ms  DSP write 07 (block-1 high): wait for 822C bit 7 clear, then write it
+   183.540 ms  ring gate: timed raw config read 00h before the DDMA window
+   188.122 ms  rule 6: guard read 822C = FF in 0.016 ms (last card access was a write to 822C; next: ioctl 88882004)
+   234.163 ms  ring gate: SLOW after 46.058 ms (= FFFFFFFF): NOT arming; no DDMA-window or card access from here on; reboot first
+   239.943 ms  health: skipped (a slow or refused access was already seen): reboot before the next command
+   244.245 ms  card-state marker left set: the next sb-step-test refuses until the card has been without power (then cardoff=1)
+   248.426 ms  end: stage 7 STOPPED on an error (see above)

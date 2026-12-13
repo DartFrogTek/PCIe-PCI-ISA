@@ -1,0 +1,192 @@
+# One-click SB Doom test: PicoGUS in Sound Blaster mode behind the IT8888 ->
+# DOSBox-X -> report.  The card setup is NOT done here: run dev_sb_setup.ps1
+# once after a full power-on first (it writes the boot marker "<boot> sb").
+#
+#   .\dev_sb.ps1                 # Doom, SB sound effects (220h, IRQ 5, DMA 1), no music
+#   .\dev_sb.ps1 -Music          # + music on DOSBox-X's emulated OPL at 388h (AdLib)
+#   .\dev_sb.ps1 -Ring           # SB auto-init by an 8237 auto-init ring (sb ring=true):
+#                                #   only after `sb-step-test 7 mode=autoinit` passed
+#   .\dev_sb.ps1 -Emulated       # same Doom on DOSBox-X's own emulated SB 2.0: no card (A/B)
+#   .\dev_sb.ps1 -NoDoom         # stop at the C:\> prompt
+#   .\dev_sb.ps1 -KeepAspm       # leave the root port's ASPM as it is
+#   .\dev_sb.ps1 -ReportOnly     # report from the last run's files, run nothing
+#   .\dev_sb.ps1 -DryRun         # print what would run, touch nothing
+#
+# What the bridge does (core/isa8888_bridge.c, card=sb): DSP port I/O goes to
+# the card; the guest's 8237 count/address are answered from DOSBox-X's own
+# 8237 model, which the bridge advances by the sample clock (no DDMA-window
+# reads); DSP 14h/1Ch/48h... arm the IT8888 channel through the driver's
+# DDMA_ARM/START/FINISH (each settled by a config read, driver feature 2);
+# the IRQ is synthesized at each block end.  Auto-init is re-armed in
+# segments of whole blocks (default) or, with -Ring, armed once as an 8237
+# auto-init ring.  A card port access of 20 ms or more stops the bridge
+# (channel finished, no more card access, silence).  The bridge refuses to
+# start unless cfg5C = E3008340 and cfg60 = E4008220 (dev_sb_setup.ps1).
+#
+# SB 2.0 (DSP 2.01, BLASTER T3) for games: 8-bit mono only, single-cycle,
+# auto-init and high-speed DMA (up to ~44 kHz), no SB Pro stereo and no SB Pro
+# mixer: choose "Sound Blaster" (not Pro/16) in a game's setup.
+param(
+    [string]$Cycles = "30000",
+    [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
+    [switch]$Ring,          # isa8888 sb ring=true
+    [switch]$Emulated,      # bridge off, DOSBox-X's emulated SB 2.0 on (no card access)
+    [switch]$NoDoom,
+    [switch]$KeepAspm,
+    [switch]$ReportOnly,
+    [switch]$DryRun
+)
+$ErrorActionPreference = "Stop"
+
+$here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ctl    = Join-Path $here "..\it8888vdma_win10_predosbox\dist\Debug_x64\it8888ctl.exe"
+$ctlDev = Join-Path $here "..\it8888vdma_win10_predosbox\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe"
+$dosbox = "C:\Users\Neptune\Documents\GitHub\dosbox-x\bin\x64\Release SDL2\dosbox-x.exe"
+$t      = "C:\Users\Neptune\Documents\GitHub\dosbox-x\isa8888-test"
+$conf   = Join-Path $t "sb-doom.conf"
+$trace  = Join-Path $t "trace.txt"
+$log    = Join-Path $t "isa8888.log"
+$report = Join-Path $t $(if ($ReportOnly) { "report-only.txt" } else { "last-report.txt" })
+$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
+$doomDir = Join-Path $t "doom"
+
+$out = New-Object System.Collections.Generic.List[string]
+function Say([string]$s) { Write-Host $s; $out.Add($s) }
+function Finish {
+    if ($DryRun) { Write-Host "`n(dry run: nothing was run, no report written)"; exit }
+    $out | Set-Content -Encoding UTF8 $report
+    if (-not $ReportOnly) { try { ($out -join "`r`n") | Set-Clipboard } catch {} }
+    Write-Host ""
+    Write-Host $(if ($ReportOnly) { "Report saved as $report" } else { "Report copied to clipboard, paste it to Claude.  (Also saved as $report)" })
+    exit
+}
+function Stamp([string]$path) { (Get-Item $path).LastWriteTime.ToString("yyyyMMdd-HHmmss") }
+function Write-Report {
+    Say ""
+    Say "--- isa8888.log, ISA8888 and Sound Blaster lines:"
+    if (Test-Path $log) { Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Select-Object -First 80 | ForEach-Object { Say $_.Line } }
+    if (Test-Path $trace) {
+        $tr = @(Get-Content $trace)
+        Say ""
+        Say "--- trace.txt: $($tr.Count) lines. Errors and warnings:"
+        $tr | Select-String "ERROR|WARN|refused|not started|NOT RESPONDING|not responding|took .* us|not supported|failed" |
+            Select-Object -First 20 | ForEach-Object { Say $_.Line }
+        $lastT = $tr | Where-Object { $_ -match '^\s*([\d.]+) \[emu\s+([\d.]+)\]' } | Select-Object -Last 1
+        if ($lastT -and $lastT -match '^\s*([\d.]+) \[emu\s+([\d.]+)\]') {
+            $real = [double]$Matches[1] / 1000; $emu = [double]$Matches[2] / 1000
+            if ($real -gt 0) { Say ("Speed: {0:N1} s emulated in {1:N1} s real = {2:N0}%" -f $emu, $real, (100 * $emu / $real)) }
+        }
+        Say "--- trace.txt, last 30 lines:"
+        $tr | Select-Object -Last 30 | ForEach-Object { Say $_ }
+    }
+}
+
+Say "=== ISA8888 SB Doom dev run $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')$(if ($DryRun) {' (DRY RUN)'}) ==="
+foreach ($p in @($dosbox, $conf)) { if (-not (Test-Path $p)) { Say "MISSING: $p"; Finish } }
+if ($ReportOnly) { Say "(-ReportOnly: report from the existing files, nothing was run)"; Write-Report; Finish }
+
+if (Test-Path $trace) {
+    $prev = @(Get-Content $trace)
+    if ($prev.Count -gt 0 -and -not ($prev | Select-String -SimpleMatch "bridge stopped")) {
+        Say ""
+        Say "--- previous run ended in a lock (trace has no clean shutdown). Last 40 lines:"
+        $prev | Select-Object -Last 40 | ForEach-Object { Say $_ }
+    }
+}
+if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyContinue)) {
+    Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish
+}
+
+# Same boot, set up for SB (see dev_gus_doom.ps1 for the boot identity).
+$bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
+if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
+else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
+if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
+$markBoot = ""; $markWhat = ""
+if (Test-Path $mark) { $mw = ((Get-Content $mark -Raw).Trim() -split '\s+'); $markBoot = $mw[0]; $markWhat = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" }) }
+Say ""
+if ($Emulated) {
+    Say "EMULATED SB 2.0 (A/B reference): the bridge is off, the card is not touched."
+} else {
+    if ($bootType -gt 0) { Say "This power-on was a Windows Fast Startup resume (boot type $bootType): do a full shutdown and boot. (-Emulated still works.)"; Finish }
+    if ($markBoot -ne $boot -or $markWhat -ne "sb") {
+        Say "This boot is not set up for SB (marker: '$markBoot $markWhat', this boot: $boot)."
+        Say "Run .\dev_sb_setup.ps1 once after a full power-on (card already in SB mode), then this. (-Emulated still works.)"
+        Finish
+    }
+    Say "Boot set up for SB by dev_sb_setup.ps1 ($boot)."
+    $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' } | Select-Object -First 1
+    if ($dev) {
+        $inst = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_InstallDate -ErrorAction SilentlyContinue).Data
+        $bootT = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+        if ($inst -and $inst -gt $bootT) { Say "The it8888vdma driver was (re)installed at $inst, after this boot started: no DDMA until a full power-on. Not started."; Finish }
+    }
+    # Root port ASPM off (idempotent; dev_sb_setup.ps1 already did it this boot).
+    if (-not $KeepAspm) {
+        $aspmExe = $null
+        if ((Test-Path $ctl) -and (Select-String -Path $ctl -SimpleMatch -Quiet "aspm show|off|restore")) { $aspmExe = $ctl }
+        elseif (Test-Path $ctlDev) { $aspmExe = $ctlDev }
+        if ($aspmExe) {
+            Say "> $(Split-Path -Leaf $aspmExe) aspm off"
+            if (-not $DryRun) {
+                Push-Location $t
+                $r = (& $aspmExe aspm off 2>&1 | Out-String).TrimEnd()
+                Pop-Location
+                $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot' } |
+                    ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
+            }
+        } else { Say "ASPM: skipped, no it8888ctl with the aspm command." }
+    }
+}
+
+# Doom config: sfx on the SB (device 3) at 220h IRQ 5 DMA 1; music none, or
+# AdLib (device 2) on DOSBox-X's emulated OPL.  Doom 1.9 devices: 0 none,
+# 1 PC speaker, 2 AdLib, 3 Sound Blaster, 4 PAS, 5 GUS.
+$cfgName = $(if ($Music) { "DOOMSBM.CFG" } else { "DOOMSB.CFG" })
+$cfgPath = Join-Path $doomDir $cfgName
+if (-not $DryRun) {
+    (Get-Content (Join-Path $doomDir "DEFAULT.ORG")) `
+        -replace '^(snd_sfxdevice\s+)\d+', '${1}3' `
+        -replace '^(snd_musicdevice\s+)\d+', $(if ($Music) { '${1}2' } else { '${1}0' }) `
+        -replace '^(snd_sbport\s+)\d+', '${1}544' `
+        -replace '^(snd_sbirq\s+)\d+', '${1}5' `
+        -replace '^(snd_sbdma\s+)\d+', '${1}1' | Set-Content -Encoding ascii $cfgPath
+}
+Say "Wrote $cfgPath (snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1, snd_musicdevice $(if ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))."
+
+foreach ($f in @($trace, $log)) {
+    if (Test-Path $f) {
+        $new = [IO.Path]::GetFileNameWithoutExtension($f) + "-" + (Stamp $f) + [IO.Path]::GetExtension($f)
+        Say "Keeping old $(Split-Path -Leaf $f) as $new"
+        if (-not $DryRun) { Rename-Item $f $new -Force }
+    }
+}
+
+# DOSBox-X.  OPL never goes to the card here (388h on the card is unproven):
+# the port list is 220-22F only, and -Music turns on DOSBox-X's own OPL with
+# sbbase moved to 2A0h, so its mirrors at sbbase and sbbase+8 stay off 220h.
+$dbArgs = @("-conf", $conf,
+            "-set", "log logfile=$log",
+            "-set", "cpu cycles=$(if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles })",
+            "-set", "isa8888 trace file=$trace",
+            "-set", "isa8888 ports=220-22f")
+if ($Emulated) {
+    $dbArgs += @("-set", "isa8888 enabled=false", "-set", "sblaster sbtype=sb2", "-set", "sblaster sbbase=220",
+                 "-set", "sblaster irq=5", "-set", "sblaster dma=1",
+                 "-set", "sblaster oplmode=$(if ($Music) { 'opl2' } else { 'none' })")
+} else {
+    $dbArgs += @("-set", "sblaster sbtype=none", "-set", "sblaster sbbase=2a0",
+                 "-set", "sblaster oplmode=$(if ($Music) { 'opl2' } else { 'none' })",
+                 "-set", "isa8888 sb ring=$(if ($Ring) { 'true' } else { 'false' })")
+}
+if (-not $NoDoom) { $dbArgs += @("-c", "doom -config $($cfgName.ToLower())") }
+$quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
+Say ""
+Say "> dosbox-x $($quoted -join ' ')"
+Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), auto-init $(if ($Ring) { 'by 8237 ring (-Ring)' } else { 'in segments' })" }). Music: $(if ($Music) { 'emulated OPL' } else { 'off' }). Quit Doom, then close the DOSBox-X window."
+if ($DryRun) { Finish }
+$p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
+$p.WaitForExit()
+Say "DOSBox-X exited (code $($p.ExitCode))."
+Write-Report
+Finish

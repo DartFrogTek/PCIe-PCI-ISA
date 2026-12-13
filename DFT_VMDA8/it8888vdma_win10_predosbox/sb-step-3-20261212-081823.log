@@ -1,0 +1,5 @@
+     0.011 ms  sb-step-test stage 3: forced IRQ (DSP F2h) and its acknowledge (port I/O only)
+     9.953 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    18.967 ms  log: sb-step-3-20261212-081823.log (flushed before every step; after a freeze the last line is the step that hung)
+    29.732 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 08:16:34
+    36.113 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)

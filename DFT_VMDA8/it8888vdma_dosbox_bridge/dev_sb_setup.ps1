@@ -4,33 +4,48 @@
 # there).  Modelled line by line on the card setup in dev_gus_doom.ps1, which
 # has run every boot for days:
 #
-#   dev_gus_doom.ps1 (GUS)              dev_sb_setup.ps1 (SB)
+#   dev_gus_doom.ps1 (GUS)              dev_sb_setup.ps1 (SB, default)
 #   ----------------------------------  ----------------------------------
 #   it8888ctl init                      the same
 #   bridge-iowin 0 28 3 0x8000 0x8fff   the same
 #   bridge-iowin 3 0 0 0x8000 0x8fff    the same
-#   cfgwrite 0x5C 4 0xe3008340 (GF1)    not written (init leaves it)
-#   cfgwrite 0x60 4 0xe4008240 (240h)   not written (init leaves it)
-#   (none)                              cfgwrite 0x58 4 0xe4008220 (SB 220h-22Fh
-#                                       at 8220h, 16 ports, fast; the only new
-#                                       config write)
-#   in 0x8246 1, stop on FF             no card read: sb-step-test 2 is the
-#                                       first card access, timed, logged and
-#                                       stopping cleanly on FF
+#   cfgwrite 0x5C 4 0xe3008340 (GF1)    the same
+#   cfgwrite 0x60 4 0xe4008240 (240h)   cfgwrite 0x60 4 0xe4008220 (SB 220h-22Fh
+#                                       at 8220h, 16 ports, fast)
+#   (cfg58 not written)                 the same (stays E4000220)
+#   in 0x8246 1, stop on FF             no card read: the first card access is
+#                                       a timed, logged test
 #   marker "<boot> gus"                 marker "<boot> sb" (same file)
 #   aspm off (it8888ctl_dev.exe)        the same
 #
-# Not written: cfg5C = e2008788 (OPL 388h at 8788h) - unconfirmed and not used
-# by sb-step-test 2-7.
+# 2026-12-12: this GUS-like window layout is the DEFAULT.  The first layout
+# (cfg58 = E4008220, with cfg5C = E3000330 and cfg60 = E2000388 left enabled
+# as the chip has them) made the first IT8888 config read after one SB port
+# read take 45 ms and return all ones (a completion timeout).  Stage 3's
+# preflight piled up such timeouts and froze the PC twice.  With the layout
+# above the same read is lost in 0.02 ms and the next reads work
+# (SB_STEP_TEST_REVIEW.md section 6, E3).  The old layout stays only behind
+# -Cfg58Layout, for a diagnostic boot.
+#
+# -Opl (prepared, NOT proven): also cfgwrite 0x64 4 0xe2008788, OPL 388h-38Bh
+# at 8788h (the card decodes 10 address bits; 8788h & 3FFh = 388h; 4 ports,
+# fast, alias off).  Register 64h is disabled (0) at power-on and has never
+# been written; 58h/5Ch/60h stay exactly as in the proven layout.  Probe it
+# alone first: port-cfg-probe 0x8788 (one OPL status read).
 #
 # Run elevated from DFT_VMDA8\it8888vdma_dosbox_bridge on the boot AFTER the
 # card was switched to SB mode and powered off fully, with DOSBox-X closed:
 #
 #   .\dev_sb_setup.ps1 -DryRun     # prints the commands, runs nothing
 #   .\dev_sb_setup.ps1
+#   .\dev_sb_setup.ps1 -Opl        # only for the agreed OPL probe boot
+#   .\dev_sb_setup.ps1 -Cfg58Layout   # diagnostic only: KNOWN to cause config timeouts
 
 param(
     [switch]$KeepAspm,
+    [switch]$GusLikeWindows,   # accepted for compatibility: now the default
+    [switch]$Cfg58Layout,      # diagnostic only: the old layout, known to cause 45 ms config timeouts
+    [switch]$Opl,              # prepared, unproven: OPL window in cfg64
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -57,13 +72,26 @@ function Ctl([string]$exe, [string[]]$a) {
 
 Say "=== ISA8888 SB-mode setup, once per boot$(if ($DryRun) { ' (DRY RUN)' }) ==="
 if (-not $DryRun) { Say "log: $logf" }
+if ($Cfg58Layout -and $GusLikeWindows) { Say "-Cfg58Layout and -GusLikeWindows contradict each other. Stopping."; Finish 1 }
+if ($Cfg58Layout -and $Opl) { Say "-Opl is only prepared for the GUS-like layout. Stopping."; Finish 1 }
 foreach ($p in @($ctl, $ctlDev)) { if (-not (Test-Path $p)) { Say "MISSING: $p"; Finish 1 } }
 if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl, it8888ctl_dev -ErrorAction SilentlyContinue)) {
     Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish 1
 }
 
 # The shared boot marker: one setup per boot, whichever it is.
-$boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")
+# Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
+# every power-on, including a Windows Fast Startup resume, where LastBootUpTime
+# does NOT change (Shut down with Fast Startup on hibernates the kernel; the
+# card and the IT8888 lose power, Windows and the it8888vdma driver keep their
+# state).  BootType 0 = full boot, 1 = Fast Startup boot, 2 = hibernate resume.
+# ISA8888_TEST_BOOT="<id>|<type>" overrides it, for dry runs only.
+$bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
+if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
+else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
+if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
+$fastStartMsg = "This power-on was a Windows Fast Startup resume (boot type $bootType): the card and the IT8888 were powered off, but Windows and the it8888vdma driver kept their state from the boot at $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime). Card setup in that state is untested. Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall or PSU switch for 30 s, and boot."
+if ($bootType -gt 0) { Say $fastStartMsg; Finish 1 }
 if (Test-Path $mark) {
     $mw = (Get-Content $mark -Raw).Trim() -split '\s+'
     $what = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" })
@@ -89,8 +117,19 @@ Say "Card setup (first run this boot):"
 Ctl $ctl @("init") | Out-Null
 Ctl $ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null
 Ctl $ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
-Say "SB window: cfg58 = E4008220 (SB 220h-22Fh at 8220h). cfg5C and cfg60 are left as init leaves them."
-Ctl $ctl @("cfgwrite", "0x58", "4", "0xe4008220") | Out-Null
+if ($Cfg58Layout) {
+    Say "WARNING -Cfg58Layout (diagnostic): this layout made the first config read after one SB port read take 45 ms (2026-12-12 08:34) and the stage 3 preflight froze the PC twice. Use it only for an agreed diagnostic, with port-cfg-probe as the only card access."
+    Say "SB window: cfg58 = E4008220 (SB 220h-22Fh at 8220h). cfg5C and cfg60 are left as the chip has them (E3000330, E2000388)."
+    Ctl $ctl @("cfgwrite", "0x58", "4", "0xe4008220") | Out-Null
+} else {
+    Say "Windows (GUS-like, proven 2026-12-12 E3): cfg5C = E3008340 (as GUS), cfg60 = E4008220 (SB 220h-22Fh at 8220h). cfg58 is not written."
+    Ctl $ctl @("cfgwrite", "0x5C", "4", "0xe3008340") | Out-Null
+    Ctl $ctl @("cfgwrite", "0x60", "4", "0xe4008220") | Out-Null
+    if ($Opl) {
+        Say "OPL window (-Opl, UNPROVEN): cfg64 = E2008788 (OPL 388h-38Bh at 8788h, 4 ports, fast, no alias)."
+        Ctl $ctl @("cfgwrite", "0x64", "4", "0xe2008788") | Out-Null
+    }
+}
 if (-not $DryRun) { "$boot sb" | Set-Content $mark }
 Say "marker: $boot sb"
 
@@ -102,5 +141,11 @@ if (-not $KeepAspm) {
             ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
     }
 }
-Say "end: SB setup done. Next, from ..\it8888vdma_win10_predosbox: .\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe sb-step-test 2"
+if ($Opl) {
+    Say "end: SB setup done, with the UNPROVEN OPL window. Next, from ..\it8888vdma_win10_predosbox, only what was agreed for this boot (.\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe port-cfg-probe 0x8788)"
+} elseif ($Cfg58Layout) {
+    Say "end: SB setup done (DIAGNOSTIC cfg58 layout). Next: only the agreed port-cfg-probe, then a full shutdown."
+} else {
+    Say "end: SB setup done. Next, from ..\it8888vdma_win10_predosbox: .\tools\it8888ctl\x64\Debug\it8888ctl_dev.exe sb-step-test 2"
+}
 Finish 0

@@ -1,0 +1,65 @@
+     0.002 ms  pgus-check: read-only PicoGUS control port check at 81D0 (log C:\Users\Neptune\Documents\GitHub\PCIe-PCI-ISA\DFT_VMDA8\it8888vdma_win10_predosbox\pgus-check-20261212-081525.log, flushed before every step)
+    11.750 ms  select 01 (protocol): write 81D0 = CC, then 81D0 = 01
+    17.930 ms  read 81D2 (protocol)
+    26.848 ms    81D2 = 04
+    32.697 ms  select 02 (firmware string): write 81D0 = CC, then 81D0 = 02
+    41.553 ms  read 81D2 (firmware string byte)
+    47.390 ms    81D2 = 70
+    56.317 ms  read 81D2 (firmware string byte)
+    62.630 ms    81D2 = 69
+    67.413 ms  read 81D2 (firmware string byte)
+    72.106 ms    81D2 = 63
+    76.576 ms  read 81D2 (firmware string byte)
+    81.163 ms    81D2 = 6F
+    85.624 ms  read 81D2 (firmware string byte)
+    90.215 ms    81D2 = 67
+    94.680 ms  read 81D2 (firmware string byte)
+    99.361 ms    81D2 = 75
+   103.744 ms  read 81D2 (firmware string byte)
+   108.427 ms    81D2 = 73
+   112.818 ms  read 81D2 (firmware string byte)
+   117.461 ms    81D2 = 2D
+   121.819 ms  read 81D2 (firmware string byte)
+   126.338 ms    81D2 = 67
+   130.753 ms  read 81D2 (firmware string byte)
+   135.230 ms    81D2 = 75
+   139.633 ms  read 81D2 (firmware string byte)
+   144.027 ms    81D2 = 73
+   148.318 ms  read 81D2 (firmware string byte)
+   152.743 ms    81D2 = 20
+   157.046 ms  read 81D2 (firmware string byte)
+   161.500 ms    81D2 = 76
+   165.851 ms  read 81D2 (firmware string byte)
+   170.345 ms    81D2 = 34
+   174.713 ms  read 81D2 (firmware string byte)
+   179.213 ms    81D2 = 2E
+   183.543 ms  read 81D2 (firmware string byte)
+   187.947 ms    81D2 = 31
+   192.127 ms  read 81D2 (firmware string byte)
+   196.382 ms    81D2 = 2E
+   200.769 ms  read 81D2 (firmware string byte)
+   205.062 ms    81D2 = 31
+   209.231 ms  read 81D2 (firmware string byte)
+   213.520 ms    81D2 = 00
+   217.736 ms  select 03 (boot mode): write 81D0 = CC, then 81D0 = 03
+   222.196 ms  read 81D2 (boot mode)
+   226.523 ms    81D2 = 01
+   230.933 ms  select 06 (SB port): write 81D0 = CC, then 81D0 = 06
+   235.262 ms  read 81D1 (SB port low)
+   243.751 ms    81D1 = 20
+   248.510 ms  read 81D2 (SB port high)
+   253.007 ms    81D2 = 02
+   261.706 ms  select 31 (SB type): write 81D0 = CC, then 81D0 = 31
+   266.311 ms  read 81D2 (SB type)
+   270.773 ms    81D2 = 03
+   276.634 ms  select 32 (SB IRQ): write 81D0 = CC, then 81D0 = 32
+   281.187 ms  read 81D2 (SB IRQ)
+   285.683 ms    81D2 = 05
+   290.315 ms  select 33 (SB DMA): write 81D0 = CC, then 81D0 = 33
+   294.833 ms  read 81D2 (SB DMA)
+   299.281 ms    81D2 = 01
+   303.630 ms  PGUS protocol=4
+   308.177 ms  PGUS fwstring=picogus-gus v4.1.1
+   312.612 ms  PGUS bootmode=1 (GUS)
+   317.168 ms  PGUS sbport=220 sbtype=3 sbirq=5 sbdma=1
+   322.041 ms  end: pgus-check OK, nothing written

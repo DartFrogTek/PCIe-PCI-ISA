@@ -1,0 +1,32 @@
+     0.002 ms  port-cfg-probe: ONE write 822C = E1, then raw config reads 00h, 00h, 04h
+    11.616 ms  options: wait=0 ms between the card access and the first config read; status=1; again=10 s
+    20.404 ms  log: port-cfg-probe-822C-20261212-181813.log (flushed before every step; after a freeze the last line is the step that hung)
+    31.186 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 18:13:57
+    40.163 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    44.953 ms  preflight: settle read, GET_INFO, config 58h-6Ch (driver path)
+    49.886 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 cfg64=00000000 cfg68=00000000 cfg6C=00000000 started=1
+    54.289 ms  preflight: 822C is mapped by cfg60 (fast DEVSEL, 16 bytes at 8220)
+    58.761 ms  preflight: OK
+    63.206 ms  status (before the card access): root port 0:28.3 and IT8893 (buses 0 and 2 only; the IT8888 is not read)
+    67.780 ms    RP status 0010: recv-master-abort=0 recv-target-abort=0 signaled-SERR=0
+    72.196 ms    RP secondary status 0000: recv-master-abort=0 recv-target-abort=0 recv-SERR=0 (bus 2)
+    76.978 ms    RP device status 0010: corr=0 nonfatal=0 fatal=0 unsupported-req=0 transaction-pending=0
+    81.758 ms    RP device control 2 0400: completion timeout value 0, disabled=0
+    86.444 ms    IT8893 status 0010: recv-master-abort=0 recv-target-abort=0
+    91.044 ms    IT8893 secondary status 2220: recv-master-abort=1 recv-target-abort=0 signaled-target-abort=0
+    95.670 ms    IT8893 bridge control 0200: discard-status=0 (a delayed completion was discarded by the discard timer)
+   100.310 ms  card: write 822C = E1 (the one write)
+   106.816 ms  card:   done in 0.026 ms
+   111.369 ms    config check after write 822C
+   115.826 ms    cfg (i): raw (one cycle) config read 00h
+   160.751 ms    cfg (i): SLOW 40.416 ms (= FFFFFFFF): stopping, no more card or config access
+   165.530 ms  again=10: one more raw config read of 00h after 10 s off the bus (persistence test)
+ 10177.667 ms    cfg (again): raw (one cycle) config read 00h
+ 10224.061 ms    cfg (again): SLOW 41.811 ms (= FFFFFFFF): stopping, no more card or config access
+ 10228.836 ms  status (after the slow read): root port 0:28.3 and IT8893 (buses 0 and 2 only; the IT8888 is not read)
+ 10233.307 ms    RP status 0010: recv-master-abort=0 recv-target-abort=0 signaled-SERR=0
+ 10237.624 ms    RP secondary status 0000: recv-master-abort=0 recv-target-abort=0 recv-SERR=0 (bus 2)
+ 10241.902 ms    RP device status 0012: corr=0 nonfatal=1 fatal=0 unsupported-req=0 transaction-pending=0
+ 10246.221 ms    RP device control 2 0400: completion timeout value 0, disabled=0
+ 10344.462 ms    IT8893 04h = FFFFFFFF SLOW 94.144 ms: stopping
+ 10349.787 ms  end: port-cfg-probe STOPPED (see above): no more card or config access

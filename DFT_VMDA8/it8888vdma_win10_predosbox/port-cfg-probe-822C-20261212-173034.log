@@ -1,0 +1,18 @@
+     0.002 ms  port-cfg-probe: ONE write 822C = D3, then raw config reads 00h, 00h, 04h
+    16.567 ms  log: port-cfg-probe-822C-20261212-173034.log (flushed before every step; after a freeze the last line is the step that hung)
+    28.124 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 17:27:31
+    37.385 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    43.530 ms  preflight: settle read, GET_INFO, config 58h-6Ch (driver path)
+    48.586 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 cfg64=00000000 cfg68=00000000 cfg6C=00000000 started=1
+    53.174 ms  preflight: 822C is mapped by cfg60 (fast DEVSEL, 16 bytes at 8220)
+    57.692 ms  preflight: OK
+    62.303 ms  card: write 822C = D3 (the one write)
+    67.332 ms  card:   done in 0.018 ms
+    72.028 ms    config check after write 822C
+    76.891 ms    cfg (i): raw (one cycle) config read 00h
+    81.284 ms    cfg (i): = FFFFFFFF in 0.018 ms (the known lost first config cycle after I/O; not a failure)
+    85.722 ms    cfg (ii): raw (one cycle) config read 00h
+    90.171 ms    cfg (ii): = 88881283 in 0.020 ms
+    94.467 ms    cfg (iii): raw (one cycle) config read 04h
+   104.828 ms    cfg (iii): = 02800007 in 0.018 ms
+   109.246 ms  end: port-cfg-probe done: all three config reads fast, no freeze

@@ -1,0 +1,23 @@
+     0.009 ms  sb-step-test stage 4: one single-cycle DMA tone, nothing on the bus while it plays
+    10.811 ms  settings: base=8220 ch=1 rate=11025 (time constant A6 = 11111 Hz) bytes=2048 count=8 seconds=10 poll=0 ms hz=440; driver IRQ count 0
+    16.699 ms  log: sb-step-4-20261212-192619.log (flushed before every step; after a freeze the last line is the step that hung)
+    31.791 ms  card-state marker (2026-12-12 17:30:44 sb-step-test stage 2, log sb-step-2-20261212-173044.log): cardoff=1 says the card has been without power since; marker removed
+    56.716 ms  preflight: driver installed 2026-12-12 04:49:18, this boot started 2026-12-12 19:20:45
+    61.268 ms  driver features 00000003: config read before config access ON; before every DDMA-window burst ON; finish mask write 04h (old)
+    70.002 ms  preflight: cmd/status=02800007 cfg40=83918381 cfg44=83B183A1 cfg48=83D30000 cfg4C=83F383E3 cfg50=01FFF023 cfg54=8C003F3F cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220 ddma ch1 base=8390 started=1
+    74.639 ms  preflight: 8220-822F mapped by cfg60 = E4008220
+    79.265 ms  preflight: DMA buffer 65536 bytes at 0xff0000
+    83.866 ms  preflight: OK
+    88.489 ms  check: read 822E (DSP read status) once
+    93.338 ms  check:   822E = FF
+    98.052 ms  DSP reset: 8226 = 01
+   111.364 ms  DSP reset: 8226 = 00
+   116.698 ms  DSP read (reset answer, AAh expected): wait for 822E bit 7 set, then read 822A
+   125.457 ms  DSP read: 02
+   129.940 ms  NO SB DSP: the reset answer was wrong instead of AA. The card is probably not in SB mode (or cfg58 does not map 220h): nothing more is sent to it.
+   134.696 ms  health: raw config read 1 of 3: 00h = FFFFFFFF in 0.019 ms
+   139.763 ms  health:   FFFFFFFF fast on read 1: the known lost first config cycle after card I/O (not a failure)
+   144.805 ms  health: raw config read 2 of 3: 00h = 88881283 in 0.020 ms
+   149.664 ms  health: raw config read 3 of 3: 00h = 88881283 in 0.019 ms
+   154.124 ms  health: OK (3 config reads, each under 20 ms)
+   159.763 ms  end: stage 4: NO SB DSP at 8220, nothing more was sent (card not in SB mode?), no freeze
