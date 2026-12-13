@@ -117,12 +117,25 @@ typedef struct isa8888_config {
   uint32_t sb_slack;         /* spare bytes armed past the run (0 = 2048) */
   uint32_t sb_single_guard_us; /* wait past predicted end of a single-cycle
                                   block before finishing (0 = 3000) */
-  /* SB auto-init playback through an 8237 auto-init ring (2026-12-12, not
-     yet proven on hardware): the host DMA buffer mirrors the guest's whole
-     auto-init DMA buffer and the IT8888 channel is armed once with mode bit 4,
-     so it reloads at every terminal count and is never re-armed (no gap).
-     Needs the backend's ddma_arm_ring.  0 = segments (the proven default). */
+  /* SB session ring (2026-12-13, bridge option (a)): the IT8888 channel is
+     armed ONCE per session as an 8237 auto-init ring over a fixed host
+     buffer, right after the guest's first 40h xx (time constant) has reached
+     the card - the point every proven run armed at - and stays armed until
+     the emulator lets go of the card.  No DDMA call (config cycle or DDMA
+     window access) happens between that arm and the exit finish; the card's
+     8-bit DMA is fed by writing the guest's stream into the host ring ahead
+     of the card.  A guest that starts playback without a 40h first gets the
+     arm at its start command instead ("late arm").  Needs the backend's
+     ddma_arm_ring.  0 = segments (finish + arm per segment, behind the
+     gates). */
   int sb_ring;
+  /* Session ring: guest IRQs from time only.  0 (default): the card's own
+     block IRQ, read from mixer 82h bit 0 near each expected block end
+     (the guest's mixer index is put back), with time as the fall-back. */
+  int sb_irq_time;
+  /* Session ring: host ring length in bytes (0 = 32768; at most the host
+     DMA buffer).  Independent of the guest's block size. */
+  uint32_t sb_ring_len;
   /* Rule 6 (2026-12-13): off-bus wait after the guard read of base+0Ch before
      a DDMA call.  Every clean read-then-config on hardware had 12-20 ms there;
      a guard read 4.5 ms before a config cycle did not stop the wedge.  Each
@@ -135,6 +148,15 @@ typedef struct isa8888_config {
      silence).  The IT8888 retrying a cycle is how both 2026-12-12 freezes
      began.  0 = off.  Default 20000 for sb, 0 for gus and generic. */
   uint32_t slow_stop_us;
+  /* sb ring, auto-init: the guest's data reaches the card this many us after
+     the guest's 8237 position says (0 = none) */
+  uint32_t sb_lag_us;
+  /* sb ring: the bridge acknowledges the card's block IRQ itself (2xEh read)
+     the moment it sees mixer 82h bit 0; the game's own 2xEh reads during a
+     transfer are answered here (7Fh, no card access) unless it is waiting
+     for a DSP reply.  For a card that holds its next block until the ack
+     (a guess from the 21:50 run: 72 card IRQs/s instead of 87).  0 = off. */
+  uint32_t sb_self_ack;
 } isa8888_config;
 
 /* Emulated 8237 channel as the core needs to see it (8-bit channels). */
@@ -198,6 +220,10 @@ typedef struct isa8888_backend {
      ddma_finish.  No watchdog deadline (a stalled emulator leaves the card
      looping the buffer, which is not the single-cycle TC hazard). */
   int (*ddma_arm_ring)(void *ctx, unsigned ch, uint32_t count);
+  /* Optional: after a slow card access, refuse every later driver call
+     (port, DDMA, config, the close's finish and guard read).  Host-memory
+     calls made before it still went through. */
+  void (*stop_all)(void *ctx);
 } isa8888_backend;
 
 /* The emulator. */
@@ -238,8 +264,26 @@ typedef struct isa8888_stats {
   uint64_t gap_us;        /* and microseconds waited */
   uint64_t io_us_total;  /* wall time spent in backend port reads/writes */
   uint32_t io_us_max;    /* slowest single port access */
-  uint32_t sb_ring_arms;  /* SB auto-init rings armed (sb ring) */
-  uint32_t sb_ring_writes; /* refreshes of the ring from guest memory */
+  uint32_t sb_ring_arms;  /* SB session rings armed (sb ring) */
+  uint32_t sb_ring_writes; /* host ring writes (guest data / silence fed ahead of the card) */
+  uint32_t sb_late_arms;  /* session ring armed at a start command (no 40h before it) */
+  uint32_t sb_irq_card;   /* guest IRQs from the card's block IRQ (mixer 82h) */
+  uint32_t sb_irq_timed;  /* guest IRQs from time (no card IRQ seen in time) */
+  uint32_t sb_mixer_polls; /* mixer 82h reads by the bridge */
+  uint32_t sb_self_acks;   /* sb_self_ack: card IRQs the bridge acknowledged */
+  uint32_t sb_guest_acks_local; /* sb_self_ack: game 2xEh reads answered without the card */
+  /* Card writes while the card is in a DMA transfer (2026-12-13: a mixer
+     index write during DMA wedged the bus in the 23:33 irqtime run). */
+  uint32_t sb_bridge_writes_dma; /* by the bridge on its own: must be 0 */
+  uint32_t sb_guest_writes_dma;  /* the game's own (forwarded), incl. its mixer index put back for it */
+  uint32_t sb_exit_writes_dma;   /* the bridge's stop at exit (DAh, or a DSP reset) */
+  uint32_t sb_irq_late;     /* card IRQs first seen more than the poll window after the clock's block end */
+  int32_t sb_irq_err_min, sb_irq_err_max; /* clock estimate minus the block end, bytes, at each card IRQ */
+  uint32_t sb_irq_merged;   /* card block ends found merged into one mixer IRQ (emulator stall) */
+  uint32_t sb_mixer_skipped;     /* mixer polls not made: the card's index was not 82h during DMA */
+  uint32_t sb_ring_ddma_late; /* DDMA calls after the session arm other than the exit finish (must stay 0) */
+  uint32_t sb_ses_starts;  /* session ring: guest transfers started */
+  uint32_t slow_stops;    /* slow card access: bridge stopped with no reset and no finish */
   uint32_t sb_holds;      /* card's channel kept live on silence (guest masked) */
   uint32_t sb_card_stops; /* bridge's own DSP reset before a finish (exit, slow stop) */
   uint32_t sb_guard_reads;  /* rule 6: reads of base+0Ch between a card write and a DDMA call */
@@ -287,6 +331,11 @@ void isa8888_quiesce(isa8888_bridge *br);
 
 /* 1 once the IT8888 stopped answering; all I/O is refused from then on. */
 int isa8888_is_dead(const isa8888_bridge *br);
+/* sb ring: bytes the card runs behind the guest's 8237 view in the current
+   auto-init transfer (cfg.sb_lag_us); 0 otherwise. */
+uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br);
+/* sb ring debugging: the session state as text. */
+void isa8888_sb_ring_debug(isa8888_bridge *br, char *buf, unsigned n);
 void isa8888_get_stats(const isa8888_bridge *br, isa8888_stats *out);
 /* 1 while GUS uploads go by DDMA (0 after a refusal at start or a fallback). */
 int isa8888_gus_uploads_ddma(const isa8888_bridge *br);

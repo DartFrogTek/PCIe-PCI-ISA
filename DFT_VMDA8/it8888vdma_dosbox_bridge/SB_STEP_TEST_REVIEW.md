@@ -1081,3 +1081,651 @@ per-card-state factor is needed to explain 15:57 either way.
   `sb_guard_wait_us` stat); Windows backend: 10 ms after its own guard reads.
   Cost: segments mode pays 10 ms per arm/finish that follows a card write; the
   ring arms once. DOSBox-X is NOT rebuilt (its tree still has the 18:56 copies).
+
+## 15. Boot 19:47: 55 clean probe rounds, then a freeze at the stage 4 finish
+
+Probes (all clean, every config read fast, no root-port error): 48h FFh 07h
+with wgap/gap 10/15, 10/0, 0/15 and 0/0 (40 rounds); E1h + read + drain (5);
+D1h 40h A6h 48h FFh 07h, wgap=5 gap=5 (10). Then `sb-step-test 4 cardoff=1`:
+reset AA, E1h -> 02 01, D1h 40h A6h; gate: guard read 7F, 10 ms, raw config
+FFFFFFFF in 0.046 ms (fast); ARM; START; 14h FFh 07h; 184 ms off the bus;
+then the finish: **guard read 822C = 7F in 0.018 ms**, 10 ms, the throw-away
+raw config read, DDMA_FINISH -> frozen (no further line, so it is not known
+whether the raw read returned slow and the FINISH chain then froze, or the raw
+read itself hung; every earlier wedge returned a slow raw read in 40-46 ms and
+froze only in driver-path chains, so the first is likelier - guess).
+
+**What is proven about that finish.** The same stage 4 finish (block end,
+nothing on the bus, throw-away raw config read, FINISH) ran clean about 40
+times today (15:59 stages 4, 5, 6 x8, 7 x21 finishes, 16:27 ring, 17:12 stage
+4). The 19:51 finish is the only one with a card access between the block end
+and the finish: the rule-6 guard read. The driver's 2026-12-01 note (GUS,
+DDMA_PROVEN) says the IT8888 stops claiming its window and config space after
+terminal count until a master clear, and bridge rule 2 is "the next access
+after a completed transfer is the finish". Rule 6 broke rule 2 there. That is
+the strongest single candidate for this freeze (not proven: one event).
+
+**Gaps and I/O counts do not separate the cases.** Identical histories went
+both ways on different boots:
+
+| history before the config cycle | clean | wedged/hung |
+|---|---|---|
+| D1 40 A6 48 FF 07, ~4.5 ms, ARM (no read) | 15:58 x3, 16:27 | 16:59 |
+| D1 40 A6 48 FF 07, 4.5 ms, read 822C, 4.5 ms, config | 19:51 (wgap 5/gap 5) x10 | 19:26 (read said FF = busy) |
+| A6, 4.5-9 ms, ARM or gate | 15:59, 17:12, 19:51 | - |
+| D3 last, ~30 s, next process's config | 15:57 boot x6 | 16:28 (after a ring stopped by DSP reset) |
+| D3 last, ~0.1 ms, config | - | 17:12 |
+| E1h, no read, 15-117 ms, config | - | 17:30, 18:18, 18:40 (3 of 3, plus 18:13) |
+| E1h, read, 9-20 ms, config | 22 of 22 | - |
+| block end (DMA), no card access, throw-away + FINISH | ~40 | - |
+| block end, card read, 10 ms, throw-away + FINISH | - | 19:51 |
+
+Time since the last config cycle (11 ms to 36 s), card I/O count since it (1
+to ~1500 reads, 1 to ~10 writes) and DMA cycles since it (0 to ~110000) are
+all found on both sides. Only two groups are deterministic: E1h with no read
+(4 of 4 wedged) and finishes with nothing in between (about 40 of 40 clean).
+The 15:57 boot stays an anomaly for every timing rule: 16:59 repeated its
+stage 7 ARM history exactly and hung.
+
+**Changes (uncommitted; no hardware access):**
+
+- Finish gate. it8888ctl: the throw-away raw config read before every FINISH
+  (stage finishes, fast re-arm, stop path) is timed; refused or 20 ms or more
+  means no FINISH, no more card or window access, channel left as it is,
+  marker kept. Windows backend: the same gate (one timed raw config read)
+  before every DDMA_ARM and DDMA_FINISH in SB mode; a slow one refuses that
+  IOCTL and every later one.
+- Rule 2 before rule 6: no guard read between a block end and its finish (tool:
+  `r6_tc`; bridge: `ddma_finish` no longer calls the guard; backend: no guard
+  before DDMA_FINISH). A finish that answered clears the pending-write flag.
+  The guard before ARM, before the gate, and at exit stays. Rule 6 is now
+  documented as unproven.
+- Dry runs: every stage, no guard read before any finish; a slow throw-away
+  read (stages 4, 6, 7 ring, 7 segments) stops with no FINISH. Bridge tests
+  all pass (17 fail with the guard compiled out). DOSBox-X not rebuilt.
+
+## 16. Boot 20:25: stages 4, 6, 5 clean; stage 7 ring gate slow again; arm moved
+
+Boot 20:25 (first runs with the finish gate and no guard before a finish):
+stage 4, stage 6 (8 blocks) and stage 5 clean, 10 finishes, throw-away read
+88881283 in 0.02 ms (with nothing between block end and finish the first
+config read is no longer the lost FFFFFFFF), health OK. Then stage 7
+autoinit: D1 40 A6, ring fill, 48 FF 07, guard read 7F, 10 ms, ring gate SLOW
+41 ms, not armed, stopped cleanly. A config cycle after 48h FF 07 is now bad
+3 of 7 (16:59, 19:26, 20:43); after A6h it has never failed. Not explained.
+
+**it8888ctl, stage 7 (all three modes):** the arm now comes where stages 4-6
+put it: gate right after A6h, DDMA_ARM (autoinit: ARM, settle read, 839Bh
+mode write, START, as at 16:27), then 48h lo hi and 1Ch with the channel
+live. 48h only stores the block size (sbdsp.cpp v4.1.1) and the card asks for
+data only after 1Ch, as 14h does in stage 4. No config cycle or window access
+from 48h until the stop. Ring stop: DAh, block-end IRQ by mixer 82h reads,
+then the finish gate, so the last card access before it is a read; if no IRQ
+comes, the DSP reset is now followed by one read of 2xCh before the gate.
+In auto-init the 8237 reloads at terminal count and stays live, so the
+2026-12-01 "after TC the IT8888 stops claiming config space" state should not
+arise; DAh ends the card's requests before the finish.
+
+**Bridge: not changed.** It arms in `sb_exec` when the start command
+arrives, before its last byte reaches the card: for 1Ch that is right after
+the guest's 48h lo hi (the failing ordering), for 14h lo hi it is between lo
+and hi. Possible designs, none yet proven:
+
+1. Arm a silence ring early (at the guest's 40h xx, matching stage 4) and
+   keep it armed; stream guest data into a fixed host ring by the sample
+   clock instead of mirroring the guest's buffer 1:1. One ARM per session,
+   one FINISH at exit. Risks: the host ring length no longer equals the
+   guest's buffer, so position/IRQ mapping and wrap handling become new code;
+   a guest that never sets a time constant needs another trigger; unproven on
+   the card for long silences with the channel live.
+2. Arm at the guest's 8237 programming (unmask) if that comes before the DSP
+   parameters. Order varies by game; often it comes after 48h lo hi.
+3. Keep the current arm point but put a read and a delay in front of it (rule
+   6): failed at 19:26 and 20:43.
+
+DOSBox-X not rebuilt; its tree still has the 18:56 copies.
+
+## 17. Boot 21:11: all passed; the bridge now arms once, after 40h (option a)
+
+Boot 2026-12-12 21:11:54 (full power-on, dev_sb_setup.ps1, ASPM off):
+
+| Run | Result |
+|---|---|
+| stage 4 | clean, finish with no guard read before it |
+| stage 7 reordered (gate after A6h, ARM, settle, 839Bh = 59h, START, then 48 FF 07 1C), 10 s | clean, tone heard |
+| stage 2 | clean |
+| stage 7 reordered, 30 s, irqtime=1 | clean; 162 card IRQs, period 184.4938 ms vs 184.3218 ms expected (card -932 ppm), largest single-period error 0.719 ms, no missing period; stop IRQ 47.7 ms after DAh; finish clean |
+
+So the arm right after the time constant held 4 times out of 4 today with
+the gate in front, and the ring ran 40 s with no re-arm.
+
+Bridge change (option (a), coordinator brief 02:18Z): `sb ring = true` is now
+a session ring, armed once right after the guest's first 40h xx and finished
+only at exit, with no DDMA call in between. Design, the proven recipe and the
+unproven parts: SB_DDMA_PLAN.md section 8. Unit tests all pass, including the
+invariant "after the first DSP write, only the session arm and the exit
+finish". DOSBox-X rebuilt (Release SDL2 x64) with the new bridge; Doom's
+timedemo ran to the end on DOSBox-X's emulated SB 2.0 with the bridge
+disabled. The bridge with the session ring has not run on the card yet.
+
+## 18. First session-ring run (dev_sb.ps1, 21:50:49): a plain card access timed out at 189 s
+
+Same boot (21:11:54). Armed once after `40h A6` (real 2.84 s). Played until
+real 189.154 s (emulated 181.2 s, 95 % speed), then one card port access took
+44 300 us. The old slow-stop path then sent a DSP reset (that write took
+49 264 us) and tried a finish, which the backend's gate refused (slow config
+read: the backend's "1 failed or slow"). DOSBox-X exited normally; the PC
+stayed up.
+
+What the counters say (no per-access trace existed in this build):
+- Port writes 19 277 = 19 256 mixer index writes (one per mixer 82h read; the
+  game never wrote the mixer, so no index restores) + 1 bridge DSP reset + 20
+  game writes. The game sent about 20 card bytes in the whole session, all at
+  start (reset, E1h, 40h A6, 48h, 1Ch...): no DSP command later, so the demo
+  change at about 150-160 s did not reach the card. One auto-init transfer
+  ran the whole time.
+- Port reads 32 781 = 19 256 mixer data reads + 13 525 game reads (13 461
+  acknowledgements of 2xEh, about 64 at start).
+- 13 461 card IRQs in about 186 s = 72 per second: Doom's block is about 154
+  bytes (13.8 ms) at 11 111 Hz (inferred, not logged).
+- About 2.07 MB went through the 32 KB ring: about 63 wraps, each in the
+  middle of a card block, all fine until the end.
+- Which access was slow (inference): not a mixer data read (8225h). That
+  read always follows the index write, and the backend blocks every later
+  call when a read after a write takes 20 ms or more. It did not block: the
+  DSP reset after it reached the bus and took 49 ms. So the slow access was
+  a mixer index write (8224h = 82h) by the bridge, a game read of 2xEh, or a
+  game write (unlikely: none after start).
+- Mid-session driver calls, from the code: PORT_READ, PORT_WRITE (the emulator
+  thread only, all under the backend's io_lock) and DMA_WRITE (RtlCopyMemory
+  into the common buffer: host memory, no IT8888 cycle). The watchdog thread
+  issues nothing for a ring (deadline 0). The only config reads are at
+  startup (cfg58/5C/60) and in the gates. "0 DDMA calls refused mid-session".
+  So no config cycle or DDMA-window access came anywhere near the failure.
+  This is the first slow plain card I/O cycle. All earlier slow events were
+  config reads, and they took the same 40-49 ms.
+
+Changes (built, unit tests pass; DOSBox-X rebuilt with only these two):
+- Trace ring: the bridge keeps the last 256 card accesses and events (guest or
+  bridge read/write with value and duration, guard reads, host ring writes,
+  guest IRQs, DDMA arm/finish) and writes them to the log when it stops on a
+  slow access. dev_sb.ps1 puts them all in its report.
+- Slow access: no DSP reset, no finish, no more card or driver calls (the
+  backend's new stop_all refuses everything, the close's finish and guard read
+  included); the host ring is filled with silence first (host memory). The
+  log asks for a power-off at the wall.
+
+## 19. Simulated card, Doom on the sim, the small-block session stage (2026-12-12, 22:20-23:30; no hardware)
+
+Nothing in this section touched the card or the driver. One mistake came
+first: at 22:17 a launch script lost its `backend=sim` argument and the normal
+DOSBox-X opened the driver on the card, which was still wedged from 21:54. The
+PC froze, showed CLOCK_WATCHDOG_TIMEOUT and rebooted at 22:18:22 (Kernel-Power
+41, BugcheckCode 0, no new dump). That script is retired. Since then the only
+exe that runs is a simulator-only build, and the launch script checks it
+before every start.
+
+### Tools (all uncommitted)
+- `core/isa8888_backend_sim.c/.h`: a simulated IT8888 + PicoGUS SB behind the
+  same backend interface. It runs on the host clock with the card at -932 ppm
+  and models a DSP 2.01 subset plus mixer 82h. It can write WAV files and has
+  an oracle: for every byte the card plays, the byte a real SB + 8237 would
+  play from guest memory at that moment.
+- A simulator-only DOSBox-X (`bin\x64\SimOnly`, compiled with
+  `/DISA8888_NO_DRIVER`). The win32 backend compiles to stubs, so the exe
+  contains neither the device path nor `IT8888VDMA`. `simrun.ps1` (scratchpad)
+  refuses to start an exe that contains either one. It runs muted (`nosound`)
+  and writes its own conf.
+- New `[isa8888]` options: `backend=driver|sim`, `sim ppm`, `sim wav`,
+  `sim ack wait`, `sb lag us`, `sb self ack`.
+- `it8888ctl_fake.exe` is a separate build of it8888ctl (`/DIT8888CTL_FAKE`,
+  `tools/it8888ctl/fake/`): `open_dev` returns a dummy handle, and every
+  DeviceIoControl goes to the same simulated card. The exe contains no device
+  name. The real it8888ctl only gains new code and options (it still compiles
+  clean); I did not run it.
+
+### What Doom does (sim, SIM watch log)
+- Transfer 1 is `14h`, 12 bytes. Transfer 2 is `1Ch` auto-init with
+  128-byte blocks at 11 111 Hz, from a 4096-byte guest buffer.
+- At each IRQ, Doom writes the block after the one now playing.
+- The earlier "154-byte block" inference in section 18 is wrong. The block is
+  128 bytes. See item B for what that means for the 21:50 run.
+
+### Feed fix and results (Doom `-timedemo demo1`, cycles fixed 30000)
+| Run | Wrong bytes vs real SB | Host ring writes | Realtics |
+|---|---|---|---|
+| Before the fix (22:11) | 2011 in 313 runs | 37 968 (183.7 MB) | - |
+| lag 0 (td2) | 149 in 9 runs | 15 020 (50.1 MB) | 5220 |
+| lag 0 (td4, repeat) | 155 in 13 runs | 15 029 (50.1 MB) | 5220 |
+| lag 1000 us (td3) | 38 853 in 7443 runs | 14 996 | 5221 |
+| DOSBox-X's own SB, isa8888 off | - | - | 5219 |
+
+- About 1.67 M bytes were compared per run. Every wrong byte in the lag 0 runs
+  falls in the first 4 s of play, while the game is loading. Each run of wrong
+  bytes starts at a block start: Doom refilled the block just as the card
+  started it, up to about 2 ms late. A real SB fetches each byte just in time.
+  The bridge copies at the 1 ms tick, so those bytes are gone. Getting to 0
+  would need a lag, and the lag costs far more (td3). `sb lag us` stays 0.
+- One earlier run (td0, 22:42) had 500 461 wrong bytes, mostly silence. Two
+  repeats with the same exe gave 149 and 155. I do not know the cause. My
+  guess is that something else on the PC starved the emulator thread.
+- Emulated speed matches DOSBox-X's own emulated SB: 5220 vs 5219 realtics
+  for 5026 gametics. Pitch: the card took 1.668 M bytes in 150 s = 11 111 Hz
+  (time constant A6), as a real SB would.
+- The video is fine in direct3d. The black window on 12-12 came from
+  `output=opengl` (OpenGL 1.1 here). dev_sb.ps1 now sets direct3d.
+
+### 4a. Ring refresh cost
+- Writes: about 100 DMA_WRITE calls a second, one per game refill plus the
+  lead steps (under 1000/s at most: one feed per tick). Only the changed span
+  is written, about 3.3 KB on average.
+- Per-call cost: each call sends the whole 65 544-byte `IT8888_DMA_WRITE`
+  struct, because the driver's `GET_IN` asks for the full size. That is about
+  6.5 MB/s of buffered copy into the kernel. It is host memory only, with no
+  IT8888 or ISA cycle.
+- Possible change: a driver that accepts `8 + Count` would remove most of this
+  copy. That is not needed now, and I have not changed the driver.
+
+### B. Lost IRQs, double acks, re-entry
+- The 21:50 hardware run had 13 461 card IRQs in about 186 s, 72 per second.
+  128-byte blocks at 11 111 Hz should give 86.8 per second. The bridge counted
+  none from time. So the card's own block period was about 13.8 ms, not
+  11.52 ms. Stage 7, with 2048-byte blocks and no 2xEh acks, measured the
+  exact rate.
+- A guess that fits "slow and slightly distorted": the PicoGUS may hold its
+  next auto-init block until the 2xEh ack. Doom's audio would then run about
+  17 % slow, with a short gap at every block.
+- The sim model of this (`sim ack wait`) loses only 4 % (5.9 s in 150 s),
+  because in the sim the ack follows within about 0.5 ms. Bridge acking
+  (`sb self ack`) made no difference in the sim: the delay is the bridge's
+  poll latency, not the guest's. I left it in, off by default.
+- The hardware test that decides it: `session=1 bytes=128 ackdelay=0` against
+  `ackdelay=3000`. If the card waits, the measured block period grows by about
+  the ack delay. On the fake, a waiting card gives 12.02 ms and then 15.00 ms;
+  a card that does not wait gives 11.53 ms both times.
+- Double ack: when a timed block end has covered a block, the card's later IRQ
+  is acknowledged by the bridge (`stale`). With self ack on, the game's 2xEh
+  reads during a transfer get 7Fh without a card access, except while a DSP
+  reply is pending. So the game cannot acknowledge a block the bridge has not
+  seen yet.
+- Re-entry: a guest IRQ is raised once per block end. If the game has not
+  acknowledged the previous one, the PIC line is already high and the two
+  merge, as on a real SB.
+
+### C. Candidates for the 44 ms plain I/O cycle (21:50, at 189 s)
+1. The IT8888's PCI-side retry limit. The 44 ms matches the 40-49 ms of every
+   earlier slow config read. Whatever held the ISA cycle, the 44 ms is
+   probably how long the IT8888 and host waited, not the hold itself (a
+   guess).
+2. The PicoGUS holding IOCHRDY, for example while its firmware handles a
+   block end or an ack. With 128-byte blocks there are 87 block ends a second,
+   13 times stage 5's rate.
+3. DDMA arbitration: a PIO cycle meeting the IT8888's distributed-DMA cycle
+   for the card's DREQ. That happens 11 111 times a second and is constant,
+   so it is less likely to explain one event in 189 s unless it needs a
+   coincidence with (2).
+4. If the card waits for the ack (B), the game's 2xEh read lands exactly when
+   the card restarts DMA, 87 times a second.
+- The 256-entry trace (in both the bridge and it8888ctl) will name the access
+  next time. The session stage reproduces this bus pattern without DOSBox-X.
+
+### D. Next hardware plan (for review; expected-good first)
+Each step on a cold boot: power off at the wall for 30 s, then
+dev_sb_setup.ps1 once. Stop at the first SLOW line or freeze, and send the log
+with its trace.
+1. `sb-step-test 4` (the proven single block).
+2. `sb-step-test 7 mode=autoinit seconds=300` (2048-byte blocks, no polls).
+3. `sb-step-test 7 mode=autoinit irqtime=1 seconds=300` (mixer polls, no acks).
+4. `sb-step-test 7 mode=autoinit session=1 bytes=128 seconds=60`, then
+   `seconds=300`: Doom's bus pattern without DOSBox-X (mixer polls near block
+   ends, a 2xEh ack per IRQ, one DMA_WRITE per IRQ).
+5. `... session=1 bytes=128 seconds=60 ackdelay=3000`: compare the "card block
+   period" line with step 4.
+6. Doom on the card only after that, with the `sb self ack` setting chosen
+   from step 5.
+
+## 20. Boot 22:18:22 (post-crash, no wall power-off): a mixer index write during DMA wedged; polls are now read-only
+
+The person's runs (logs in it8888vdma_win10_predosbox):
+- `sb-step-test 4`: clean.
+- `sb-step-test 7 mode=autoinit seconds=300`: 300 s clean. This was 4811
+  host refills with no card access while the card played. The stop IRQ came
+  156.6 ms after DAh, the finish was fast and health was OK. It is the first
+  5-minute DMA run.
+- `sb-step-test 7 mode=autoinit irqtime=1 seconds=300`
+  (sb-step-7-20261212-233338.log): after 8273 ms, 8118 mixer polls and 44 IRQs
+  (period 184.4892 ms, -907 ppm), `SLOW: write 8224 = 82 took 40.5 ms`.
+  - The trace shows a steady pattern: write 8224 = 82, then read 8225 -> 70,
+    every 1 ms, plus a DMA_WRITE of about 556 bytes every 50 ms.
+  - At -5.994 ms a poll read 71 (block-end IRQ), followed by the 822E ack.
+    After five more normal polls came the slow index write.
+  - The tool stopped as designed: no finish, marker left set.
+
+**Reading:** a card write while the card is in a DMA transfer goes slow
+roughly once per 10 000-30 000 writes:
+- this run: 8118 index writes;
+- the 21:50 Doom run: 19 256 index writes before its slow access (section 18);
+- the 21:17 irqtime run survived 29 987.
+
+Five minutes of DMA with no card access is clean. The boot was not a cold
+one, since the card kept power across the 22:18 crash reboot. So the rate is
+from one warm-boot run plus two earlier ones.
+
+**PicoGUS source** (polpo/picogus `sw/sbdsp/sbdsp.cpp`, `sw/picogus.cpp`,
+read from GitHub; no line numbers):
+- The mixer index (`sbdsp.mixer_command`) is set only by a write to 2x4.
+  Neither the DSP reset, the DSP commands nor the DMA ISR changes it.
+- A 2x5 read (`sbmixer_read`, register 82h = `0x70 | irq_8_pending`) has no
+  side effect.
+- So one index write, then reads only, works.
+- Every SB port write holds the ISA wait for the whole `sbdsp_write` call (the
+  "slow" write path). Reads also wait.
+- The 8-bit auto-init DMA goes on to the next block without waiting for the
+  2xEh ack. The ack only clears `irq_8_pending`. This rules out the
+  "waits for the ack" guess of section 19.
+- The 72 IRQs/s of the 21:50 run is therefore still unexplained. My guess:
+  IRQs were merged while the game's ack was late, which the
+  `session=1 ... ackdelay=3000` run will show as missing card IRQs.
+
+**Changes** (code, fake dry runs, unit tests; nothing run on the card):
+- it8888ctl:
+  - The tool now remembers the last index it wrote to 2x4. Before each DMA
+    start (1Ch, 14h) it writes 82h once, while the card is not asking (the
+    log line is "mixer: 8224 = 82 once now, before the card starts asking").
+  - Every poll after that only reads 2x5: irqtime=1, session=1, the ring stop
+    and the stage checks.
+  - `pollwrite=1` restores the old write-then-read polls, for a deliberate
+    wedge-rate test later.
+  - New counter at the end of every auto-init ring: "card writes while the
+    card was asking ...: N (expected 1: DAh)". DAh is the one unavoidable
+    write: there is no write-free way to end auto-init. The other stops
+    (D0h, DSP reset) are writes too, and a FINISH under an asking card
+    strands DREQ.
+  - Ring stop: if an IRQ was pending at DAh and no further IRQ comes within
+    one block + 50 ms, the acknowledged one was the last. The card has
+    stopped, so there is no DSP reset (that would be two more writes).
+  - `session=1 mixer=0`: no mixer access at all. Block ends come from the
+    clock, with a 2xEh read at each.
+- Bridge:
+  - The index 82h is written once at the session arm, and again before a DSP
+    byte only when the card is not in a transfer and its index is not 82h.
+  - Polls read 2x5 only.
+  - If the game writes its own index (forwarded, as before) and the card is in
+    a transfer, the bridge does not poll. Block ends then come from time
+    (`sb_mixer_skipped`), until the card is idle again.
+  - A game read or write of 2x5 first puts the game's own index back on the
+    card. That write is the game's.
+  - The old "restore the game's index after each poll" write is gone.
+  - New stats: card writes during a transfer, split three ways: the bridge on
+    its own (must be 0), the game's own, and the stop at exit (DAh or reset).
+- Unit tests: every card write made while the simulated SB is in DMA, outside
+  a guest access and outside quiesce/destroy, fails the run.
+  - New bridge: 0, with 32 guest writes, all passed.
+  - Previous bridge: 16 297, failed.
+- Sim Doom timedemo (sim-only exe, muted):
+  - 0 wrong bytes of 1 667 866 (this run had no startup misses);
+  - 34 379 read-only mixer polls;
+  - 0 bridge writes during a transfer and 3 game writes (my guess: Doom's
+    48h/1Ch bytes while its first 12-byte single-cycle transfer was still
+    playing);
+  - 5221 realtics.
+
+**The day's wedges under this lens:** keep the two triggers apart. The
+section 12/13 wedges (E1h with no read before a config cycle; 48h FF 07 then
+the ARM settle; D3h then config) all had the card idle, with no DMA. Their
+rule is "a config cycle right after a card write", and the fix was a card read
+in between (rule 6). The 21:50 and 23:33 slow accesses were plain card I/O
+during DMA, with no config cycle involved. What they have in common: in every
+case the last card access before the bad cycle was a write. They are not the
+same trigger, and I have not merged them.
+
+## 21. Cold boot 23:50:20: read-only polls, all clean
+
+Logs: sb-step-4-20261212-235157.log, then sb-step-7-20261212-235204, -235322,
+-235332 and -235407. The person ran shorter durations than planned.
+
+| Run | Result |
+|---|---|
+| `4 cardoff=1` | marker removed; index 82h written once before 14h; clean, health OK |
+| `7 mode=autoinit irqtime=1 seconds=30` | 29 978 read-only polls; 162 IRQs, 184.4940 ms (-933 ppm); stop IRQ 54.6 ms after DAh; 1 card write while asking (DAh); health OK |
+| `7 ... session=1 bytes=128 seconds=6` | 520 IRQs, 0 timed; period 11.5293 ms; 1 write while asking; health OK |
+| `7 ... session=1 bytes=128 seconds=30` | 2601 IRQs, 0 timed, 9314 polls; period 11.5306 ms; longest gap 12.96 ms; 1 write while asking; health OK |
+| `7 ... session=1 bytes=128 seconds=6 ackdelay=3000` | period 11.5305 ms, the same as with no delay: the card does not wait for the ack (as the source says) |
+
+- The ring stop now ends without a DSP reset on 128-byte blocks: "the
+  acknowledged one was the last".
+- The card gives 86.7 IRQs/s at 128 bytes, so the 72/s of the 21:50 Doom
+  run came from the bridge/emulator side. My guess is that card IRQs merged
+  when the game's ack came more than one block late (95 % emulated speed),
+  and the old bridge then counted one block end for two. The simulator can
+  check this with a slow-ISR guest; the hardware check would be
+  `ackdelay=12000` (longer than a block).
+
+## 22. Doom on the card, read-only bridge (23:54:50, same cold boot) and merged IRQs after stalls
+
+**Doom run** (dosbox-x\isa8888-test\last-report.txt; DOSBox-X built 23:48:00):
+- 140.2 s of auto-init play (real), exit by DAh with the stop IRQ 1.0 ms
+  later, finish. No slow access; the slowest port access was 147 us (13 us
+  average over 44 082 reads and 21 writes).
+- Card writes during the transfer: 0 by the bridge, 2 by the game.
+  31 964 read-only mixer polls.
+- Guest IRQs: 12 056, all from the card (0 timed), which is 86.0/s. The card at
+  -932 ppm gives 86.72/s, so 12 156 were expected: about 100 short (0.8 %).
+  The 21:50 run (write-then-read polls) had 72/s.
+- Speed: 141.1 s emulated in 143.0 s real = 99 % (21:50: 95 %).
+
+**The 100 missing IRQs:** the bridge in that build snapped a card IRQ to the
+block end after the last one it counted. After an emulator stall longer
+than a block, several card IRQs show as one pending mixer bit. The bridge
+then counted one block, re-anchored behind the card, and stayed behind
+(each later poll found the next IRQ already pending).
+
+New unit test `test_sb_ring_stall`: Doom-like guest (4096-byte buffer,
+128-byte blocks), card at -932 ppm, 9 s, with an emulator stall every 2 s
+(no tick, no guest action). Results with the old code:
+
+| stall | guest IRQs / card block ends | guest 8237 vs card | wrong bytes after the stalls |
+|---|---|---|---|
+| 15 ms | 778 / 780 | +266 bytes | 2998 |
+| 30 ms | 773 / 780 | +906 bytes | 0 |
+| 100 ms | 749 / 780 | -118 bytes | 0 |
+
+Fix (`ses_card_end`, code and unit tests only, not in any build yet):
+- On a card IRQ, the bridge takes the latest block end the time estimate has
+  passed (1 ms slack for clock error) and counts every block end up to it.
+  The guest gets all of them, one per tick.
+- The position snaps to that boundary only when the IRQ was seen within the
+  3 ms poll window. When it was seen late, the time estimate stays.
+- New stat `sb_irq_merged`.
+- After the fix, at 0, 15, 30, 37, 100 and 250 ms stalls: guest IRQs equal
+  card block ends (780 / 780) every time, 0 wrong bytes, and the guest is
+  +10 bytes from the card, the same as with no stall (no drift).
+- The full suite passes, with 0 bridge writes during DMA.
+- A first try that allowed the full 3 ms window when counting gave one extra
+  IRQ and a lasting one-block lead at 30 ms. Counting a block end the card
+  has not reached leaves its real IRQ pending for the next poll.
+
+## 23. Why Doom sounded bad on the card: position drift after emulator stalls (sim reproduction)
+
+The person heard Doom on the card (23:54:50 run) as "distorted ... kinda
+played slow", even though the run log was clean.
+
+**PicoGUS fetch model** (polpo/picogus `sw/sbdsp/sbdsp.cpp`, `sbdsp.h`):
+- `SB_RING_SIZE 8`. The card fetches one DMA byte per request, back to
+  back, while the 8-entry sample ring has room.
+- The block IRQ is raised when the last byte is fetched, not when it is
+  played.
+- So the card fetches at most 8 bytes (0.7 ms) ahead of the audible sample.
+  That is too small to matter.
+- The ring is cleared only by a DSP reset, not by 14h/1Ch, DAh or D0h.
+- Output: `sbdsp_generate_sample()` resamples to the output rate with linear
+  interpolation and holds the last sample when the ring is empty.
+
+**What the sim could not see:**
+- The DOSBox oracle compares each byte the card plays with guest memory at
+  the card's own byte count.
+- If the guest's 8237 view drifts from the card, Doom ("write the block
+  after the one playing") writes a block the card has already fetched.
+  The card and the oracle then read the same stale previous-lap data
+  (368 ms old), so the oracle reports 0 wrong.
+- New sim metric "SIM position": card byte minus the guest's 8237 position,
+  with catch-up bursts after a stall left out.
+- New sim option `sim stall ms` / `sim stall every ms`: the emulator stops
+  in the tick handler while the simulated card plays on. A first version
+  stalled inside a port read, and the bridge correctly stopped on it as a
+  40 ms slow access.
+
+**Sim Doom timedemo, 230 s, stall every 2 s:**
+
+| bridge | stall | guest IRQs raised / card block ends | wrong bytes | position error >= 256 bytes |
+|---|---|---|---|---|
+| old | 0 | 13 027 / 13 030 | 168 | 0 |
+| old | 20 ms | 12 968 / 13 039 | 471 749 (28 %) | 85 % of bytes |
+| old | 40 ms | 12 950 / 13 166 | 1 168 812 (69 %) | 87 % of bytes |
+| new | 0 | 13 030 / 13 031 | 266 | 2 bytes |
+| new | 20 ms | 13 034 / 13 032 | 1 308 | see note |
+| new | 40 ms | 13 163 / 13 164 | 518 | 104 bytes |
+| new + one-block lag (`sb lag us=11520`) | 40 ms | 13 159 / 13 160 | 245 | 0 |
+
+The old bridge with 20 ms stalls loses 73 guest IRQs. The card run lost
+about 100 in 140 s. That is the same signature: on the card, Windows
+scheduling stalls DOSBox-X (99 % speed).
+
+Note: one new-bridge 20 ms run shows the guest's 8237 *ahead* of the card by
+up to 510 bytes (mean -304). The bridge's own estimate stays within about
+10 bytes of the card at every mismatch line. The 40 ms run and the no-stall
+run show -22 to -28. The cause is not found. A guest ahead of the card only
+makes Doom write further ahead; it cannot give stale data, and the wrong-byte
+count agrees.
+
+**Lead budget:** at guest IRQ k, Doom writes block k+2 while the card fetches
+block k+1. So the lead is one block (128 bytes, 11.5 ms), less:
+- the IRQ detection latency (about 1 ms, at most the 3 ms poll window);
+- the guest's ISR latency;
+- one tick for the bridge's copy (at most 1 ms).
+
+So the copy must reach the host ring within about 8-9 ms of Doom's write,
+and the bridge's position must not trail the card by more than about 100
+bytes. The old bridge's trailing error grew with every merged IRQ and never
+corrected (section 22). Mod 4096 it soon covered most of every block, so
+most of what played was stale previous-lap audio. That fits "distorted" and
+"slow": repeated 368 ms-old fragments. The IRQ rate (87/s) rules out a wrong
+playback rate.
+
+A one-block lag (the card plays guest byte p-128 at stream position p;
+the guest still sees the card's position) adds 128 bytes of margin, about
+20 ms against stalls, for 11.5 ms more latency. The lag cap was half a
+block; it is now one block. The default stays 0.
+
+**Design (b), the guest FIFO, is not recommended:**
+- The bridge cannot see which bytes the guest wrote at an ack: it has no
+  write hook on guest memory.
+- Games that poll the 8237 count and mix up to it without using IRQs would
+  break.
+- It would cut the guest's 8237 view off from what plays.
+
+The stream-position design is what a real SB + 8237 does. Its failure was
+the position tracking, which is fixed directly.
+
+**Calibration on the card:** the card offers no position readback. The IT8888
+8237 window reads FFh, and SB 2.0 has no DMA identification command. The
+block IRQ (mixer 82h bit 0) is the only position evidence, and with the
+8-byte ring it marks the fetch point within 8 bytes. The bridge now logs, at
+exit: "SB card IRQs against the bridge's clock: estimate minus block end
+X to Y bytes; N seen late ...; M block ends found merged ...". In the sim,
+this is -22 to +94 with no stall (two merges) and -34 to +116 with stalls.
+The next card run gives the real numbers with no extra hardware test.
+
+## 24. The guest-ahead drift: a second flaw in the stall fix, fixed; DOSBox-X rebuilt
+
+**Cause:**
+- A once-a-second sim log ("SIM position sample", in the trace) showed the
+  guest's 8237 drifting slowly ahead of the card, to about -414 bytes, and
+  never coming back. It was not a jump.
+- The first stall fix kept the clock's estimate whenever a card IRQ was seen
+  more than the 3 ms poll window after its block end. Once the estimate ran
+  ahead of the card by more than that, every IRQ looked "late" and nothing
+  pulled the estimate back.
+- A second try bounded the position by the last mixer read with bit 0 clear.
+  That failed too, because the guest's 2xEh ack can clear the bit of a block
+  end the bridge never saw (during catch-up). The bound then left the bridge
+  a block behind.
+
+**Rule now (`ses_card_end`):**
+- *Fresh IRQ*: since the last anchor the bridge ran every tick (no service
+  gap over 2 ms) and made every poll. The card is at the block end nearest
+  the clock's estimate, never before the next one. This snaps an estimate
+  that ran ahead back to the card, and steps over a block end whose IRQ an
+  ack cleared.
+- *Unsure* (a service gap, a poll held back because the guest had not
+  acknowledged, or the index not 82h): the card is at the estimate (never
+  before the next block end), and every block end up to it is counted.
+
+**Unit test `test_sb_ring_stall`:**
+- Now tracks card minus guest 8237 continuously, and checks that the guest
+  is never ahead (more than 64 bytes) and never behind by more than the
+  stall + 2 blocks.
+- Cases: card at -932 ppm, stalls of 0/15/30/37/100/250 ms, guest ISR
+  0.3 ms after its IRQ, plus 0-4 ms and 0-9 ms jitter at 20/40 ms stalls.
+  All pass: guest IRQs equal card block ends, 0 wrong bytes after the
+  stalls, card minus guest from 0 to the stall length.
+- Three limit cases are printed only: guest ISR up to 15 ms late (more than a
+  block), and two with the card clock 20x worse. There the IRQs are rarely
+  fresh and block ends come from time. The bridge before today failed these
+  as well.
+
+**Sim Doom timedemo (final bridge):**
+
+| stall | guest IRQs / card block ends | wrong bytes | card minus guest 8237 |
+|---|---|---|---|
+| 0 | 13 030 / 13 031 | 217 | mean -27.1, -127..+49 |
+| 20 ms | 13 037 / 13 039 | 1 064 | mean -26.8, -127..+217, none >= 256 |
+| 40 ms | 13 164 / 13 165 | 590 | mean -26.8, -127..+333, 126 bytes >= 256 |
+| 40 ms + `sb lag us=11520` | 13 164 / 13 165 | 638 | mean -153.8 (the lag's -128 shows, since the metric subtracts it) |
+
+The remaining wrong bytes are the ones the card played during the stalls,
+before the game could refill. No lag can cover those, so the lag is neutral
+in the sim. It stays an option for a card A/B.
+
+**Other changes:**
+- `dev_sb.ps1 -Lag` passes `isa8888 sb lag us=11520`. The default is no
+  delay, and the run line says which is in use.
+- The exit-log wording is now "seen after a stall or a held poll".
+
+**Build:** normal DOSBox-X (Release SDL2) exit 0 at 01:03:58. Its sources in
+dosbox-x\src\hardware are byte-identical to the repo.
+
+## 25. Doom on the card with the fixed bridge: sounds right (boot 23:50:20, runs 01:05 and 01:08)
+
+| | `.\dev_sb.ps1` (no delay) | `.\dev_sb.ps1 -Lag` (11.5 ms) |
+|---|---|---|
+| Heard | "sounded great" | "also sound pretty good, couldn't tell a difference" |
+| Play time (1Ch to DAh, real) | 153.2 s | 154.2 s |
+| IRQs raised to the guest | 13 198 | 13 276 |
+| Card IRQs seen / merged | 13 195 / 1 | 13 274 / 0 |
+| Estimate minus block end | -19 to +33 bytes | -19 to +26 bytes |
+| Seen after a stall or held poll | 1 766 | 2 096 |
+| Bridge card writes during transfer | 0 (game 2) | 0 (game 2) |
+| Slowest port access | 117 us | 131 us |
+| Speed | 99 % | 99 % |
+| Exit | DAh, stop IRQ 1.0 ms, finish | same |
+
+**Reading:**
+- The guest got one IRQ for every card block end the bridge saw, plus the
+  merged one. The estimate stayed within -19 to +33 bytes of the card at
+  every card IRQ: no drift. Only 1 merge in 153 s, against about 100 lost
+  IRQs at 23:54. That run was on the same boot and the same Doom, with the
+  old bridge.
+- No difference was heard with the one-block delay. My recommendation is to
+  leave the delay off (default) and keep `-Lag` for a machine that pauses
+  DOSBox-X more.
+
+**Small open point (not audible):** the card's block IRQs came at 86.15/s
+and 86.08/s over these runs (13 198 in 153.2 s). That is about 0.7 % below
+the 86.72/s that the tool's stage 7 session runs measured on the same boot
+(11.5306 ms per block). 86.15 x 128 = 11 027 Hz, close to 11 025 Hz. My
+guess, from the PicoGUS source: its time-constant fix-up maps A6h (11 111
+Hz) to 11 025 Hz in some configuration or command order (Doom's sequence
+differs from the tool's). That is a pitch difference of about 12 cents,
+inaudible here. The bridge follows the card's IRQs, so no data is lost
+either way.

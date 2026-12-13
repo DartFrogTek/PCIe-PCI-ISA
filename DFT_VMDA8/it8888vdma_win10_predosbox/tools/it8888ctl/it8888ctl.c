@@ -8,6 +8,9 @@
 #include <string.h>
 #include <windows.h>
 #include <math.h>
+#ifdef IT8888CTL_FAKE
+#include "fake/it8888_fake.h" /* dry-run build: no driver, a simulated card */
+#endif
 
 static uint32_t u32(const char *s) { return (uint32_t)strtoul(s, NULL, 0); }
 /* Rule 6 (2026-12-12, boots 17:27-18:30): a config cycle, or any access that
@@ -31,6 +34,7 @@ static uint16_t r6_wport;
 static unsigned r6_guards;       /* guard reads done */
 static int r6_off;               /* port-cfg-probe guard=0: reproduce the wedge on purpose */
 static unsigned r6_gap_ms = 10;  /* off-bus wait from the guard read to the IOCTL (guardgap=) */
+static int r6_tc;   /* set from a block end to its FINISH: no guard read (rule 2) */
 static double r6_spun_ms;        /* total guardgap time: sbst_ms() leaves it out of every timed access */
 static int r6_reg;
 static HANDLE r6_h = INVALID_HANDLE_VALUE;
@@ -88,7 +92,11 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
   default:
     break;
   }
-  if (r6_wpend && !r6_off) { r6_guard(h, code); if (r6_block(h, code)) return FALSE; }
+  /* r6_tc: between a block end and its FINISH, rule 2 (DDMA_PROVEN_2026-12-01:
+     the next access after a transfer completes is the finish) wins over rule 6:
+     no guard read there.  2026-12-12 19:51: the only finish ever preceded by a
+     card read froze; about 40 finishes with no read in between were clean. */
+  if (r6_wpend && !r6_off && !r6_tc) { r6_guard(h, code); if (r6_block(h, code)) return FALSE; }
   return DeviceIoControl(h, code, in, inb, out, outb, ret, ov);
 }
 /* The guard read could not be done (a slow or refused access was already seen,
@@ -144,12 +152,16 @@ static void r6_guard(HANDLE h, DWORD why) {
 #define DeviceIoControl rule6_dioc
 
 static HANDLE open_dev(void) {
+#ifdef IT8888CTL_FAKE
+  return fake_open();
+#else
   HANDLE h = CreateFileA(IT8888_DEVICE_DOS_NAME, GENERIC_READ | GENERIC_WRITE,
                          0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (h == INVALID_HANDLE_VALUE)
     fprintf(stderr, "open %s failed: %lu\n", IT8888_DEVICE_DOS_NAME,
             GetLastError());
   return h;
+#endif
 }
 static BOOL ioctl(HANDLE h, DWORD code, void *in, DWORD inb, void *out,
                   DWORD outb, DWORD *ret) {
@@ -9411,6 +9423,16 @@ static const char *const sbst_what[8] = {
 static int sbst_dead;  /* a slow or refused access was seen: stop */
 static int sbst_nowin;       /* a gate read before a DDMA-window access was slow: never touch the window again */
 static int sbst_strand_risk; /* a stop path could not rule out a pending DREQ */
+/* Card writes during DMA (2026-12-13): irqtime run 23:33 wedged on a mixer
+   index write (8224 = 82) after 8118 polls while the card was asking; 300 s
+   of DMA with no card access was clean.  The PicoGUS keeps the mixer index
+   until 2x4 is written again (sbdsp.cpp: mixer_command is set only there;
+   a 2x5 read has no side effect), so polls write the index once, before the
+   card starts asking, and then only read 2x5.  pollwrite=1: the old way. */
+static int sbst_mixidx = -1;     /* the index last written to 2x4 by this run (-1 = unknown) */
+static int sbst_pollwrite;       /* 1: write 2x4 before every mixer read (the old behaviour) */
+static int sbst_live;            /* the card is in an auto-init transfer (asking for data) */
+static unsigned sbst_live_writes; /* card writes while sbst_live (DAh expected: 1) */
 static int sbst_arm(HANDLE h, unsigned ch, uint32_t n, const char *tag);
 
 /* Host time without the rule 6 guardgap waits, so an access timed across a
@@ -9421,21 +9443,55 @@ static double sbst_ms(void) {
   return (double)(t.QuadPart - ddst_t0.QuadPart) * 1000.0 / (double)ddst_qpf.QuadPart - r6_spun_ms;
 }
 
+/* The last 256 card accesses and host-buffer writes (2026-12-13: the
+   21:50 bridge run had a 44 ms plain card access and no record of what came
+   before it).  Written to the log at a slow or refused access. */
+#define SBTR_N 256u
+typedef struct sbtr_e { double t, dur; uint32_t a; uint16_t port; uint8_t v; char kind; } sbtr_e;
+static sbtr_e sbtr[SBTR_N];
+static unsigned sbtr_n;
+static void sbtr_add(char kind, uint16_t port, uint8_t v, uint32_t a, double t, double dur) {
+  sbtr_e *e = &sbtr[sbtr_n++ % SBTR_N];
+  e->t = t; e->dur = dur; e->a = a; e->port = port; e->v = v; e->kind = kind;
+}
+static void sbtr_dump(const char *why) {
+  unsigned n = sbtr_n < SBTR_N ? sbtr_n : SBTR_N, i, first = sbtr_n - n;
+  int fl = ddst_flush;
+  double tl = n ? sbtr[(sbtr_n - 1) % SBTR_N].t : 0.0;
+  ddst_flush = 0;
+  ddst_say("trace: the last %u card accesses and host-buffer writes before %s (time in ms relative to the last one)", n, why);
+  for (i = 0; i < n; ++i) {
+    const sbtr_e *e = &sbtr[(first + i) % SBTR_N];
+    if (e->kind == 'M')
+      ddst_say("trace %3u %10.3f ms  DMA_WRITE %u bytes at %u, %.3f ms", i, e->t - tl, (unsigned)e->a, (unsigned)e->port, e->dur);
+    else
+      ddst_say("trace %3u %10.3f ms  %s %04X %s %02X, %.3f ms", i, e->t - tl, e->kind == 'R' ? "read " : "write", e->port,
+               e->kind == 'R' ? "->" : "=", e->v, e->dur);
+  }
+  ddst_flush = 1;
+  ddst_say("trace: end");
+  ddst_flush = fl;
+}
+
 /* One timed card access.  A refusal or 20 ms or more stops the test. */
 static int sbst_in(HANDLE h, uint16_t port, uint8_t *v) {
   if (sbst_dead) { ddst_say("%04X: not accessed (a slow or refused access was already seen)", port); return 1; }
   double t0 = sbst_ms(), dt;
-  if (port_in8(h, port, v)) { ddst_say("read %04X refused by the driver: stopping", port); sbst_dead = 1; return 1; }
+  if (port_in8(h, port, v)) { sbtr_add('R', port, 0xFF, 0, t0, sbst_ms() - t0); ddst_say("read %04X refused by the driver: stopping", port); sbtr_dump("the refused read"); sbst_dead = 1; return 1; }
   dt = sbst_ms() - t0;
-  if (dt >= SBST_SLOW_MS) { ddst_say("SLOW: read %04X took %.1f ms (= %02X): stopping", port, dt, *v); sbst_dead = 1; return 1; }
+  sbtr_add('R', port, *v, 0, t0, dt);
+  if (dt >= SBST_SLOW_MS) { ddst_say("SLOW: read %04X took %.1f ms (= %02X): stopping", port, dt, *v); sbtr_dump("the slow read (the last entry)"); sbst_dead = 1; return 1; }
   return 0;
 }
 static int sbst_out(HANDLE h, uint16_t port, uint8_t v) {
   if (sbst_dead) { ddst_say("%04X: not accessed (a slow or refused access was already seen)", port); return 1; }
   double t0 = sbst_ms(), dt;
-  if (port_out8(h, port, v)) { ddst_say("write %04X = %02X refused by the driver: stopping", port, v); sbst_dead = 1; return 1; }
+  if ((port & 0x0F) == 4) sbst_mixidx = v;
+  if (sbst_live) sbst_live_writes++;
+  if (port_out8(h, port, v)) { sbtr_add('W', port, v, 0, t0, sbst_ms() - t0); ddst_say("write %04X = %02X refused by the driver: stopping", port, v); sbtr_dump("the refused write"); sbst_dead = 1; return 1; }
   dt = sbst_ms() - t0;
-  if (dt >= SBST_SLOW_MS) { ddst_say("SLOW: write %04X = %02X took %.1f ms: stopping", port, v, dt); sbst_dead = 1; return 1; }
+  sbtr_add('W', port, v, 0, t0, dt);
+  if (dt >= SBST_SLOW_MS) { ddst_say("SLOW: write %04X = %02X took %.1f ms: stopping", port, v, dt); sbtr_dump("the slow write (the last entry)"); sbst_dead = 1; return 1; }
   return 0;
 }
 
@@ -9525,10 +9581,28 @@ static int sbst_dsp_reset1(HANDLE h, uint16_t b, uint8_t *vout) {
 
 /* Mixer register read (2x4h = index, 2x5h = data). */
 static int sbst_mixer(HANDLE h, uint16_t b, uint8_t idx, uint8_t *v) {
-  ddst_say("mixer: %04X = %02X, read %04X", (unsigned)(b + 4), idx, (unsigned)(b + 5));
-  if (sbst_out(h, (uint16_t)(b + 4), idx) || sbst_in(h, (uint16_t)(b + 5), v)) return 1;
+  if (sbst_pollwrite || sbst_mixidx != (int)idx) {
+    ddst_say("mixer: %04X = %02X, read %04X", (unsigned)(b + 4), idx, (unsigned)(b + 5));
+    if (sbst_out(h, (uint16_t)(b + 4), idx)) return 1;
+  } else {
+    ddst_say("mixer: read %04X (index %02Xh already set)", (unsigned)(b + 5), idx);
+  }
+  if (sbst_in(h, (uint16_t)(b + 5), v)) return 1;
   ddst_say("mixer %02Xh = %02X", idx, *v);
   return 0;
+}
+/* The same without log lines, for polling loops. */
+static int sbst_mix82(HANDLE h, uint16_t b, uint8_t *v) {
+  if ((sbst_pollwrite || sbst_mixidx != 0x82) && sbst_out(h, (uint16_t)(b + 4), 0x82)) return 1;
+  return sbst_in(h, (uint16_t)(b + 5), v);
+}
+/* Before a DMA start command, while the card is not asking: set the mixer
+   index to 82h once, so later polls are reads only. */
+static int sbst_mix_prime(HANDLE h, uint16_t b) {
+  if (sbst_pollwrite || sbst_mixidx == 0x82) return 0;
+  ddst_say("mixer: %04X = 82 once now, before the card starts asking (polls then only read %04X: no card write during DMA)",
+           (unsigned)(b + 4), (unsigned)(b + 5));
+  return sbst_out(h, (uint16_t)(b + 4), 0x82);
 }
 
 /* Stop rule (2026-12-12, after the 16:28 freeze): never leave the card's
@@ -9590,6 +9664,30 @@ static void sbst_emergency(HANDLE h, uint16_t b, unsigned ch, int live) {
     ddst_say("stop path: no DDMA_FINISH (rule 6: the last card access, write %04X, was slow or refused and no read may follow it); "
              "the channel is left as it is: power the PC off before the next command", r6_wport);
     return;
+  }
+  if (sbst_nowin) {
+    sbst_strand_risk = 1;
+    ddst_say("stop path: no DDMA_FINISH (a slow or refused access was already seen); the channel is left as it is: power the PC off before the next command");
+    return;
+  }
+  {
+    /* finish gate (2026-12-12 19:51): one timed raw config read first; the
+       FINISH chain only after a fast one. */
+    IT8888_CFG_ACCESS ca;
+    BOOL ok;
+    double t0, dt;
+    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+    ddst_say("stop path: finish gate: timed raw config read 00h");
+    t0 = sbst_ms();
+    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+    dt = sbst_ms() - t0;
+    if (!ok || dt >= SBST_SLOW_MS) {
+      sbst_dead = 1; sbst_nowin = 1; sbst_strand_risk = 1;
+      ddst_say("stop path: finish gate %s after %.3f ms (= %08X): NO DDMA_FINISH; the channel is left as it is: power the PC off before the next command",
+               ok ? "SLOW" : "REFUSED", dt, (unsigned)ca.Value);
+      return;
+    }
+    ddst_say("stop path:   gate 00h = %08X in %.3f ms", (unsigned)ca.Value, dt);
   }
   ddst_say("stop path: DDMA_FINISH (mask, master clear, config read)");
   memset(&fr, 0, sizeof(fr));
@@ -9739,14 +9837,30 @@ static int sbst_finish(HANDLE h, const char *tag) {
   IT8888_CFG_ACCESS ca;
   DWORD r;
   ddst_say("%s throw-away IT8888 config read, then DDMA_FINISH (mask, master clear, config read)", tag);
+  if (r6_wpend && !r6_off)
+    ddst_say("%s   rule 2 before rule 6: no guard read between the block end and the finish (the last card access, write %04X, is left as it is)", tag, r6_wport);
   memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+  r6_tc = 1;
   {
     double t0 = sbst_ms(), t1, t2;
-    DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+    BOOL ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
     t1 = sbst_ms();
     memset(&fr, 0, sizeof(fr));
+    if (!ok || t1 - t0 >= SBST_SLOW_MS) {
+      /* 2026-12-12 19:51 froze here: the throw-away read is the gate.  After a
+         slow or refused one, the FINISH (settle read, two window writes, up to
+         20 config reads) is the chain that freezes the PC: none. */
+      ddst_say("%s   finish gate: throw-away read %s after %.3f ms (= %08X): NO DDMA_FINISH, no more card or window access; "
+               "the channel is left as it is: power the PC off before the next command",
+               tag, ok ? "SLOW" : "REFUSED", t1 - t0, (unsigned)ca.Value);
+      sbst_dead = 1; sbst_nowin = 1; sbst_strand_risk = 1;
+      r6_tc = 0;
+      return 1;
+    }
     ioctl(h, IOCTL_IT8888_DDMA_FINISH, NULL, 0, &fr, sizeof(fr), &r);
     t2 = sbst_ms();
+    r6_tc = 0;
+    if (fr.CfgCmdStatus != 0xFFFFFFFFu) r6_wpend = 0; /* config cycles answered since that write: nothing pending */
     ddst_say("%s   finish: cfg04=%08X retries=%u cfg54=%08X auto_finish=%u (throw-away read %08X in %.3f ms, FINISH %.3f ms)%s", tag,
              fr.CfgCmdStatus, fr.ReadRetries, fr.Cfg54Before, fr.AutoFinishCount, (unsigned)ca.Value, t1 - t0, t2 - t1,
              fr.CfgCmdStatus == 0xFFFFFFFFu ? " - IT8888 NOT RESPONDING: stop, reboot" : "");
@@ -9819,7 +9933,12 @@ static int sbst_fill(HANDLE h, IT8888_DMA_WRITE *wr, sbst_gen *g, uint32_t upto,
     if (len > ring - at) len = ring - at;
     for (i = 0; i < len; ++i) wr->Data[i] = sbst_gen_next(g);
     wr->Offset = at; wr->Count = len;
-    if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r)) { ddst_say("DMA_WRITE of %u bytes at %u failed: stopping", (unsigned)len, (unsigned)at); return 1; }
+    {
+      double t0 = sbst_ms();
+      BOOL ok = ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r);
+      sbtr_add('M', (uint16_t)at, 0, len, t0, sbst_ms() - t0);
+      if (!ok) { ddst_say("DMA_WRITE of %u bytes at %u failed: stopping", (unsigned)len, (unsigned)at); return 1; }
+    }
   }
   return 0;
 }
@@ -9865,7 +9984,8 @@ static int sbst_arm_ai(HANDLE h, unsigned ch, uint32_t n, int via_driver, const 
    no log line in between (the line before says so; times are logged after).
    t[0..4]: before the config read, after it, after FINISH, after ARM, after
    START.  0 = live again, 1 = IT8888 not responding after FINISH (touch
-   nothing), 2 = ARM or START failed (stop path). */
+   nothing), 2 = ARM or START failed (stop path), 3 = the throw-away read was
+   slow or refused, so no FINISH was sent (finish gate). */
 static int sbst_rearm_quiet(HANDLE h, unsigned ch, uint32_t n, double t[5], IT8888_DDMA_FINISH_RESULT *fr) {
   IT8888_CFG_ACCESS ca;
   IT8888_DDMA_REQUEST q;
@@ -9877,9 +9997,19 @@ static int sbst_rearm_quiet(HANDLE h, unsigned ch, uint32_t n, double t[5], IT88
   q.Channel = (uint8_t)ch; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = 0; q.Count = n;
   q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
   t[0] = sbst_ms();
-  DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-  t[1] = sbst_ms();
+  r6_tc = 1;
+  if (!DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL) ||
+      (t[1] = sbst_ms()) - t[0] >= SBST_SLOW_MS) {
+    /* finish gate: no FINISH after a slow or refused throw-away read */
+    t[1] = t[2] = t[3] = t[4] = sbst_ms();
+    fr->CfgCmdStatus = 0xFFFFFFFFu;
+    sbst_dead = 1; sbst_nowin = 1; sbst_strand_risk = 1;
+    r6_tc = 0;
+    return 3;
+  }
   ioctl(h, IOCTL_IT8888_DDMA_FINISH, NULL, 0, fr, sizeof(*fr), &r);
+  r6_tc = 0;
+  if (fr->CfgCmdStatus != 0xFFFFFFFFu) r6_wpend = 0; /* config cycles answered since that write */
   t[2] = sbst_ms();
   if (fr->CfgCmdStatus == 0xFFFFFFFFu) { t[3] = t[4] = t[2]; return 1; }
   if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &st, sizeof(st), &r)) { t[3] = t[4] = sbst_ms(); return 2; }
@@ -10447,6 +10577,11 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   unsigned stage = 2, ch = 1, force = 0, poll_ms = 1, poll_set = 0, count = 8, seconds = 10, rate_req = 11025, hz = 440;
   unsigned probe = 0, cfgafter = 0, cfgafter_set = 0;   /* probe: 0 none, 1 each, 2 end */
   unsigned mode7 = 0, mode7_set = 0, refill = 1, refill_set = 0, via = 2, via_set = 0, pollus = 0, poll_us = 0, spin = 0, irqtime = 0;
+  unsigned session = 0;      /* stage 7 mode=autoinit session=1: the DOSBox-X session ring's bus traffic */
+  unsigned ackdelay = 0;     /* session=1: microseconds from seeing the card IRQ to the 2xEh read */
+  unsigned mixer = 1;        /* session=1 mixer=0: no mixer 82h reads; block ends from the clock */
+  unsigned pollwrite = 0;    /* 1: write the mixer index before every poll (the old way; wedge-rate test) */
+  uint32_t ringlen = 32768;
   /* mode7: 0 segments (proven), 1 autoinit, 2 fastrearm.  via: 0 port, 1 driver, 2 auto */
   uint32_t bytes = 2048;
   uint16_t b = 0x8220;
@@ -10465,6 +10600,14 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
          "sb-step-test 7 mode=autoinit [refill=1|0] [via=auto|port|driver] [irqtime=1]   (8237 auto-init ring, no re-arm;\n"
          "             irqtime=1: time the card's block IRQs by mixer 82h every 1 ms -> card clock vs host clock)\n"
          "sb-step-test 7 mode=fastrearm   (segments re-armed back to back, no log line in between)\n"
+         "sb-step-test 7 mode=autoinit session=1 [bytes=128] [ringlen=32768] [seconds=300]   (the bridge's session ring\n"
+         "             without DOSBox-X: one ring of ringlen bytes armed once, block bytes=, mixer 82h read only from 3 ms\n"
+         "             before each expected block end, 2xEh read per card IRQ as the game does, one DMA_WRITE per IRQ;\n"
+         "             ackdelay=us waits that long before the 2xEh read: does the card wait for the ack before the next block?;\n"
+         "             mixer=0: no mixer 82h access at all, block ends from the clock (card -932 ppm), 2xEh read at each)\n"
+         "mixer polls (irqtime=1, session=1, stop paths) write the index 82h once before the card starts asking, then\n"
+         "only read 2x5 (no card write during DMA). pollwrite=1 writes 2x4 before every read (the old way, for a\n"
+         "deliberate wedge-rate test only).\n"
          "sb-step-test ... guardgap=ms   (rule 6: off-bus wait from the guard read to the config/DDMA call, 0..100, default 10)\n"
          "sb-step-test 5|7 pollus=N   (read 2xEh every N us, 50..50000, spin-wait: pollus=1000 is really 1 ms)\n"
          "PicoGUS in SB mode (IRQ 5, DMA 1) behind the IT8888. Needs this boot's init, bridge-iowin and\n"
@@ -10508,6 +10651,11 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       else { fprintf(stderr, "via=auto, via=port or via=driver\n"); return 2; } }
     else if (!strncmp(a, "pollus=", 7)) pollus = (unsigned)u32(val);
     else if (!strncmp(a, "irqtime=", 8)) irqtime = (unsigned)u32(val);
+    else if (!strncmp(a, "session=", 8)) session = (unsigned)u32(val);
+    else if (!strncmp(a, "ringlen=", 8)) ringlen = u32(val);
+    else if (!strncmp(a, "ackdelay=", 9)) ackdelay = (unsigned)u32(val);
+    else if (!strncmp(a, "mixer=", 6)) mixer = (unsigned)u32(val);
+    else if (!strncmp(a, "pollwrite=", 10)) pollwrite = (unsigned)u32(val);
     else if (!strncmp(a, "cardoff=", 8)) cardoff = (unsigned)u32(val);
     else if (!strncmp(a, "log=", 4)) strncpy(logpath, val, sizeof(logpath) - 1);
     else { fprintf(stderr, "unknown option %s\n", a); return 2; }
@@ -10518,7 +10666,13 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   if (rate_req < 4000 || rate_req > 22050) { fprintf(stderr, "rate 4000..22050 (8-bit mono, DSP time constant)\n"); return 2; }
   if (bytes < 64 || bytes > 16384) { fprintf(stderr, "bytes 64..16384\n"); return 2; }
   if (count < 1 || count > 100) { fprintf(stderr, "count 1..100\n"); return 2; }
-  if (seconds < 1 || seconds > 60) { fprintf(stderr, "seconds 1..60\n"); return 2; }
+  if (seconds < 1 || seconds > ((stage == 7 && mode7 == 1) ? 300u : 60u)) { fprintf(stderr, "seconds 1..60 (1..300 for stage 7 mode=autoinit)\n"); return 2; }
+  if (session > 1 || (session && (stage != 7 || mode7 != 1))) { fprintf(stderr, "session=1 belongs to stage 7 mode=autoinit only\n"); return 2; }
+  if (session && (irqtime || pollus || poll_set || !refill)) { fprintf(stderr, "session=1 does its own polling and refill: no irqtime=, poll=, pollus= or refill=0\n"); return 2; }
+  if (pollwrite > 1) { fprintf(stderr, "pollwrite=0|1\n"); return 2; }
+  if (mixer > 1 || (!mixer && (!session || ackdelay))) { fprintf(stderr, "mixer=0 belongs to session=1 (and not with ackdelay=)\n"); return 2; }
+  if (ackdelay > 20000u || (ackdelay && !session)) { fprintf(stderr, "ackdelay=0..20000 (us), with session=1 only\n"); return 2; }
+  if (session && (ringlen < 4096 || ringlen > 65536 || ringlen < 4u * bytes)) { fprintf(stderr, "ringlen 4096..65536 and at least 4 blocks\n"); return 2; }
   if (poll_ms > 50) { fprintf(stderr, "poll 0..50 ms\n"); return 2; }
   if (hz < 50 || hz > 4000) { fprintf(stderr, "hz 50..4000\n"); return 2; }
   if (cfgafter_set && stage != 2) { fprintf(stderr, "cfgafter= belongs to stage 2 only\n"); return 2; }
@@ -10532,7 +10686,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   if (pollus && stage != 5 && stage != 7) { fprintf(stderr, "pollus= belongs to stages 5 and 7\n"); return 2; }
   if (pollus && poll_set) { fprintf(stderr, "poll= or pollus=, not both\n"); return 2; }
   if (pollus && (pollus < 50 || pollus > 50000)) { fprintf(stderr, "pollus 50..50000 us\n"); return 2; }
-  if (stage == 7 && mode7 == 1 && 8u * bytes > 65536u) { fprintf(stderr, "stage 7 mode=autoinit: bytes at most 8192 (a ring of 8 blocks in the 64 KB buffer)\n"); return 2; }
+  if (stage == 7 && mode7 == 1 && !session && 8u * bytes > 65536u) { fprintf(stderr, "stage 7 mode=autoinit: bytes at most 8192 (a ring of 8 blocks in the 64 KB buffer)\n"); return 2; }
   if (stage == 7 && mode7 != 1 && 8u * bytes + 2048u > 65536u) { fprintf(stderr, "stage 7: bytes at most 7936 (8 blocks + 2 KB slack in the 64 KB buffer)\n"); return 2; }
   if (stage != 5 && !(stage == 7 && poll_set)) poll_ms = 0;    /* 5 polls; 7 only with poll= */
   if (pollus) { poll_us = pollus; spin = 1; poll_ms = 0; }
@@ -10551,6 +10705,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
   ddst_flush = 1;
   sbst_dead = 0;
+  sbst_mixidx = -1; sbst_live = 0; sbst_live_writes = 0; sbst_pollwrite = (int)pollwrite;
   QueryPerformanceFrequency(&ddst_qpf);
   QueryPerformanceCounter(&ddst_t0);
   {
@@ -10604,7 +10759,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
              "the installed driver's DDMA_ARM, then one write of the 8237 mode register (8390h+0Bh) with bit 4 added, after a throw-away config read");
   }
   sbst_marker_set(stage, logpath); /* removed again only after a clean ending */
-  if (sbst_preflight(h, ch, stage >= 4, force, stage == 7 ? (mode7 == 1 ? 8u * bytes : 8u * bytes + 2048u) : bytes)) {
+  if (sbst_preflight(h, ch, stage >= 4, force, stage == 7 ? (mode7 == 1 ? (session ? ringlen : 8u * bytes) : 8u * bytes + 2048u) : bytes)) {
     if (!sbst_dead) sbst_marker_clear();
     ddst_say("preflight failed: nothing was sent to the card");
     ddst_say("end: stage %u refused by the preflight (nothing sent)", stage);
@@ -10683,7 +10838,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       i = sbst_arm(h, ch, bytes, tag);
       if (i) { if (i == 2) sbst_emergency(h, b, ch, 2); rc = 1; break; }
       started = 1;
-      if (sbst_dsp_write(h, b, 0x14, "8-bit single-cycle DMA output") ||
+      if (sbst_mix_prime(h, b) || sbst_dsp_write(h, b, 0x14, "8-bit single-cycle DMA output") ||
           sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "length-1 low") ||
           sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "length-1 high: the card starts asking for data")) { rc = 1; break; }
       t0 = sbst_ms();
@@ -10714,7 +10869,9 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
        unanswered.  refill=1 rewrites the ring ahead of the card (position
        from the sample clock), as the bridge would; refill=0 plays a steady
        tone of whole periods. */
-    uint32_t L = 8u * bytes, polls = 0, fills = 0, nirq = 0;
+    uint32_t L = session ? ringlen : 8u * bytes, polls = 0, fills = 0, nirq = 0;
+    uint32_t s_timed = 0, s_ack = 0;
+    double s_gap = 0.0, s_last_irq = 0.0, s_first = 0.0;
     static double irq_t[4096];
     double blk_ms = (double)bytes * 1000.0 / (double)rate, t0, t, last_fill = 0.0, last = 0.0, gmax = 0.0;
     sbst_gen g;
@@ -10728,24 +10885,96 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       g.fa = g.fb = (double)k * (double)rate / (double)L;
     }
     if (refill)
-      ddst_say("DMA_WRITE the ring: %u bytes (8 blocks of %u), square wave alternating %u / %u Hz each second, continuous phase",
-               (unsigned)L, (unsigned)bytes, hz, hz * 3u / 2u);
+      ddst_say("DMA_WRITE the ring: %u bytes (%s %u), square wave alternating %u / %u Hz each second, continuous phase",
+               (unsigned)L, session ? "a session ring; blocks of" : "8 blocks of", (unsigned)bytes, hz, hz * 3u / 2u);
     else
       ddst_say("DMA_WRITE the ring: %u bytes (8 blocks of %u), steady %.2f Hz square wave of whole periods, continuous phase across the wrap",
                (unsigned)L, (unsigned)bytes, g.fa);
     if (sbst_fill(h, wr, &g, L, L)) { rc = 1; goto out; }
-    if (sbst_dsp_write(h, b, 0x48, "set block size") ||
-        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "block-1 low") ||
-        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "block-1 high")) { rc = 1; goto out; }
+    /* 2026-12-13: arm where stages 4-6 do (gate right after A6h), then send
+       48h lo hi and the start command with the channel live.  A config cycle
+       after 48h FF 07 failed 3 of 7 (16:59, 19:26, 20:43); after A6h it never
+       has.  48h only stores the block size (sbdsp.cpp), and the card asks for
+       data only after 1Ch, so an unmasked channel waits as in stage 4. */
     i = sbst_arm_ai(h, ch, L, (int)via, "ring");
     if (i) { if (i == 2) sbst_emergency(h, b, ch, 2); rc = 1; goto out; }
     started = 1;
-    if (sbst_dsp_write(h, b, 0x1C, "8-bit auto-init DMA output: the card starts asking")) { rc = 1; goto out; }
+    if (sbst_dsp_write(h, b, 0x48, "set block size") ||
+        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "block-1 low") ||
+        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "block-1 high")) { rc = 1; goto out; }
+    if (sbst_mix_prime(h, b) || sbst_dsp_write(h, b, 0x1C, "8-bit auto-init DMA output: the card starts asking")) { rc = 1; goto out; }
+    sbst_live = 1; sbst_live_writes = 0;
     t0 = sbst_ms();
     ddst_say("ring: playing %u s with no re-arm%s%s (lines not flushed one by one)", seconds,
              refill ? "; rewriting the ring half a ring ahead every 50 ms" : "",
              poll_us ? "; reading 2xEh between" : "");
     ddst_flush = 0;
+    if (session) {
+      /* The bridge's session ring (core/isa8888_bridge.c ses_service):
+         position from the clock, re-anchored at each card IRQ; mixer 82h
+         (index write + data read) about every 1 ms only from 3 ms before
+         the expected block end; on bit 0 the game's 2xEh read; with no IRQ
+         by 5 ms + 0.2 % late, a timed block end.  After each block end one
+         DMA_WRITE keeps the ring 40 ms ahead of the card (host memory). */
+      double c_anchor = 0.0, t_anchor = t0, win = 3.0 * rate / 1000.0;
+      uint32_t lead = (uint32_t)(0.040 * rate) + 1u;
+      ddst_say("session: block %u bytes (%.3f ms), ring %u bytes, mixer 82h from %.1f bytes before each block end, refill %u bytes ahead",
+               (unsigned)bytes, blk_ms, (unsigned)L, win, (unsigned)lead);
+      double per_ms = blk_ms * 1.000932; /* the card's measured clock */
+      if (!mixer)
+        ddst_say("session mixer=0: no mixer access; a 2xEh read (the game's acknowledgement) %.4f ms apart, 0.5 ms after each expected block end", per_ms);
+      while (!mixer && (t = sbst_ms()) < t0 + seconds * 1000.0) {
+        double due = t0 + (double)(nirq + 1u) * per_ms + 0.5;
+        if (t >= due) {
+          if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) { rc = 1; break; }
+          s_ack++;
+          nirq++;
+          if (sbst_fill(h, wr, &g, (uint32_t)((sbst_ms() - t0) * rate / 1000.0) + lead, L)) { rc = 1; break; }
+          fills++;
+        } else if (due - t > 25.0) {
+          Sleep(1);
+        } else {
+          double until = t + 0.5;
+          while (sbst_ms() < until) YieldProcessor();
+        }
+      }
+      while (mixer && (t = sbst_ms()) < t0 + seconds * 1000.0) {
+        double est = c_anchor + (t - t_anchor) * rate / 1000.0, kb = (double)(nirq + 1u) * bytes;
+        /* the card's IRQ may come late (does it wait for the ack?): keep
+           polling for three blocks before counting a timed block end */
+        double late = 3.0 * bytes + kb / 500.0;
+        if (est + win >= kb) {
+          uint8_t m = 0;
+          if (sbst_mix82(h, b, &m)) { rc = 1; break; }
+          polls++;
+          if (m != 0xFF && (m & 1)) {
+            double t_irq = sbst_ms();
+            if (ackdelay) { double until = t_irq + ackdelay / 1000.0; while (sbst_ms() < until) YieldProcessor(); }
+            if (sbst_in(h, (uint16_t)(b + 0x0E), &s)) { rc = 1; break; }
+            s_ack++;
+            if (s_ack == 1) s_first = t_irq;
+            c_anchor = kb; t_anchor = t_irq;
+            if (nirq && t_anchor - s_last_irq > s_gap) s_gap = t_anchor - s_last_irq;
+            s_last_irq = t_anchor;
+            nirq++;
+          } else if (est >= kb + late) {
+            s_timed++;
+            nirq++;
+          } else {
+            double until = t + 1.0;
+            while (sbst_ms() < until) YieldProcessor();
+            continue;
+          }
+          if (sbst_fill(h, wr, &g, (uint32_t)(c_anchor + (sbst_ms() - t_anchor) * rate / 1000.0) + lead, L)) { rc = 1; break; }
+          fills++;
+        } else if ((kb - win - est) * 1000.0 / rate > 25.0) {
+          Sleep(1); /* Windows may sleep 15.6 ms: only when the window is far off */
+        } else {
+          double until = t + 0.5;
+          while (sbst_ms() < until) YieldProcessor();
+        }
+      }
+    } else
     while ((t = sbst_ms()) < t0 + seconds * 1000.0) {
       if (refill && t - last_fill >= 50.0) {
         uint32_t est = (uint32_t)((t - t0) * (double)rate / 1000.0);
@@ -10760,7 +10989,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
         double until = t + 1.0;
         if (polls && t - last > gmax) gmax = t - last;
         last = t;
-        if (sbst_out(h, (uint16_t)(b + 4), 0x82) || sbst_in(h, (uint16_t)(b + 5), &m)) { rc = 1; break; }
+        if (sbst_mix82(h, b, &m)) { rc = 1; break; }
         polls++;
         if (m != 0xFF && (m & 1)) {
           if (nirq < sizeof(irq_t) / sizeof(irq_t[0])) irq_t[nirq++] = sbst_ms() - t0;
@@ -10779,6 +11008,15 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       }
     }
     ddst_flush = 1;
+    if (session)
+      ddst_say("session: %.0f ms played, %u card IRQs acknowledged, %u timed block ends (card IRQ late or missed), %u mixer 82h polls, %u refills; longest time between two card IRQs %.3f ms (block %.3f ms)",
+               sbst_ms() - t0, s_ack, s_timed, polls, fills, s_gap, blk_ms);
+    if (session && !mixer)
+      ddst_say("session mixer=0: %u 2xEh reads at clock block ends, no mixer access", s_ack);
+    else if (session && s_ack > 1)
+      ddst_say("session: card block period %.4f ms measured (first to last card IRQ, %u periods; timed ends count as one), %.4f ms expected at %u Hz; ack delay %u us",
+               (s_last_irq - s_first) / (double)(s_ack - 1u + s_timed), (unsigned)(s_ack - 1u + s_timed), blk_ms, (unsigned)rate, ackdelay);
+    else
     ddst_say("ring: %.0f ms played, %u refills, %u %s (last %02X, longest time between two polls %.3f ms)",
              sbst_ms() - t0, fills, polls, irqtime ? "mixer 82h polls" : "reads of 2xEh", s, gmax);
     if (irqtime) {
@@ -10822,23 +11060,41 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
         ddst_say("ring stop: reading mixer 82h about every 1 ms for the block-end IRQ, at most %.0f ms (lines not flushed one by one)", lim);
         ddst_flush = 0;
         while ((tw = sbst_ms()) < ts + lim) {
-          if (sbst_out(h, (uint16_t)(b + 4), 0x82) || sbst_in(h, (uint16_t)(b + 5), &m)) { rc = 1; break; }
+          if (sbst_mix82(h, b, &m)) { rc = 1; break; }
           if (m & 1) { seen = sbst_ms() - ts; break; }
           while (sbst_ms() < tw + 1.0) YieldProcessor();
         }
         ddst_flush = 1;
         if (!rc && seen >= 0.0)
           ddst_say("ring stop: block-end IRQ %.1f ms after DAh (mixer 82h = %02X): the card has stopped asking", seen, m);
+        if (!rc && seen >= 0.0) sbst_live = 0;
       }
-      if (!rc && seen < 0.0) {
-        /* No IRQ: the card may still be playing (slower clock), or the
-           acknowledged IRQ was its last.  Either way a DSP reset while the
-           channel is live ends it: one more DACK serves its last request. */
+      if (!rc && seen < 0.0 && pend) {
+        /* 2026-12-13: an IRQ was pending at DAh and none came within one
+           block + 50 ms, so the acknowledged one was the card's last block
+           end (after DAh it stops at its next block end, which would have
+           come by now).  No DSP reset: that is two card writes, and the
+           card is not asking.  The read below still comes before the finish. */
+        ddst_say("ring stop: no further block-end IRQ within %.0f ms: the acknowledged one was the last, the card has stopped asking (no DSP reset)", lim);
+        sbst_live = 0;
+        ddst_say("ring stop: read %04X so the last card access before the finish is a read", (unsigned)(b + 0x0C));
+        if (sbst_in(h, (uint16_t)(b + 0x0C), &s)) rc = 1;
+      } else if (!rc && seen < 0.0) {
+        /* No IRQ at all: the card may still be playing (slower clock).  A
+           DSP reset while the channel is live ends it: one more DACK serves
+           its last request. */
         ddst_say("ring stop: no block-end IRQ within %.0f ms%s: DSP reset while the channel is live, then 2 ms for its last request",
                  lim, pend ? " (the acknowledged one may have been the last)" : "");
         if (sbst_out(h, (uint16_t)(b + 6), 0x01)) rc = 1;
         else { Sleep(1); if (sbst_out(h, (uint16_t)(b + 6), 0x00)) rc = 1; else sbst_spin_ms(2.0); }
+        if (!rc) {
+          /* the last card access before the finish gate is a read (reads
+             before a config cycle: never a wedge today); 2xCh has no side effect */
+          ddst_say("ring stop: read %04X so the last card access before the finish is a read", (unsigned)(b + 0x0C));
+          if (sbst_in(h, (uint16_t)(b + 0x0C), &s)) rc = 1;
+        }
       }
+      sbst_live = 0; /* the reset above or the finish below ends any request */
       if (!rc) {
         if (sbst_finish(h, "ring")) { rc = 1; started = 0; }
         else {
@@ -10865,13 +11121,18 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
     ddst_say("DMA_WRITE %u bytes: steady %.2f Hz square wave, whole periods per %u-byte segment (the slack continues the same wave)",
              (unsigned)armed, g.fa, (unsigned)seg);
     if (sbst_fill(h, wr, &g, armed, 65536u)) { rc = 1; goto out; }
-    if (sbst_dsp_write(h, b, 0x48, "set block size") ||
-        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "block-1 low") ||
-        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "block-1 high")) { rc = 1; goto out; }
+    /* 2026-12-13: arm where stages 4-6 do (gate right after A6h), then send
+       48h lo hi and the start command with the channel live.  A config cycle
+       after 48h FF 07 failed 3 of 7 (16:59, 19:26, 20:43); after A6h it never
+       has.  48h only stores the block size (sbdsp.cpp), and the card asks for
+       data only after 1Ch, so an unmasked channel waits as in stage 4. */
     i = sbst_arm(h, ch, armed, "seg 1");
     if (i) { if (i == 2) sbst_emergency(h, b, ch, 2); rc = 1; goto out; }
     started = 1;
-    if (sbst_dsp_write(h, b, 0x1C, "8-bit auto-init DMA output: the card starts asking")) { rc = 1; goto out; }
+    if (sbst_dsp_write(h, b, 0x48, "set block size") ||
+        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "block-1 low") ||
+        sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "block-1 high")) { rc = 1; goto out; }
+    if (sbst_mix_prime(h, b) || sbst_dsp_write(h, b, 0x1C, "8-bit auto-init DMA output: the card starts asking")) { rc = 1; goto out; }
     t0 = sbst_ms();
     for (k = 1; k <= nseg && !rc; ++k) {
       char tag[16];
@@ -10892,6 +11153,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
         ddst_say("%s   config read %.3f ms, FINISH %.3f ms (cfg04=%08X retries=%u), ARM %.3f ms, START %.3f ms: channel masked at most %.3f ms (card ring lasts %.2f ms)",
                  tag, tt[1] - tt[0], tt[2] - tt[1], fr.CfgCmdStatus, fr.ReadRetries, tt[3] - tt[2], tt[4] - tt[3], tt[4] - tt[1], 8000.0 / (double)rate);
         if (tt[4] - tt[1] > gap_max) gap_max = tt[4] - tt[1];
+        if (i == 3) { ddst_say("%s   finish gate: the throw-away config read was slow or refused: NO DDMA_FINISH, no more card or window access; power the PC off", tag); rc = 1; started = 0; break; }
         if (i == 1) { ddst_say("%s   IT8888 NOT RESPONDING after FINISH: touch nothing, reboot", tag); rc = 1; started = 0; break; }
         if (i == 2) { ddst_say("%s   ARM or START failed: stop path", tag); sbst_emergency(h, b, ch, 0); rc = 1; started = 0; break; }
         if (tt[4] - tt[0] >= SBST_SLOW_MS) { ddst_say("%s   SLOW re-arm (%.1f ms): stopping", tag, tt[4] - tt[0]); rc = 1; break; }
@@ -10911,16 +11173,26 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
     double seg_ms = (double)seg * 1000.0 / (double)rate, t0;
     unsigned nseg = (unsigned)((seconds * 1000.0 + seg_ms - 1.0) / seg_ms), k;
     uint8_t s = 0;
+    /* 2026-12-13: arm where stages 4-6 do (gate right after A6h), then send
+       48h lo hi and the start command with the channel live.  A config cycle
+       after 48h FF 07 failed 3 of 7 (16:59, 19:26, 20:43); after A6h it never
+       has.  48h only stores the block size (sbdsp.cpp), and the card asks for
+       data only after 1Ch, so an unmasked channel waits as in stage 4. */
+    i = sbst_arm(h, ch, armed, "seg 1");
+    if (i) { if (i == 2) sbst_emergency(h, b, ch, 2); rc = 1; goto out; }
+    started = 1;
     if (sbst_dsp_write(h, b, 0x48, "set block size") ||
         sbst_dsp_write(h, b, (uint8_t)((bytes - 1) & 0xFF), "block-1 low") ||
         sbst_dsp_write(h, b, (uint8_t)((bytes - 1) >> 8), "block-1 high")) { rc = 1; goto out; }
     for (k = 1; k <= nseg && !rc; ++k) {
       char tag[16];
       snprintf(tag, sizeof(tag), "seg %u/%u", k, nseg);
-      i = sbst_arm(h, ch, armed, tag);
-      if (i) { if (i == 2) sbst_emergency(h, b, ch, k == 1 ? 2 : 0); rc = 1; started = 0; break; }
-      started = 1;
-      if (k == 1 && sbst_dsp_write(h, b, 0x1C, "8-bit auto-init DMA output: the card starts asking")) { rc = 1; break; }
+      if (k > 1) {
+        i = sbst_arm(h, ch, armed, tag);
+        if (i) { if (i == 2) sbst_emergency(h, b, ch, 0); rc = 1; started = 0; break; }
+        started = 1;
+      }
+      if (k == 1 && (sbst_mix_prime(h, b) || sbst_dsp_write(h, b, 0x1C, "8-bit auto-init DMA output: the card starts asking"))) { rc = 1; break; }
       t0 = sbst_ms();
       if (k == nseg) {
         if (sbst_dsp_write(h, b, 0xDA, "exit auto-init after the current block")) { rc = 1; break; }
@@ -10940,6 +11212,11 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   }
 
 out:
+  if (stage == 7 && mode7 == 1)
+    ddst_say("card writes while the card was asking (auto-init ring, from 1Ch to its last block end): %u (expected 1: DAh, the auto-init exit%s)%s",
+             sbst_live_writes, sbst_live ? "; the stop ended early, so the count stops here" : "",
+             sbst_pollwrite ? "; pollwrite=1: every mixer poll wrote the index" : "");
+  sbst_live = 0;
   if (started) sbst_emergency(h, b, ch, 1);
   {
     int hb = stage >= 2 ? sbst_health(h) : 0;

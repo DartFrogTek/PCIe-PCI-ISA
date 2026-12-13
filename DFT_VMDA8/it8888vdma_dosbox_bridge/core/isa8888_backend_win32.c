@@ -15,7 +15,9 @@
  */
 #include "isa8888_backend_win32.h"
 
-#ifdef _WIN32
+/* ISA8888_NO_DRIVER: the simulator-only DOSBox-X build.  None of the driver
+   code below is compiled: no device name, no CreateFile, no IOCTL. */
+#if defined(_WIN32) && !defined(ISA8888_NO_DRIVER)
 
 #include "it8888_public.h"
 #include <stdio.h>
@@ -44,6 +46,7 @@ typedef struct win32_ctx {
   uint16_t g_port;                       /* guard read port (host), 0 = off (GUS) */
   int g_wpend;                           /* the last card access was a write */
   int g_block;                           /* a guard read failed or was slow */
+  volatile LONG g_gates;
   volatile LONG g_reads, g_blocks;
 } win32_ctx;
 
@@ -73,7 +76,13 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
   case IOCTL_IT8888_PORT_WRITE:
   case IOCTL_IT8888_PORT_BATCH:
     ok = raw_ioctl(c, code, in, inb, out, outb);
-    c->g_wpend = 1;
+    /* A write to the IT8888's own DDMA registers (the ring arm's 839Bh mode
+       write) is not a card write: stage 7 (21:16) wrote 839Bh and sent
+       DDMA_START 4.5 ms later with no guard read between. */
+    if (!(code == IOCTL_IT8888_PORT_WRITE && in && inb >= sizeof(IT8888_PORT_ACCESS) &&
+          ((const IT8888_PORT_ACCESS *)in)->Port >= 0x8380 &&
+          ((const IT8888_PORT_ACCESS *)in)->Port <= 0x83FF))
+      c->g_wpend = 1;
     break;
   case IOCTL_IT8888_PORT_READ:
     QueryPerformanceCounter(&t0);
@@ -93,7 +102,9 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
     ok = raw_ioctl(c, code, in, inb, out, outb); /* host memory / driver state only */
     break;
   default:
-    if (c->g_wpend) {
+    /* No guard read before a FINISH (rule 2: nothing between a block end and
+       its finish); the gate below still runs. */
+    if (c->g_wpend && code != IOCTL_IT8888_DDMA_FINISH) {
       IT8888_PORT_ACCESS a;
       BOOL gok;
       memset(&a, 0, sizeof(a));
@@ -117,6 +128,30 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
         LARGE_INTEGER t2;
         do { QueryPerformanceCounter(&t2); } while (qpc_ms(c, t1, t2) < 10.0);
       }
+    }
+    if (code == IOCTL_IT8888_DDMA_ARM || code == IOCTL_IT8888_DDMA_FINISH) {
+      /* Finish/arm gate (2026-12-12 19:51 froze in a FINISH): one timed raw
+         config read first.  A slow or refused one means the IT8888 is wedged,
+         and the driver's ARM/FINISH chain (settle read, window writes, config
+         retries) is what freezes the PC: refuse it and every later IOCTL. */
+      IT8888_CFG_ACCESS ca;
+      BOOL gok;
+      memset(&ca, 0, sizeof(ca));
+      ca.Offset = 0;
+      ca.Width = 4;
+      ca.Reserved = IT8888_CFG_FLAG_RAW;
+      QueryPerformanceCounter(&t0);
+      gok = raw_ioctl(c, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca));
+      QueryPerformanceCounter(&t1);
+      InterlockedIncrement(&c->g_gates);
+      if (!gok || qpc_ms(c, t0, t1) >= 20.0) {
+        c->g_block = 1;
+        InterlockedIncrement(&c->g_blocks);
+        LeaveCriticalSection(&c->io_lock);
+        SetLastError(ERROR_IO_DEVICE);
+        return FALSE;
+      }
+      c->g_wpend = 0; /* a config cycle answered since the last write */
     }
     ok = raw_ioctl(c, code, in, inb, out, outb);
     break;
@@ -395,6 +430,8 @@ static DWORD WINAPI watchdog_main(LPVOID arg) {
   return 0;
 }
 
+static void w_stop_all(void *ctx);
+
 int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   win32_ctx *c;
   IT8888_INFO info;
@@ -452,6 +489,7 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
     be->port_batch = w_port_batch;
   be->dma_buf_size = w_dma_buf_size;
   be->dma_write = w_dma_write;
+  be->stop_all = w_stop_all;
   /* DDMA uploads only with a driver that does a config read before every
      DDMA-window burst (IOCTL_IT8888_GET_FEATURES bit 2, 2026-12-12): after
      a GUS port access the window does not answer until a bus-3 config cycle
@@ -470,6 +508,19 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   be->now_us = w_now_us;
   be->sleep_ms = w_sleep_ms;
   return 0;
+}
+
+/* The bridge saw a slow card access: from now on no call reaches the driver
+   (the watchdog and the close's finish and guard read included). */
+static void w_stop_all(void *ctx) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  EnterCriticalSection(&c->lock);
+  EnterCriticalSection(&c->io_lock);
+  c->g_block = 1;
+  c->armed = 0;
+  c->deadline_us = 0;
+  LeaveCriticalSection(&c->io_lock);
+  LeaveCriticalSection(&c->lock);
 }
 
 void isa8888_win32_close(isa8888_backend *be) {
@@ -538,7 +589,7 @@ int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *va
   return 0;
 }
 
-#else /* !_WIN32 */
+#else /* !_WIN32 or ISA8888_NO_DRIVER */
 
 #include <stdio.h>
 #include <string.h>
@@ -546,7 +597,7 @@ int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *va
 int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   memset(be, 0, sizeof(*be));
   if (err)
-    snprintf(err, errlen, "the ISA8888 bridge needs Windows and it8888vdma.sys");
+    snprintf(err, errlen, "no driver code in this build (simulator-only, or not Windows)");
   return -1;
 }
 void isa8888_win32_close(isa8888_backend *be) { (void)be; }

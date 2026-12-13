@@ -3,6 +3,11 @@
 Status 2026-12-12: this is a plan only. Nothing has been run and no code has
 changed for it. Statements marked "guess" are not verified.
 
+Status 2026-12-13: sections 1-7 are the original plan. Section 8 records the
+recipe the step tests proved on 2026-12-12/13 and the session ring the bridge
+now uses by default (`sb ring = true`, bridge option (a)). The bridge with the
+session ring has NOT been run on hardware yet.
+
 ## 1. What already exists
 
 ### Bridge (`core/isa8888_bridge.c`, card `sb`)
@@ -223,4 +228,126 @@ would make it airtight for all callers:
 
 It needs a driver rebuild and reinstall, so it waits for the coordinator. The
 user-mode guards stay in place either way.
+
+## 8. Session ring (bridge option (a), 2026-12-13)
+
+### 8.1 What is proven (sb-step-test, boots 19:47, 20:25, 21:11)
+
+- **Arm point.** A config cycle (the gate read, then DDMA_ARM's own) right
+  after the guest's `40h xx` (time constant, `A6h` in the tests) has never
+  failed. Right after `48h FF 07` it failed 3 times out of 7 (16:59 hang;
+  19:26 and 20:43 slow gate reads, even with a guard read and 10 ms).
+- **Order that passed (21:16, stage 7 reordered):** guard read of 2xCh,
+  10 ms off the bus, timed raw config read (the gate), DDMA_ARM, settle read,
+  8237 mode write 839Bh = 59h (auto-init), DDMA_START; then `48h FF 07` and
+  `1Ch` with the channel live. 10 s clean, then 30 s clean with irqtime.
+- **Card clock (irqtime, 21:16):** 162 block IRQs read from mixer 82h bit 0,
+  block period 184.4938 ms against 184.3218 ms expected: the card runs
+  -932 ppm against the host clock; largest single-period error 0.719 ms; no
+  missing period (the ring never starved the card).
+- **Ring stop:** DAh, read mixer 82h about every 1 ms until bit 0 (the card's
+  last block end, 47.7 ms after DAh), then the finish with nothing between:
+  the last card access was a read; no guard read before the finish (rule 2
+  before rule 6: the 19:51 freeze had a guard read there); the backend gate
+  (one timed raw config read) and FINISH. Then read 2xEh.
+- **Finish gate:** a slow (40-46 ms) or refused raw config read means a
+  wedged IT8888: no FINISH (the driver's FINISH chain on a wedge is what froze
+  the PC). About 50 clean finishes had a throw-away read of 88881283 first.
+- **Card facts (PicoGUS v4.1.1):** 48h only stores the block size; DREQ only
+  after 1Ch/14h; a 2xCh read has no side effect; a 2xEh read acknowledges the
+  8-bit IRQ; E1h needs its reply read (4 of 4 wedged without, 22 of 22 clean
+  with).
+
+### 8.2 What the bridge does now (`core/isa8888_bridge.c`, `ses_*`)
+
+- The channel is armed ONCE per session, right after the guest's first `40h
+  xx` has reached the card: guard read of 2xCh + 10 ms, the backend gate,
+  DDMA_ARM, settle, 839Bh auto-init, DDMA_START (the backend's
+  `ddma_arm_ring`, the same path stage 7 used) over a fixed 32 KB host buffer
+  of silence (`sb ring len`, default 32768). It stays armed until DOSBox-X
+  lets go of the card. The backend no longer counts the 839Bh write (an
+  IT8888 DDMA register, 8380h-83FFh) as a card write, so DDMA_START follows
+  it with no guard read, as at 21:16 (839Bh, then START 4.5 ms later).
+- From then until the exit there is no DDMA call: no config cycle, no DDMA
+  window access. `ddma_arm` and `ddma_finish` refuse anything else mid-session
+  and count it (`sb_ring_ddma_late`, printed at exit, must be 0). The guest's
+  48h, 1Ch, 14h, D0h, D4h, DAh and DSP resets pass to the card with the
+  channel live.
+- **(i) Position.** No 8237 count reads. The bridge keeps C, the bytes the
+  card has taken from the ring since the arm: C runs at the DSP rate while the
+  card plays and stops when it stops. Near each expected block end it reads
+  mixer 82h (index write, data read, the guest's mixer index written back);
+  bit 0 set = the card's block IRQ: C is set to that exact block boundary and
+  the guest's IRQ is raised. So the -932 ppm never adds up. With no card IRQ
+  5 ms + 0.2 % after the expected end (the guest read 2xEh first, or the mixer
+  answers FFh), the IRQ comes from time and C runs on (`sb irq from card =
+  false` makes that the only way).
+- **(ii) Ring length.** Independent of the guest's block size (the 40h comes
+  before any 48h). Every write goes to C % 32768 and is split at the wrap.
+  The card's DSP counts its own bytes for its block IRQ; the 8237's terminal
+  count at the ring wrap is not a block end for it (guess from sbdsp.cpp: the
+  PicoGUS does not watch T/C). UNPROVEN: stage 7 used a ring of exactly 8
+  blocks, so a wrap in the middle of a card block has not been heard yet.
+- **(iii) Single cycle and auto-init.** 14h (and 74h-77h, 16h/17h, C0h-CBh):
+  the card takes exactly n bytes, so the guest's n bytes go into the ring at
+  C .. C+n-1 before the command's last byte reaches the card, and after the
+  block C is exactly s0+n. 1Ch (90h, 7Dh, 7Fh, 1Fh, C4h-CEh): the guest's
+  buffer is read through its 8237 state and written half a ring ahead of C,
+  re-read every 4 ms, so a refill the game makes after an IRQ reaches the ring
+  before the card gets there. Doom/DMX on an SB 2.0 most likely uses 1Ch
+  (guess); both are covered by tests.
+- **(iv)** A new 40h mid-session only changes the rate C runs at. No re-arm.
+- **(v) Late arm.** A game that starts playback without a 40h first gets the
+  arm at its start command, before the command's last byte (the old arm
+  point, behind the same guard read and gate). Logged as "LATE arm" and
+  counted (`sb_late_arms`). After 48h FF 07 this is the order that failed 3 of
+  7 in the step tests.
+- **(vi) DSP reset mid-play.** A reset does not withdraw a raised DREQ; with
+  the channel permanently live, that request is simply served (an advantage
+  over segments, which had to wait 2 ms and then finish). The transfer ends,
+  the ring stays armed, C moves on by that one byte, and silence is written
+  around C so the next transfer does not start on old bytes. D0h is treated
+  the same way: one more byte served, the card's block count does not include
+  it (PicoGUS reading, not measured).
+- **(vii) Exit.** Playing auto-init: DAh, mixer 82h about every 1 ms for the
+  block-end IRQ (at most one block + 50 ms), then the finish. Single cycle
+  still playing, or no IRQ: DSP reset with the channel live, 2 ms, read 2xCh,
+  finish. Idle or paused: read 2xCh, finish. Every time the last card access
+  before the finish is a read, and there is no guard read or wait in front of
+  the finish; the backend gate decides whether FINISH runs. Then read 2xEh.
+- **(viii) Silence costs nothing.** The ring is live; an idle card asks for
+  nothing and the bridge only keeps silence ahead of C.
+- The guest's 8237 mask: masked = silence goes into the ring (the card keeps
+  playing, unlike a real 8237, where it would wait); unmask = the guest's data
+  again from its 8237 state.
+- Segments mode (`sb ring = false`) is unchanged, behind the same guard read
+  and gates.
+
+### 8.3 Unit tests (`tests/test_bridge.c`)
+
+The sim card runs at -932 ppm and shows its block IRQ in mixer 82h. New:
+`test_sb_ring` (auto-init game loop for 8 s across five ring wraps, exact
+stream, IRQs from the card, period follows the card clock, mixer index put
+back, D0h/D4h, 40h change, mask/unmask, DAh then idle then a restart, exit
+by DAh), `test_sb_ring_single` (14 single-cycle blocks across the wrap, exact
+stream, IRQ timing, TC shown only with the IRQ, exit mid-block by a reset),
+`test_sb_ring_events` (reset mid-play then a new stream, exit while paused
+after a guest write, late arm, mixer answering FFh). Every session test ends
+with the invariant: after the first DSP write the only DDMA calls are the
+session arm (right after a complete 40h xx, or the late arm) and the exit
+finish, and the finish follows a card read. The police is shown to catch the
+segments path. All existing tests still pass.
+
+### 8.4 Not proven / to watch on hardware
+
+- The whole bridge path (DOSBox-X + session ring) has not run on the card.
+- A ring wrap in the middle of a card block (8.2 ii).
+- Mixer 82h reads interleaved with a game's own DSP traffic (stage 7 read it
+  only with no other traffic). The guest's mixer index is restored; an SB 2.0
+  has no mixer, so Doom should never touch it.
+- The extra byte after D0h or a reset (PicoGUS reading). At worst the stream
+  is one byte off until the next card IRQ re-anchors it.
+- The guest masking its channel lets the card run on silence instead of
+  waiting; the game's IRQs then come earlier by the masked time (rare).
+- A late arm (no 40h) is at the arm point that failed 3 of 7.
 

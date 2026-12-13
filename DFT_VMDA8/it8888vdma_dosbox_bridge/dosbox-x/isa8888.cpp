@@ -8,6 +8,7 @@
  * DOSBox-X (config section, I/O handlers, DmaChannel, PIC, 1 ms tick).
  *
  * Files: isa8888.cpp isa8888_bridge.[ch] isa8888_backend_win32.[ch]
+ *        isa8888_backend_sim.[ch] (backend=sim: a simulated card, no driver)
  *        it8888_public.h   (all in src/hardware/)
  */
 #include <stdio.h>
@@ -32,6 +33,7 @@
 
 #include "isa8888_bridge.h"
 #include "isa8888_backend_win32.h"
+#include "isa8888_backend_sim.h"
 
 void Null_Init(Section *sec);
 
@@ -40,6 +42,8 @@ static struct {
     isa8888_backend be;
     isa8888_config cfg;
     bool backend_open = false;
+    bool sim = false;         /* backend=sim: simulated card, the driver is never opened */
+    std::string sim_wav_p, sim_wav_i;
     bool dma_hooked = false;
     bool tick_added = false;
     int irq_poll_us = 0;      /* gus irq poll us (0 = off) */
@@ -48,6 +52,11 @@ static struct {
     double trace_t0 = 0.0;
     IO_ReadHandleObject rd[ISA8888_MAX_RANGES];
     IO_WriteHandleObject wr[ISA8888_MAX_RANGES];
+    /* sim position metric (sim_oracle) */
+    uint64_t pe_n, pe_64, pe_128, pe_256, pe_burst; int64_t pe_sum, pe_min, pe_max;
+    /* sim stall injection: the emulator stops in the tick handler, outside
+       any card access, while the simulated card plays on */
+    uint32_t stall_ms, stall_every_ms, stalls; double stall_last;
 } isa;
 
 /* ---- emulator side of the bridge ---- */
@@ -90,6 +99,67 @@ static void host_mem_read(void *, uint32_t phys, uint8_t *dst, uint32_t n) {
         return;
     }
     memcpy(dst, MemBase + phys, n);
+}
+
+/* backend=sim oracle: the byte a real SB + 8237 would fetch as byte k of the
+   current transfer, from guest memory as it is now. */
+static double wall_ms(void);
+static void trace_line(const char *msg, bool commit);
+static int sim_oracle(void *, uint64_t k) {
+    if (isa.cfg.dma < 0) return -1;
+    DmaChannel *c = GetDMAChannel((uint8_t)isa.cfg.dma);
+    if (c == NULL || c->masked) return -1;
+    const uint64_t len = (uint64_t)c->basecnt + 1u, lag = isa.br ? isa8888_sb_ring_lag(isa.br) : 0u;
+    if (k < lag) return 0x80; /* the lag's silence */
+    k -= lag;
+    if (!c->autoinit && k >= len) return -1;
+    /* The simulated card catches up in one burst after the emulator was
+       stopped (it only advances on a card access): those bytes are compared
+       against a guest position already moved on, so they are left out. */
+    static double pe_wall = 0.0; static uint64_t pe_k0 = 0;
+    const double wnow = wall_ms();
+    if (wnow - pe_wall > 0.2) { pe_wall = wnow; pe_k0 = k; }
+    const bool burst = k - pe_k0 > 33u;
+    if (burst) isa.pe_burst++;
+    if (c->autoinit && len >= 256u && !burst) {
+        /* 2026-12-13: where the guest's 8237 says the transfer is, against the
+           card's own byte k.  A game that writes "the block after the one
+           playing" writes stale-lap data when this is off by more than its
+           lead; the byte oracle below cannot see that (it reads the same
+           guest memory the card got). */
+        int64_t g = (int64_t)(((uint64_t)c->curraddr - c->baseaddr) % len), cd = (int64_t)(k % len);
+        int64_t e = cd - g;
+        if (e > (int64_t)len / 2) e -= (int64_t)len;
+        if (e < -(int64_t)len / 2) e += (int64_t)len;
+        isa.pe_n++;
+        isa.pe_sum += e;
+        if (isa.pe_n % 11111u == 1u) { /* about once a second: a time series in the trace */
+            char m[220];
+            uint64_t bk = 0;
+            if (isa.br) { isa8888_stats st; isa8888_get_stats(isa.br, &st); bk = st.sb_irq_merged; }
+            sprintf(m, "SIM position sample: card byte %llu (offset %lld), guest 8237 offset %lld (cur %05X base %04X count %u of %u), error %+lld, merged so far %llu",
+                    (unsigned long long)k, (long long)cd, (long long)g, (unsigned)c->curraddr, (unsigned)c->baseaddr,
+                    (unsigned)c->currcnt, (unsigned)c->basecnt, (long long)e, (unsigned long long)bk);
+            trace_line(m, false);
+        }
+        if (e > isa.pe_max) isa.pe_max = e;
+        if (e < isa.pe_min) isa.pe_min = e;
+        const int64_t a = e < 0 ? -e : e;
+        if (a >= 256) isa.pe_256++;
+        else if (a >= 128) isa.pe_128++;
+        else if (a >= 64) isa.pe_64++;
+    }
+    const uint64_t phys = (uint64_t)c->pagebase + c->baseaddr + (k % len);
+    if (phys >= (uint64_t)MEM_TotalPages() * 4096u) return -1;
+    return MemBase[phys];
+}
+
+static void sim_mismatch(void *, uint64_t k, uint32_t pos, uint8_t played, int ideal) {
+    char d[300], m[420];
+    if (isa.br) isa8888_sb_ring_debug(isa.br, d, sizeof(d)); else d[0] = 0;
+    sprintf(m, "SIM mismatch: transfer byte %llu at ring %u: played %02X, a real SB %02X; bridge: %s",
+            (unsigned long long)k, (unsigned)pos, played, ideal, d);
+    LOG_MSG("ISA8888: %s", m);
 }
 
 /* Crash-safe trace: every bridge message, including the step-by-step DMA
@@ -156,9 +226,53 @@ static void isa8888_poll_event(Bitu /*val*/) {
     PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
 }
 
+/* backend=sim: how the guest refills its DMA buffer.  Every 1 ms tick, the
+   guest's 8237 buffer is compared with a copy; the first changes are logged
+   with where its 8237 position was (offsets in the guest buffer). */
+static struct { uint8_t copy[65536]; uint32_t len, base; unsigned logged; bool have; } gwatch;
+static void sim_guest_watch(void) {
+    if (!isa.sim || isa.cfg.dma < 0 || gwatch.logged >= 80) return;
+    DmaChannel *c = GetDMAChannel((uint8_t)isa.cfg.dma);
+    if (c == NULL || c->masked) return;
+    const uint32_t len = (uint32_t)c->basecnt + 1u, base = c->pagebase + c->baseaddr;
+    if ((uint64_t)base + len > (uint64_t)MEM_TotalPages() * 4096u) return;
+    if (!gwatch.have || gwatch.len != len || gwatch.base != base) {
+        memcpy(gwatch.copy, MemBase + base, len);
+        gwatch.len = len; gwatch.base = base; gwatch.have = true;
+        char m[160];
+        sprintf(m, "SIM watch: guest buffer %05Xh, %u bytes, %s", (unsigned)base, (unsigned)len, c->autoinit ? "auto-init" : "single");
+        host_log(NULL, ISA8888_LOG_INFO, m);
+        return;
+    }
+    uint32_t first = len, last = 0, nch = 0;
+    for (uint32_t i = 0; i < len; ++i)
+        if (MemBase[base + i] != gwatch.copy[i]) { if (first == len) first = i; last = i; nch++; }
+    if (!nch) return;
+    memcpy(gwatch.copy, MemBase + base, len);
+    char m[200];
+    sprintf(m, "SIM watch: emu %.3f ms: guest wrote %u bytes in offsets %u..%u; its 8237 at offset %u",
+            (double)PIC_FullIndex(), (unsigned)nch, (unsigned)first, (unsigned)last,
+            (unsigned)((uint16_t)(c->curraddr - c->baseaddr)));
+    host_log(NULL, ISA8888_LOG_INFO, m);
+    gwatch.logged++;
+}
+
 static void isa8888_tick_handler(void) {
     if (!isa.br) return;
+    sim_guest_watch();
     isa8888_hook_dma();
+    if (isa.sim && isa.stall_ms) {
+        const double t = wall_ms();
+        if (isa.stall_last == 0.0)
+            isa.stall_last = t;
+        else if (t - isa.stall_last >= (double)isa.stall_every_ms) {
+#ifdef _WIN32
+            Sleep(isa.stall_ms);
+#endif
+            isa.stalls++;
+            isa.stall_last = wall_ms();
+        }
+    }
     isa8888_tick(isa.br);
     if (!isa.dead_reported && isa8888_is_dead(isa.br)) {
         isa.dead_reported = true;
@@ -190,17 +304,30 @@ static void isa8888_stop(void) {
                 (unsigned long long)st.port_reads, (unsigned long long)st.port_writes,
                 (unsigned)st.ddma_arms, (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts,
                 (unsigned)st.ddma_fallbacks, (unsigned)st.gus_skips,
-                (unsigned)st.irqs_raised, (unsigned)isa8888_win32_watchdog_count(&isa.be));
+                (unsigned)st.irqs_raised, isa.sim ? 0u : (unsigned)isa8888_win32_watchdog_count(&isa.be));
         if (st.watch_samples)
             LOG_MSG("ISA8888: GUS voice watch: %u positions read, %u found a voice over 1 KB past its end",
                     (unsigned)st.watch_samples, (unsigned)st.watch_escapes);
         if (st.sb_ring_arms)
-            LOG_MSG("ISA8888: SB auto-init rings: %u armed, %u refreshes from guest memory",
-                    (unsigned)st.sb_ring_arms, (unsigned)st.sb_ring_writes);
+            LOG_MSG("ISA8888: SB session ring: %u armed (%u late, no 40h first), %u host ring writes; guest IRQs %u from the card's block end (mixer 82h, %u reads), %u from time; %u DDMA calls refused mid-session (must be 0)",
+                    (unsigned)st.sb_ring_arms, (unsigned)st.sb_late_arms, (unsigned)st.sb_ring_writes,
+                    (unsigned)st.sb_irq_card, (unsigned)st.sb_mixer_polls, (unsigned)st.sb_irq_timed,
+                    (unsigned)st.sb_ring_ddma_late);
+        if (st.sb_ring_arms)
+            LOG_MSG("ISA8888: SB card writes while the card was in a transfer: %u by the bridge on its own (must be 0), %u the game's own, %u the bridge's stop at exit; %u mixer polls skipped (the game's mixer index was on the card)",
+                    (unsigned)st.sb_bridge_writes_dma, (unsigned)st.sb_guest_writes_dma, (unsigned)st.sb_exit_writes_dma,
+                    (unsigned)st.sb_mixer_skipped);
+        if (st.sb_irq_card)
+            LOG_MSG("ISA8888: SB card IRQs against the bridge's clock: estimate minus block end %+d to %+d bytes; %u seen after a stall or a held poll (position kept from the clock), "
+                    "%u block ends found merged into one card IRQ (each one, the game got its own IRQ)",
+                    (int)st.sb_irq_err_min, (int)st.sb_irq_err_max, (unsigned)st.sb_irq_late, (unsigned)st.sb_irq_merged);
+        if (isa.cfg.sb_self_ack)
+            LOG_MSG("ISA8888: SB self ack: %u card IRQs acknowledged by the bridge, %u game 2xEh reads answered without the card",
+                    (unsigned)st.sb_self_acks, (unsigned)st.sb_guest_acks_local);
         if (st.sb_holds || st.sb_card_stops)
             LOG_MSG("ISA8888: SB channel kept live on silence %u times (guest masked under a playing card); %u DSP resets by the bridge before a finish",
                     (unsigned)st.sb_holds, (unsigned)st.sb_card_stops);
-        if (isa.cfg.card == ISA8888_CARD_SB) {
+        if (isa.cfg.card == ISA8888_CARD_SB && !isa.sim) {
             uint32_t bblocks = 0, breads = isa8888_win32_guard_count(&isa.be, &bblocks);
             LOG_MSG("ISA8888: SB rule 6: %u guard reads by the bridge (%u failed or slow), %u by the backend (%u failed or slow)",
                     (unsigned)st.sb_guard_reads, (unsigned)st.sb_guard_blocks, (unsigned)breads, (unsigned)bblocks);
@@ -231,6 +358,27 @@ static void isa8888_stop(void) {
         }
         isa8888_destroy(isa.br); /* finishes any armed channel first */
         isa.br = NULL;
+    }
+    if (isa.backend_open && isa.sim) {
+        isa8888_sim_stats ss;
+        isa8888_sim_get_stats(&isa.be, &ss);
+        LOG_MSG("ISA8888: SIM card: %llu bytes played, %llu wanted with no channel, %u block IRQs, %u DSP commands, %u resets, %u mixer reads; %u host buffer writes (%llu bytes)",
+                (unsigned long long)ss.played, (unsigned long long)ss.stalled, (unsigned)ss.irqs,
+                (unsigned)ss.dsp_cmds, (unsigned)ss.resets, (unsigned)ss.mixer_reads,
+                (unsigned)ss.dma_writes, (unsigned long long)ss.dma_write_bytes);
+        LOG_MSG("ISA8888: SIM card against guest memory (a real SB + 8237): %llu bytes compared, %llu differed in %u runs (first at transfer byte %llu)",
+                (unsigned long long)ss.compared, (unsigned long long)ss.mismatched, (unsigned)ss.mismatch_runs,
+                (unsigned long long)ss.first_mismatch);
+        if (isa.pe_n)
+            LOG_MSG("ISA8888: SIM position: card byte minus the guest's 8237 position over %llu bytes: mean %+.1f, min %+lld, max %+lld; "
+                    "|error| 64-127: %llu, 128-255: %llu, 256 or more: %llu (a game writing the next block sees stale data beyond its lead); %u injected emulator stalls, %llu bytes played in catch-up bursts not counted",
+                    (unsigned long long)isa.pe_n, (double)isa.pe_sum / (double)isa.pe_n, (long long)isa.pe_min, (long long)isa.pe_max,
+                    (unsigned long long)isa.pe_64, (unsigned long long)isa.pe_128, (unsigned long long)isa.pe_256, (unsigned)isa.stalls, (unsigned long long)isa.pe_burst);
+        if (ss.held)
+            LOG_MSG("ISA8888: SIM card (sim ack wait): %llu sample times (%.1f s) spent holding for an acknowledgement",
+                    (unsigned long long)ss.held, (double)ss.held / 11111.0);
+        isa8888_sim_close(&isa.be);
+        isa.backend_open = false;
     }
     if (isa.backend_open) {
         isa8888_win32_close(&isa.be);
@@ -265,6 +413,9 @@ static void isa8888_start(Section *sec) {
     }
     isa.cfg.gus_pass_latches = section->Get_bool("gus pass latches") ? 1 : 0;
     isa.cfg.sb_ring = section->Get_bool("sb ring") ? 1 : 0;
+    isa.cfg.sb_irq_time = section->Get_bool("sb irq from card") ? 0 : 1;
+    isa.cfg.sb_lag_us = (uint32_t)section->Get_int("sb lag us");
+    isa.cfg.sb_self_ack = section->Get_bool("sb self ack") ? 1 : 0;
     isa.cfg.gus_raw_kick = section->Get_bool("gus raw kick") ? 1 : 0;
     isa.cfg.gus_pio_word = section->Get_bool("gus pio word") ? 1 : 0;
     isa.cfg.gus_pio_dword = section->Get_bool("gus pio dword") ? 1 : 0;
@@ -318,18 +469,47 @@ static void isa8888_start(Section *sec) {
     }
 
     char err[160];
+    isa.sim = std::string(section->Get_string("backend")) == "sim";
+    if (isa.sim) {
+        /* No driver, no hardware: the simulated card in isa8888_backend_sim.c. */
+        isa8888_sim_opts so;
+        memset(&so, 0, sizeof(so));
+        so.ppm = section->Get_int("sim ppm");
+        std::string w = section->Get_string("sim wav");
+        isa.sim_wav_p = w.empty() ? "" : w + "-played.wav";
+        isa.sim_wav_i = w.empty() ? "" : w + "-ideal.wav";
+        so.wav_played = isa.sim_wav_p.c_str();
+        so.wav_ideal = isa.sim_wav_i.c_str();
+        so.oracle = sim_oracle;
+        so.on_mismatch = sim_mismatch;
+        so.ack_wait = section->Get_bool("sim ack wait") ? 1 : 0;
+        isa.stall_ms = (uint32_t)section->Get_int("sim stall ms");
+        isa.stall_every_ms = (uint32_t)section->Get_int("sim stall every ms");
+        if (kind != ISA8888_CARD_SB || isa8888_sim_open(&isa.be, &so) != 0) {
+            LOG_MSG("ISA8888: backend=sim is for card=sb only. Bridge not started.");
+            return;
+        }
+        isa.backend_open = true;
+        trace_line("SIMULATED card (backend=sim): the it8888vdma driver is not opened");
+        LOG_MSG("ISA8888: SIMULATED card (backend=sim, %d ppm): no driver, no hardware", so.ppm);
+    } else {
+#ifdef ISA8888_NO_DRIVER
+    LOG_MSG("ISA8888: this is the simulator-only build (no driver code): only backend=sim works. Bridge not started.");
+    return;
+#endif
     trace_line("opening the it8888vdma driver");
     if (isa8888_win32_open(&isa.be, err, sizeof(err)) != 0) {
         LOG_MSG("ISA8888: %s. Bridge not started.", err);
         return;
     }
     isa.backend_open = true;
+    }
 
     /* SB: only on the window layout proven on 2026-12-12 (dev_sb_setup.ps1):
        cfg58 E4000220 (power-on), cfg5C E3008340, cfg60 E4008220.  With 8220h
        in cfg58 and the power-on 5C/60 left enabled, one DSP read was followed
        by config completion timeouts, and the PC froze twice. */
-    if (kind == ISA8888_CARD_SB) {
+    if (kind == ISA8888_CARD_SB && !isa.sim) {
         uint32_t c58 = 0, c5c = 0, c60 = 0;
         trace_line("SB: reading the IT8888 I/O windows (cfg58, 5C, 60)");
         const bool rd = isa8888_win32_cfg_read(&isa.be, 0x58, &c58) == 0 &&
@@ -400,7 +580,7 @@ static void isa8888_start(Section *sec) {
     LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
             kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ? ", uploads by DDMA" :
             ", uploads by PIO") : kind == ISA8888_CARD_SB && isa.cfg.dma >= 0 ? (isa.cfg.sb_ring ?
-            (isa.be.ddma_arm_ring ? ", auto-init by 8237 ring" : ", sb ring asked but this driver cannot: segments") :
+            (isa.be.ddma_arm_ring ? ", session ring (armed once, after the first 40h)" : ", sb ring asked but this driver cannot: segments") :
             ", auto-init in segments") : "");
 }
 
@@ -464,12 +644,48 @@ void ISA8888_AddConfigSection(void) {
                    "off the ISA bus until an upload would end at this rate, then polls for TC every\n"
                    "10 ms. Keep it at or above the real rate (110-120 KB/s measured).");
 
-    Pbool = secprop->Add_bool("sb ring", Property::Changeable::OnlyAtStart, false);
-    Pbool->Set_help("SB auto-init playback (DSP 1Ch/90h/C6h...): arm the IT8888 channel once with 8237\n"
-                    "auto-initialize over a copy of the game's whole DMA buffer, so it reloads by itself and\n"
-                    "is never re-armed (no dropout between segments). Off (default): re-armed in segments of\n"
-                    "whole blocks, the proven way, which drops out ~10 ms at every re-arm. Not yet proven on\n"
-                    "hardware: needs `sb-step-test 7 mode=autoinit` to pass first.");
+    Pbool = secprop->Add_bool("sb ring", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("SB DMA playback by a session ring (default): the IT8888 channel is armed ONCE, right after\n"
+                    "the game's first DSP 40h time constant has reached the card (the point every clean hardware\n"
+                    "run armed at), as an 8237 auto-init ring over a fixed 32 KB host buffer, and is finished only\n"
+                    "when DOSBox-X lets go of the card. No DDMA call in between: the game's single-cycle and\n"
+                    "auto-init data is written into the ring ahead of the card. A game that plays without a 40h\n"
+                    "first gets the arm at its start command (a 'late arm', logged). Off: the older segments\n"
+                    "(finish + arm per segment, behind the rule 6 guard and the finish gate).");
+    {
+        const char *backends[] = { "driver", "sim", 0 };
+        Pstring = secprop->Add_string("backend", Property::Changeable::OnlyAtStart, "driver");
+        Pstring->Set_values(backends);
+        Pstring->Set_help("driver  the real card through the it8888vdma driver (default)\n"
+                          "sim     a simulated SB card (card=sb only): the driver is never opened and no\n"
+                          "        port is touched. For testing the bridge with a game, no hardware.");
+    }
+    Pint = secprop->Add_int("sb lag us", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("sb ring, auto-init: the card plays the game's data this many us after the game's 8237\n"
+                   "position says (at most one block; 11520 = one 128-byte block at 11111 Hz). For games that\n"
+                   "refill just ahead of the play position, against the emulator being paused.\n"
+                   "0 = none (default).");
+    Pbool = secprop->Add_bool("sb self ack", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("sb ring: the bridge acknowledges the card's block IRQ (2xEh) as soon as it sees it, and\n"
+                    "answers the game's own 2xEh reads during a transfer itself. For a card that waits for\n"
+                    "the acknowledgement before its next block. Off by default (not yet tried on hardware).");
+    Pbool = secprop->Add_bool("sim ack wait", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("backend=sim: the simulated card holds its next auto-init block until its IRQ is\n"
+                    "acknowledged (2xEh read). A model to test, not a measured behaviour.");
+    Pint = secprop->Add_int("sim stall ms", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("backend=sim: every 'sim stall every ms' of real time the emulator stops this long\n"
+                   "while the simulated card plays on (Windows descheduling DOSBox-X). 0 = off.");
+    Pint = secprop->Add_int("sim stall every ms", Property::Changeable::OnlyAtStart, 2000);
+    Pint->Set_help("backend=sim: period of the injected emulator stalls.");
+    Pint = secprop->Add_int("sim ppm", Property::Changeable::OnlyAtStart, -932);
+    Pint->Set_help("backend=sim: the simulated card's clock against the host (the real card measured -932).");
+    Pstring = secprop->Add_string("sim wav", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("backend=sim: write <this>-played.wav (what the card played) and <this>-ideal.wav (what a\n"
+                      "real SB + 8237 would have played from guest memory at the same moments). Empty = none.");
+    Pbool = secprop->Add_bool("sb irq from card", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("sb ring: time the game's IRQs by the card's own block-end IRQ (mixer 82h bit 0, read\n"
+                    "only near each expected block end; the game's mixer index is put back). Off: from the\n"
+                    "host clock alone (the card runs about 0.1% slow).");
 
     Pint = secprop->Add_int("gus dma poll ms", Property::Changeable::OnlyAtStart, 1);
     Pint->Set_help("GUS upload: after the expected transfer time, read reg 41h for TC every this many ms.");

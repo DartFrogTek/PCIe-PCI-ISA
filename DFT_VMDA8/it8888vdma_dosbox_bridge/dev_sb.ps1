@@ -4,8 +4,12 @@
 #
 #   .\dev_sb.ps1                 # Doom, SB sound effects (220h, IRQ 5, DMA 1), no music
 #   .\dev_sb.ps1 -Music          # + music on DOSBox-X's emulated OPL at 388h (AdLib)
-#   .\dev_sb.ps1 -Ring           # SB auto-init by an 8237 auto-init ring (sb ring=true):
-#                                #   only after `sb-step-test 7 mode=autoinit` passed
+#   .\dev_sb.ps1 -Segments       # the older segments (sb ring=false) instead of the session ring
+#   .\dev_sb.ps1 -TimeIrq        # session ring with guest IRQs from the host clock only
+#                                #   (sb irq from card=false; default: the card's block IRQ)
+#   .\dev_sb.ps1 -Lag            # session ring with a one-block delay: the card plays the
+#                                #   game's data 11.5 ms later (isa8888 sb lag us=11520);
+#                                #   more margin against Windows pausing DOSBox-X
 #   .\dev_sb.ps1 -Emulated       # same Doom on DOSBox-X's own emulated SB 2.0: no card (A/B)
 #   .\dev_sb.ps1 -NoDoom         # stop at the C:\> prompt
 #   .\dev_sb.ps1 -KeepAspm       # leave the root port's ASPM as it is
@@ -16,10 +20,11 @@
 # the card; the guest's 8237 count/address are answered from DOSBox-X's own
 # 8237 model, which the bridge advances by the sample clock (no DDMA-window
 # reads); DSP 14h/1Ch/48h... arm the IT8888 channel through the driver's
-# DDMA_ARM/START/FINISH (each settled by a config read, driver feature 2);
-# the IRQ is synthesized at each block end.  Auto-init is re-armed in
-# segments of whole blocks (default) or, with -Ring, armed once as an 8237
-# auto-init ring.  A card port access of 20 ms or more stops the bridge
+# DDMA_ARM/START/FINISH (each settled by a config read, driver feature 2).
+# Default since 2026-12-13 (sb ring=true): the channel is armed ONCE, right
+# after Doom's first DSP 40h time constant, as an 8237 auto-init ring over a
+# 32 KB host buffer, and finished only at exit; no DDMA call in between.
+# -Segments: the older finish + arm per segment.  A card port access of 20 ms or more stops the bridge
 # (channel finished, no more card access, silence).  The bridge refuses to
 # start unless cfg5C = E3008340 and cfg60 = E4008220 (dev_sb_setup.ps1).
 #
@@ -29,7 +34,10 @@
 param(
     [string]$Cycles = "30000",
     [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
-    [switch]$Ring,          # isa8888 sb ring=true
+    [switch]$Ring,          # accepted for old command lines: the session ring is the default now
+    [switch]$Segments,      # isa8888 sb ring=false
+    [switch]$TimeIrq,       # isa8888 sb irq from card=false
+    [switch]$Lag,           # isa8888 sb lag us=11520 (one 128-byte block at 11111 Hz)
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated SB 2.0 on (no card access)
     [switch]$NoDoom,
     [switch]$KeepAspm,
@@ -64,7 +72,13 @@ function Stamp([string]$path) { (Get-Item $path).LastWriteTime.ToString("yyyyMMd
 function Write-Report {
     Say ""
     Say "--- isa8888.log, ISA8888 and Sound Blaster lines:"
-    if (Test-Path $log) { Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Select-Object -First 80 | ForEach-Object { Say $_.Line } }
+    if (Test-Path $log) {
+        Select-String $log -Pattern "ISA8888|Sound ?Blaster|SBLASTER" | Where-Object { $_.Line -notmatch '^ISA8888: trace' } |
+            Select-Object -First 80 | ForEach-Object { Say $_.Line }
+        # the bridge's trace of the last 256 accesses, written when it stops on a slow access
+        $trl = @(Select-String $log -Pattern '^ISA8888: trace')
+        if ($trl.Count) { Say ""; Say "--- bridge trace ($($trl.Count) lines):"; $trl | ForEach-Object { Say $_.Line } }
+    }
     if (Test-Path $trace) {
         $tr = @(Get-Content $trace)
         Say ""
@@ -169,7 +183,10 @@ $dbArgs = @("-conf", $conf,
             "-set", "log logfile=$log",
             "-set", "cpu cycles=$(if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles })",
             "-set", "isa8888 trace file=$trace",
-            "-set", "isa8888 ports=220-22f")
+            "-set", "isa8888 ports=220-22f",
+            # sb-doom.conf says output=opengl; on this PC that is the 1.1 software
+            # renderer (21:50 run: black window, 95% speed).  The GUS runs used direct3d.
+            "-set", "sdl output=direct3d")
 if ($Emulated) {
     $dbArgs += @("-set", "isa8888 enabled=false", "-set", "sblaster sbtype=sb2", "-set", "sblaster sbbase=220",
                  "-set", "sblaster irq=5", "-set", "sblaster dma=1",
@@ -177,13 +194,19 @@ if ($Emulated) {
 } else {
     $dbArgs += @("-set", "sblaster sbtype=none", "-set", "sblaster sbbase=2a0",
                  "-set", "sblaster oplmode=$(if ($Music) { 'opl2' } else { 'none' })",
-                 "-set", "isa8888 sb ring=$(if ($Ring) { 'true' } else { 'false' })")
+                 "-set", "isa8888 sb ring=$(if ($Segments) { 'false' } else { 'true' })",
+                 "-set", "isa8888 sb irq from card=$(if ($TimeIrq) { 'false' } else { 'true' })",
+                 "-set", "isa8888 sb lag us=$(if ($Lag) { '11520' } else { '0' })",
+                 # card runs: DOSBox-X itself makes no sound at all (no host audio output,
+                 # no PC speaker), so anything heard comes from the PicoGUS
+                 "-set", "mixer nosound=true", "-set", "speaker pcspeaker=false")
 }
 if (-not $NoDoom) { $dbArgs += @("-c", "doom -config $($cfgName.ToLower())") }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
+if (-not $Emulated) { Say "DOSBox-X's own audio is OFF for this card run (mixer nosound=true, pcspeaker=false): any sound you hear comes from the PicoGUS.$(if ($Music) { ' The emulated OPL music is muted too.' })" }
 Say "> dosbox-x $($quoted -join ' ')"
-Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), auto-init $(if ($Ring) { 'by 8237 ring (-Ring)' } else { 'in segments' })" }). Music: $(if ($Music) { 'emulated OPL' } else { 'off' }). Quit Doom, then close the DOSBox-X window."
+Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), DMA $(if ($Segments) { 'in segments (-Segments)' } else { "by the session ring, armed once after the first 40h; IRQs $(if ($TimeIrq) { 'from time (-TimeIrq)' } else { 'from the card (mixer 82h)' }); delay $(if ($Lag) { 'one block, 11.5 ms (-Lag)' } else { 'none (add -Lag for a one-block delay)' })" })" }). Music: $(if ($Music) { 'emulated OPL' } else { 'off' }). Quit Doom, then close the DOSBox-X window."
 if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()

@@ -87,16 +87,24 @@ music, MPU-401 output, and card setup tools such as `pgusinit`.
     to play is re-copied from guest RAM every millisecond (games refill after
     each IRQ). At the end of a segment the channel is masked and re-armed from
     where the 8237 shadow stands.
-  - Auto-init with `sb ring = true` (2026-12-12; the IT8888 auto-init was
-    proven by `sb-step-test 7 mode=autoinit refill=0`, 10 s of tone with no
-    gap, run 16:27:36; the bridge itself is not yet run on hardware):
-    the host buffer mirrors the game's whole auto-init DMA buffer and the
-    channel is armed once with 8237 auto-initialize (mode bit 4), so the
-    IT8888 reloads at every terminal count and is never re-armed. The PicoGUS
-    SB firmware buffers only 8 samples (0.7 ms at 11 kHz) and holds the last
-    sample when DREQ goes unanswered, so every re-arm gap longer than that is
-    heard. Needs `sb-step-test 7 mode=autoinit` to pass first; launcher:
-    `dev_sb.ps1 -Ring`.
+  - **Session ring (`sb ring = true`, the default since 2026-12-13; NOT yet
+    run on hardware).** The channel is armed ONCE, right after the game's
+    first `40h xx` (time constant) has reached the card - the point every
+    clean step test armed at (21:16: gate after A6h, ARM, settle, 839Bh
+    auto-init, START, then `48h FF 07 1Ch` with the channel live, 30 s clean;
+    a config cycle after `48h FF 07` failed 3 of 7) - as an 8237 auto-init
+    ring over a fixed 32 KB host buffer, and finished only when DOSBox-X lets
+    go of the card. No DDMA call happens in between (the bridge refuses and
+    counts any). Single-cycle blocks are written into the ring where the card
+    will take them (the count is exact); auto-init data is written half a ring
+    ahead of the card's position and refreshed every 4 ms. The position comes
+    from the DSP rate plus the card's own block IRQ (mixer 82h bit 0, read only
+    near each block end), so the card clock (-932 ppm) does not add up. A game
+    with no 40h gets the arm at its start command ("LATE arm" in the log).
+    Exit: DAh and the card's block-end IRQ (or a DSP reset + 2 ms), a card
+    read, then the finish behind the backend gate. Unproven parts and the
+    design: SB_DDMA_PLAN.md section 8. Segments (`sb ring = false`,
+    `dev_sb.ps1 -Segments`) remain as they were.
   - Stop rule (rule 5, 2026-12-12): never leave the card's channel masked
     while the card may still ask for a byte. PicoGUS v4.1.1 keeps its last
     DMA request (DREQ high) after D0h or a DSP reset until one more DACK, and
@@ -107,8 +115,12 @@ music, MPU-401 output, and card setup tools such as `pgusinit`.
     until unmask, reset or exit; emulator exit and the 20 ms slow-access stop
     send a DSP reset on the live channel before the finish. Segments mode
     still finishes under the card if the emulator stalls past a segment's
-    watchdog deadline; the ring has no deadline. Prefer `sb ring = true`.
-  - Read-after-write rule (rule 6, 2026-12-12): in SB mode a config cycle or a
+    watchdog deadline; the session ring has no deadline and never finishes
+    under a playing card (a guest reset or D0h leaves its last request to the
+    live channel).
+  - Read-after-write rule (rule 6, 2026-12-12, UNPROVEN: a config cycle after a
+    guard read still wedged at 19:26, and the guard read is no longer issued
+    before a finish, see SB_STEP_TEST_REVIEW.md section 15): in SB mode a config cycle or a
     DDMA-window access is never the next bus cycle after a card write. A write
     to 22Ch followed directly by a config read wedged the IT8888 and the IT8893
     3 times out of 3 (root port logs a non-fatal error, the IT8893's own config
@@ -116,19 +128,25 @@ music, MPU-401 output, and card setup tools such as `pgusinit`.
     does); the same write followed by one card read, then config, was clean 12
     times out of 12. The bridge reads base+0Ch (DSP write-buffer status, no
     side effect; base+0Eh would acknowledge the guest's IRQ) after any card
-    write before every DDMA arm, ring arm and finish, and when it lets go of
+    write before every DDMA arm and ring arm (not before a finish: rule 2 comes
+    first), and when it lets go of
     the card. The Windows backend does the same for the watchdog's and close's
-    finishes. A guard read that fails or takes 20 ms stops all DDMA calls (no
+    finishes. Finish gate: before every DDMA_ARM and DDMA_FINISH the backend
+    times one raw config read; 20 ms or a refusal refuses that IOCTL and every
+    later one (the driver FINISH chain after a wedge froze the PC, 19:51).
+    A guard read that fails or takes 20 ms stops all DDMA calls (no
     finish either) and asks for a power-off. The exit line counts the guard
     reads. GUS mode is unchanged. it8888ctl does the same for every command
     (`port-cfg-probe guard=0` turns it off to reproduce the wedge on purpose).
   - A card port access of 20 ms or more stops the bridge (channel finished,
     no more card access, the game hears silence). The bridge refuses to start
     unless cfg5C = E3008340 and cfg60 = E4008220 (`dev_sb_setup.ps1`).
-- **IRQ**: an SB 2.0 has no status bit that can be read without acknowledging
-  the interrupt, so block IRQs are **predicted from the sample rate** on the
-  host clock. The game's read of 2xEh still goes to the card and drops its
-  line. `F2h` raises the IRQ immediately.
+- **IRQ**: segments predict block IRQs from the sample rate on the host
+  clock. The session ring raises the game's IRQ when the card's own block IRQ
+  shows in mixer 82h bit 0 (PicoGUS answers it; read near each expected block
+  end, the game's mixer index put back), and from time if it does not show
+  within 5 ms (`sb irq from card = false`: time only). The game's read of 2xEh
+  still goes to the card and drops its line. `F2h` raises the IRQ immediately.
 - The emulated 8237's address and count advance in step, for games that read
   the DMA count to find the play position.
 
