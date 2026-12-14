@@ -14,7 +14,10 @@ static UCHAR BuildCommand(UCHAR dir)
   switch (dir)
   {
   case IT8888_DIR_ISA_TO_RAM:
-    return 0x04; // 8237 write/device->memory-ish
+    /* 2026-12-14: was 04h.  8237 command bit 2 is "controller disable"; the
+       first floppy DDMA read (ISA->RAM) moved 1-2 bytes and stopped.  The
+       Dec 1 FDC driver, which read whole sectors, wrote 00h. */
+    return 0x00;
   case IT8888_DIR_RAM_TO_ISA:
     return 0x08; // 8237 read/memory->device-ish
   default:
@@ -77,10 +80,10 @@ ULONG It8888DdmaFeatures(VOID)
 static BOOLEAN DdmaUnmaskAllowed(PDEVICE_CONTEXT ctx, UCHAR ch)
 {
 #if IT8888_SAFE_CHANNEL_ALLOW
-  if (ch < 8 && (IT8888_DDMA_CHANNEL_ALLOW & (1u << ch)))
+  if (ch < 8 && (ctx->ChannelAllowMask & (1u << ch)))
     return TRUE;
   ctx->RefusedChannel++;
-  It8888Trace(ctx, IT8888_TRACE_ERROR, 0xDD0000C0u | ch, IT8888_DDMA_CHANNEL_ALLOW, 0);
+  It8888Trace(ctx, IT8888_TRACE_ERROR, 0xDD0000C0u | ch, ctx->ChannelAllowMask, 0);
   return FALSE;
 #else
   UNREFERENCED_PARAMETER(ctx);

@@ -35,7 +35,12 @@
  *   write without the rule 6 guard is also a known wedge.  So the driver records
  *   it and leaves recovery to a power-off, as the card-dirty marker does.
  * IT8888_SAFE_CHANNEL_ALLOW: DDMA unmask (ARM with UNMASK, START) only on
- *   channels in IT8888_DDMA_CHANNEL_ALLOW (bit n = channel n).  Rev 00 board:
+ *   channels in the allow mask (bit n = channel n).  2026-12-14 (floppy):
+ *   the mask is read at device add from the DWORD "ChannelAllowMask" in the
+ *   device's hardware key (Enum\<instance>\Device Parameters); without it,
+ *   IT8888_DDMA_CHANNEL_ALLOW.  A floppy controller needs channel 2 (0x0E);
+ *   set it only while a card that drives DREQ2 is fitted.  Old text: only
+ *   channels in IT8888_DDMA_CHANNEL_ALLOW.  Rev 00 board:
  *   only DREQ1 and DREQ3 have a source (rule 3); unmasking 0/2/6 froze the
  *   bus.  Arming without unmask (register writes only) stays allowed, as the
  *   tool's probes do it.
@@ -62,7 +67,7 @@
 #define IT8888_SAFE_CHANNEL_ALLOW 1
 #endif
 #ifndef IT8888_DDMA_CHANNEL_ALLOW
-#define IT8888_DDMA_CHANNEL_ALLOW 0x0Au   /* channels 1 and 3 */
+#define IT8888_DDMA_CHANNEL_ALLOW 0x0Au   /* channels 1 and 3 (the default; see below) */
 #endif
 #ifndef IT8888_SAFE_VDMA16_FIX
 #define IT8888_SAFE_VDMA16_FIX 1
@@ -212,6 +217,9 @@ typedef struct _DEVICE_CONTEXT
   ULONG AbandonCount;
   ULONG RefusedNotOwner;
   ULONG RefusedChannel;
+  ULONG ChannelAllowMask;       /* IT8888_SAFE_CHANNEL_ALLOW: read once at device add (registry
+                                   "ChannelAllowMask" in Device Parameters, default
+                                   IT8888_DDMA_CHANNEL_ALLOW); channel 4 is never allowed */
   ULONG RefusedFreeArmed;
   WDFQUEUE WaitQueue;           /* IT8888_SAFE_WAITIRQ_PARALLEL */
   /* Part E (IT8888_SAFE_RULE6 / IT8888_SAFE_SLOW_LATCH).  Modes and counters

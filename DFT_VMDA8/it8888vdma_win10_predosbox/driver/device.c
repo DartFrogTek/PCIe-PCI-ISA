@@ -7,6 +7,27 @@ typedef struct _IT8888_FILE_CONTEXT
 } IT8888_FILE_CONTEXT, *PIT8888_FILE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IT8888_FILE_CONTEXT, It8888FileGetContext)
 
+/* 2026-12-14 (floppy, IT8888_SAFE_CHANNEL_ALLOW): which DDMA channels may be
+   unmasked.  DWORD "ChannelAllowMask" in the device's hardware key
+   (HKLM\SYSTEM\CurrentControlSet\Enum\<instance>\Device Parameters), read
+   once here; missing or unreadable: IT8888_DDMA_CHANNEL_ALLOW.  Bit 4 (the
+   cascade) and bits above 7 are dropped.  No hardware access. */
+static VOID It8888ReadChannelAllowMask(PDEVICE_CONTEXT ctx)
+{
+  WDFKEY key = NULL;
+  ULONG v = 0;
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, L"ChannelAllowMask");
+  ctx->ChannelAllowMask = IT8888_DDMA_CHANNEL_ALLOW;
+  if (NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                          WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
+      ctx->ChannelAllowMask = v & 0xEFu;
+    WdfRegistryClose(key);
+  }
+  It8888Trace(ctx, IT8888_TRACE_INFO, 0xA110, ctx->ChannelAllowMask, v);
+}
+
 NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
   UNREFERENCED_PARAMETER(Driver);
@@ -56,6 +77,7 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
   It8888TraceInit(ctx);
   It8888SafetyInit(ctx);  /* Part E: modes to their defaults */
+  It8888ReadChannelAllowMask(ctx);   /* 2026-12-14: registry, else the build default */
   Vdma8237Reset(ctx);
 
   RtlInitUnicodeString(&sym, IT8888_DOS_DEVICE_NAME);
@@ -318,7 +340,7 @@ VOID It8888GetState(PDEVICE_CONTEXT ctx, WDFFILEOBJECT caller, PIT8888_STATE st)
     st->Flags |= IT8888_STATE_RULE6_PENDING;
 #endif
 #if IT8888_SAFE_CHANNEL_ALLOW
-  st->ChannelAllowMask = IT8888_DDMA_CHANNEL_ALLOW;
+  st->ChannelAllowMask = ctx->ChannelAllowMask;
 #else
   st->ChannelAllowMask = 0xEFu;   /* every channel but 4 */
 #endif

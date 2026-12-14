@@ -1,3 +1,28 @@
+# Note (2026-12-14): 1.16 / 1.17 changes rolled back, kept in git
+
+Commit 3433de4 (2026-12-11) put this tree back to pass 1.15 / build 16.  The
+1.16 and 1.17 work is still in git if it is needed:
+
+- **Reset without the DSR write** (1.17, commit 16d88a5): `FdcReset` must not
+  write base+4.  On 765/8272/37C65 boards that port is the read-only MSR, and the
+  write hung the ISA cycle on the DTK PII-101.  The 1.15 code here still writes
+  it: use the manual DOR/CCR reset (`scripts\fdc_bringup.ps1`) instead of
+  `dftfdcctl reset`.  Seen again 2026-12-14: a write to base+4 on this card is
+  taken as a command byte (MSR goes to D0 with an invalid-command result
+  pending), so it is not a hang as such, but the next command is refused until
+  the result is read.  To get the fix back:
+  `git show 16d88a5 -- DFT_FDC_WIN10/driver/fdc_cmd.c`
+- **360k-250 geometry** and the `pci=bus:dev.fn` listing (1.17, 16d88a5).
+- **NDM-aware PIO loop, no-TC success rule, DISPATCH-level data phase, IRQL fix,
+  head settle, bounce buffer below 16 MB** (1.16, commit 592e34e).
+- **Not to restore as written:** the 1.16 DDMA completion check reads the
+  channel's status/count (+4/+5/+8) after the result phase without finishing
+  first.  That breaks the "never read a live DDMA window" rule found in the
+  sound work (DFT_VMDA8\FIX_PLACEMENT_AUDIT.md, rule 3) and can freeze the bus.
+
+Floppy work is moving onto the it8888vdma driver (DFT_VMDA8); this driver is
+kept for reference.
+
 # Pass 1.14 / build 15 experimental DDMA channel-2 path
 
 This build keeps the known-good PIO/retry dumper and adds an experimental IT8888 DDMA channel-2 implementation for floppy READ DATA.  The new test path is intentionally separate:

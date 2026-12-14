@@ -8604,6 +8604,7 @@ static int ddst_flush = 1;
    file write, no flush) between the card access and the config check, so
    the gaps are exactly what was asked.  ddst_release() writes them. */
 static int ddst_hold;
+static int ddst_console = 1;   /* 0: the log only (fdc-image per-sector steps) */
 static char *ddst_hb;
 static size_t ddst_hn, ddst_hcap;
 static void ddst_release(void) {
@@ -8637,7 +8638,7 @@ static void ddst_say(const char *fmt, ...) {
     }
     if (ddst_hold && ddst_hn + (size_t)n <= ddst_hcap) { memcpy(ddst_hb + ddst_hn, line, (size_t)n); ddst_hn += (size_t)n; return; }
   }
-  fwrite(line, 1, (size_t)n, stdout);
+  if (ddst_console) fwrite(line, 1, (size_t)n, stdout);
   if (ddst_log != INVALID_HANDLE_VALUE) {
     WriteFile(ddst_log, line, (DWORD)n, &w, NULL);
     if (ddst_flush) FlushFileBuffers(ddst_log);
@@ -13746,8 +13747,1059 @@ static int cmd_alive(HANDLE h) {
   return 3;
 }
 
+/* ---- fdc-read (2026-12-14): one floppy sector over DDMA channel 2 ----
+   PC floppy controller (765-compatible, DTK PII-101) behind the IT8888 at
+   base (default 87F0h: cfg60 = E30087F0, the card decodes 10 bits).  One
+   process, one sector, one arm, one finish:
+     1. preflight: driver not reinstalled this power-on, channel 2 in the
+        driver's allow mask (registry ChannelAllowMask, e.g. 0E);
+     2. host buffer below 16 MB, first 512 bytes filled with A5h;
+     3. FDC reset with DOR bit 3 on (the FDC drives DREQ2/IRQ6 from now on,
+        so channel 2 never sees a floating DREQ), SPECIFY with ND=0 (DMA),
+        motor on, RECALIBRATE, SEEK (polled SENSE INTERRUPT: no IRQ line);
+     4. a card read (MSR) after the last card write, then 10 ms off the bus;
+     5. gate read, DDMA_ARM ch2 ISA->RAM 512 bytes (master clear, no config
+        init), DDMA_START (unmask);
+     6. READ DATA (one sector, EOT = R), poll MSR to the result phase, read
+        the 7 result bytes (the last card access before the finish is a read);
+        if the FDC never finishes: DOR 08 (reset, gate still on: DRQ inactive),
+        then an MSR read, then the finish;
+     7. sbst_finish (gate read, mask + master clear, config read);
+     8. DOR 0C (motor off, gate on), MSR read, dump the buffer.
+   No config access between the arm and the finish other than the finish's
+   own gate.  DOR bit 3 is never cleared while channel 2 can be unmasked. */
+static int fdc_dead;
+static int fdc_io(HANDLE h, int wr, uint16_t port, uint8_t *v) {
+  IT8888_PORT_ACCESS a;
+  DWORD r = 0;
+  double t0, dt;
+  BOOL ok;
+  if (fdc_dead) return 1;
+  memset(&a, 0, sizeof(a));
+  a.Port = port; a.Width = 1; a.Value = wr ? *v : 0;
+  t0 = sbst_ms();
+  ok = rule6_dioc(h, wr ? IOCTL_IT8888_PORT_WRITE : IOCTL_IT8888_PORT_READ, &a, sizeof(a),
+                  wr ? NULL : &a, wr ? 0 : sizeof(a), &r, NULL);
+  dt = sbst_ms() - t0;
+  if (!ok || dt >= SBST_SLOW_MS) {
+    ddst_say("FDC %s %04X: %s after %.3f ms: stopping, no more card or window access", wr ? "write" : "read", port,
+             ok ? "SLOW" : "REFUSED", dt);
+    fdc_dead = 1; sbst_dead = 1; sbst_nowin = 1;
+    return 1;
+  }
+  if (!wr) *v = (uint8_t)a.Value;
+  return 0;
+}
+static int fdc_in(HANDLE h, uint16_t p, uint8_t *v) { return fdc_io(h, 0, p, v); }
+static int fdc_out(HANDLE h, uint16_t p, uint8_t v) { return fdc_io(h, 1, p, &v); }
+/* Poll MSR until (MSR & mask) == want, up to ms.  1 = error, 2 = timeout. */
+static int fdc_wait(HANDLE h, uint16_t base, uint8_t mask, uint8_t want, double ms, uint8_t *last) {
+  double t0 = sbst_ms();
+  uint8_t m = 0;
+  do {
+    if (fdc_in(h, (uint16_t)(base + 4), &m)) return 1;
+    if (m == 0xFF) { ddst_say("FDC MSR reads FF: nothing answers at %04X", base + 4); if (last) *last = m; return 1; }
+    if ((m & mask) == want) { if (last) *last = m; return 0; }
+  } while (sbst_ms() - t0 < ms);
+  if (last) *last = m;
+  return 2;
+}
+static int fdc_send(HANDLE h, uint16_t base, const uint8_t *b, int n, const char *what) {
+  int i, w;
+  uint8_t m = 0;
+  for (i = 0; i < n; ++i) {
+    w = fdc_wait(h, base, 0xC0, 0x80, 500.0, &m);
+    if (w) { ddst_say("FDC %s: byte %d not accepted (MSR %02X%s)", what, i, m, w == 2 ? ", timeout" : ""); return 1; }
+    if (fdc_out(h, (uint16_t)(base + 5), b[i])) return 1;
+  }
+  return 0;
+}
+/* Result phase: read while MSR = RQM|DIO|CB.  Returns the byte count. */
+static int fdc_result(HANDLE h, uint16_t base, uint8_t *res, int max, double first_ms) {
+  int n = 0;
+  double wait = first_ms;
+  uint8_t m = 0;
+  while (n < max) {
+    if (fdc_wait(h, base, 0xD0, 0xD0, wait, &m)) break;
+    if (fdc_in(h, (uint16_t)(base + 5), &res[n])) break;
+    ++n;
+    wait = 200.0;
+  }
+  return n;
+}
+static int fdc_sense(HANDLE h, uint16_t base, uint8_t *st0, uint8_t *pcn) {
+  uint8_t c = 0x08, r[2] = {0, 0};
+  if (fdc_send(h, base, &c, 1, "SENSE INTERRUPT")) return 1;
+  if (fdc_result(h, base, r, 2, 500.0) != 2) return 1;
+  *st0 = r[0]; *pcn = r[1];
+  return 0;
+}
+
+static int cmd_fdc_read(HANDLE h, int ac, char **av) {
+  uint16_t base = 0x87F0;
+  unsigned lba = 0, cyl = 0, head = 0, sec = 1, step = 2, spt = 9, heads = 2, cyls = 40, gpl = 0x2A;
+  int have_lba = 1, force = 0, a, rc = 1, n, i, armed = 0, untouched = 0, changed_hi = 0, shown = 0;
+  unsigned quiet = 0, cmdfix = 1, dcount = 512, boff = 0, readback = 0, verify = 0, oldarm = 0, wbase = 0x83A0;
+  static uint8_t whole[4096];
+  uint8_t ccr = 0x01, st0 = 0, pcn = 0, m = 0, res[7];
+  char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k", msg[512];
+  IT8888_STATE ds;
+  IT8888_DMA_ALLOC_REQUEST aq;
+  IT8888_DMA_INFO di;
+  IT8888_DMA_WRITE *wbuf = NULL;
+  IT8888_DMA_DUMP dd;
+  IT8888_DDMA_REQUEST q;
+  IT8888_DDMA_STATUS dst;
+  uint8_t sector[512];
+  DWORD r;
+  for (a = 2; a < ac; ++a) {
+    if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
+    else if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
+    else if (!strncmp(av[a], "base=", 5)) base = (uint16_t)u32(av[a] + 5);
+    else if (!strncmp(av[a], "geom=", 5)) strncpy(geo, av[a] + 5, sizeof(geo) - 1);
+    else if (!strncmp(av[a], "chs=", 4)) {
+      if (sscanf(av[a] + 4, "%u:%u:%u", &cyl, &head, &sec) != 3) { fprintf(stderr, "chs=C:H:S\n"); return 2; }
+      have_lba = 0;
+    }
+    else if (!strncmp(av[a], "force=", 6)) force = (int)u32(av[a] + 6);
+    else if (!strncmp(av[a], "quiet=", 6)) quiet = u32(av[a] + 6);
+    else if (!strncmp(av[a], "cmdfix=", 7)) cmdfix = u32(av[a] + 7);
+    else if (!strncmp(av[a], "count=", 6)) dcount = u32(av[a] + 6);
+    else if (!strncmp(av[a], "boff=", 5)) boff = u32(av[a] + 5);
+    else if (!strncmp(av[a], "readback=", 9)) readback = u32(av[a] + 9);
+    else if (!strcmp(av[a], "dir=verify")) verify = 1;
+    else if (!strncmp(av[a], "oldarm=", 7)) oldarm = u32(av[a] + 7);
+    else if (!strncmp(av[a], "wbase=", 6)) wbase = u32(av[a] + 6) & 0xFFF0u;
+    else if (av[a][0] >= '0' && av[a][0] <= '9') { lba = u32(av[a]); have_lba = 1; }
+    else {
+      fprintf(stderr, "fdc-read [lba | chs=C:H:S] [geom=360k|360k-250|1200k] [out=file.bin] [base=0x87F0] [quiet=ms] [log=path]\n"
+                      "  quiet=ms: no bus access for ms after READ DATA, before polling for the result\n"
+                      "  count=n: DMA count (default 512). count=1024: a clean FDC result means TC came early;\n"
+                      "           end-of-cylinder means the 8237 ran past 512 without TC\n"
+                      "  boff=n: where in the 4 KB buffer the transfer starts (default 0; 2048 shows bytes landing below)\n"
+                      "  readback=1: read the channel's address and count before the unmask and again after FINISH\n"
+                      "  oldarm=1: program channel 2 with raw writes in the Dec 1 dftfdc order (no DDMA_ARM/START/FINISH)\n"
+                      "  wbase=0x88A0: oldarm only: channel 2 window base (set cfg44 to match first; Dec 1 used 88A1)\n"
+                      "  dir=verify: 8237 verify transfer (DACK and TC, no memory write)\n"
+                      "  cmdfix=0: leave the 8237 command register as the driver set it (04h, controller disable)\n"
+                      "  one sector over DDMA channel 2; the driver's allow mask must include channel 2\n");
+      return 2;
+    }
+  }
+  if (dcount == 0 || boff > 3584 || boff + dcount > 4096) { fprintf(stderr, "fdc-read: need count >= 1, boff <= 3584 and boff + count <= 4096\n"); return 2; }
+  if (!strcmp(geo, "360k")) { ccr = 0x01; step = 2; spt = 9; cyls = 40; gpl = 0x2A; }
+  else if (!strcmp(geo, "360k-250")) { ccr = 0x02; step = 2; spt = 9; cyls = 40; gpl = 0x2A; }
+  else if (!strcmp(geo, "1200k")) { ccr = 0x00; step = 1; spt = 15; cyls = 80; gpl = 0x1B; }
+  else { fprintf(stderr, "geom must be 360k, 360k-250 or 1200k\n"); return 2; }
+  if (have_lba) {
+    if (lba >= cyls * heads * spt) { fprintf(stderr, "lba %u is past the end of %s\n", lba, geo); return 2; }
+    cyl = lba / (heads * spt); head = (lba / spt) % heads; sec = lba % spt + 1;
+  }
+  if (cyl >= cyls || head >= heads || sec < 1 || sec > spt) { fprintf(stderr, "C/H/S out of range for %s\n", geo); return 2; }
+  if (base < 0x8000 || base > 0x8FF8 || (base >= 0x8378 && base <= 0x83FF)) {
+    fprintf(stderr, "base must be in 8000-8FF8 and clear of the IT8888 DDMA block 8380-83FF\n"); return 2;
+  }
+  if (!outpath[0]) snprintf(outpath, sizeof(outpath), "fdc_c%02u_h%u_s%02u.bin", cyl, head, sec);
+  if (!logpath[0]) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    snprintf(logpath, sizeof(logpath), "fdc-read-%04u%02u%02u-%02u%02u%02u.log", t.wYear, t.wMonth, t.wDay,
+             t.wHour, t.wMinute, t.wSecond);
+  }
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
+  ddst_flush = 1;
+  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  ddst_say("fdc-read: %s C/H/S %u/%u/%u (physical cylinder %u), FDC at %04X, out %s, log %s", geo, cyl, head, sec,
+           cyl * step, base, outpath, logpath);
+
+  /* 1. preflight: no bus cycle */
+  {
+    int re = ddst_reinstalled(msg, sizeof(msg));
+    ddst_say("preflight: %s", msg);
+    (void)ddst_features(h);
+    if (re != 0 && !force) {
+      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this power-on, or this power-on was a Fast Startup resume; full shutdown and boot first" : "cannot tell when the driver was installed");
+      goto out;
+    }
+  }
+  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE (too old for the channel allow mask)"); goto out; }
+  ddst_say("preflight: channel allow mask %02X%s", (unsigned)ds.ChannelAllowMask,
+           (ds.ChannelAllowMask & 0x04u) ? " (channel 2 allowed)" : "");
+  if (!(ds.ChannelAllowMask & 0x04u)) {
+    ddst_say("refusing: channel 2 is not in the driver's allow mask. Set the registry value ChannelAllowMask = 0x0E "
+             "(see dev_fdc_dma.ps1) and power-cycle. Nothing was sent to the card.");
+    goto out;
+  }
+  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) {
+    ddst_say("refusing: the driver reports a channel %s; power off first. Nothing was sent.",
+             (ds.Flags & IT8888_STATE_ARMED) ? "armed" : "abandoned armed");
+    goto out;
+  }
+
+  /* 2. host buffer below 16 MB, A5h fill */
+  memset(&aq, 0, sizeof(aq)); aq.Size = 4096; aq.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
+  if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &aq, sizeof(aq), &di, sizeof(di), &r)) { ddst_say("DMA_ALLOC failed"); goto out; }
+  ddst_say("buffer: logical %08llX size %u%s", (unsigned long long)di.LogicalAddress, di.Size,
+           di.LogicalAddress < 0x01000000ULL ? "" : " - NOT below 16 MB");
+  if (di.LogicalAddress >= 0x01000000ULL) goto out;
+  wbuf = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wbuf));
+  if (!wbuf) goto out;
+  wbuf->Offset = 0; wbuf->Count = 4096; memset(wbuf->Data, 0xA5, 4096);
+  if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wbuf, sizeof(*wbuf), NULL, 0, &r)) { ddst_say("DMA_WRITE (A5 fill) failed"); goto out; }
+
+  /* 3. FDC bring-up, gate (DOR bit 3) on from the first release of reset */
+  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
+  ddst_say("FDC: first MSR %02X", m);
+  if (m == 0xFF) { ddst_say("nothing answers at %04X: check cfg60 = E30087F0 (dev_fdc_readid.ps1 sets it)", base + 4); goto out; }
+  ddst_say("FDC: reset (DOR 00), CCR %02X, DOR 0C (run, DMA/IRQ gate on)", ccr);
+  if (fdc_out(h, (uint16_t)(base + 2), 0x00)) goto out;
+  Sleep(50);
+  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 7), ccr) || fdc_in(h, (uint16_t)(base + 4), &m) ||
+      fdc_out(h, (uint16_t)(base + 2), 0x0C)) goto out;
+  Sleep(100);
+  for (i = 0; i < 4; ++i) { if (fdc_sense(h, base, &st0, &pcn)) goto fdc_fail; }
+  {
+    static const uint8_t spec[3] = {0x03, 0xDF, 0x20};   /* SRT/HUT, HLT=10h, ND=0: DMA mode */
+    if (fdc_send(h, base, spec, 3, "SPECIFY")) goto fdc_fail;
+  }
+  ddst_say("FDC: SPECIFY 03 DF 20 (DMA mode), motor A on (DOR 1C)");
+  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 2), 0x1C)) goto out;
+  Sleep(1000);
+  for (i = 0; i < 2; ++i) {
+    static const uint8_t recal[2] = {0x07, 0x00};
+    if (fdc_send(h, base, recal, 2, "RECALIBRATE")) goto fdc_fail;
+    Sleep(1000);   /* MSR's drive-busy bit stays set until SENSE INTERRUPT */
+    if (fdc_sense(h, base, &st0, &pcn)) goto fdc_fail;
+    ddst_say("FDC: RECALIBRATE -> ST0 %02X PCN %02X%s", st0, pcn, (st0 & 0xF8) == 0x20 && pcn == 0 ? "" : " (want 20 00)");
+  }
+  if ((st0 & 0xF8) != 0x20 || pcn != 0) goto fdc_fail;
+  if (cyl * step != 0) {
+    uint8_t seek[3];
+    seek[0] = 0x0F; seek[1] = (uint8_t)(head << 2); seek[2] = (uint8_t)(cyl * step);
+    if (fdc_send(h, base, seek, 3, "SEEK")) goto fdc_fail;
+    Sleep(1000);
+    if (fdc_sense(h, base, &st0, &pcn)) goto fdc_fail;
+    ddst_say("FDC: SEEK %u -> ST0 %02X PCN %02X", cyl * step, st0, pcn);
+    if ((st0 & 0xF8) != 0x20 || pcn != cyl * step) goto fdc_fail;
+  }
+  Sleep(25);   /* head settle */
+
+  /* 4. a card read after the last card write, then off the bus */
+  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
+  ddst_say("FDC: MSR %02X before the arm; 10 ms off the bus", m);
+  Sleep(10);
+
+  /* 5. arm + start channel 2, ISA -> RAM */
+  if (sbst_arm_gate(h, "fdc")) goto out;
+  if (oldarm) {
+    /* The Dec 1 dftfdc driver (DFT_FDC_WIN10\driver\it8888_ddma.c), which
+       moved whole sectors on this card: mask, master clear, command 00,
+       address 0..3, count, mode, unmask, all as plain window writes. */
+    uint32_t pa = (uint32_t)(di.LogicalAddress + boff), cm1 = dcount - 1u;
+    uint8_t md = (uint8_t)(0x40u | (verify ? 0x00u : 0x04u) | 0x02u);
+    const uint16_t W = (uint16_t)wbase;
+    ddst_say("fdc oldarm: Dec 1 order at %04X: +F=04 +D=00 +8=00 addr %08X count %04X mode %02X +F=00", W, (unsigned)pa, (unsigned)cm1, md);
+    if (sbst_out(h, W + 0xF, 0x04) || sbst_out(h, W + 0xD, 0x00) || sbst_out(h, W + 0x8, 0x00) ||
+        sbst_out(h, W + 0x0, (uint8_t)pa) || sbst_out(h, W + 0x1, (uint8_t)(pa >> 8)) ||
+        sbst_out(h, W + 0x2, (uint8_t)(pa >> 16)) || sbst_out(h, W + 0x3, (uint8_t)(pa >> 24)) ||
+        sbst_out(h, W + 0x4, (uint8_t)cm1) || sbst_out(h, W + 0x5, (uint8_t)(cm1 >> 8)) ||
+        sbst_out(h, W + 0xB, md) || sbst_out(h, W + 0xF, 0x00)) { ddst_say("fdc oldarm: a window write failed: stopping"); goto out; }
+    armed = 2;   /* raw arm: finished with raw writes, not DDMA_FINISH */
+    goto oldarm_go;
+  }
+  memset(&q, 0, sizeof(q));
+  q.Channel = 2; q.Direction = verify ? IT8888_DIR_VERIFY : IT8888_DIR_ISA_TO_RAM; q.BufferOffset = boff; q.Count = dcount;
+  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
+  ddst_say("fdc DDMA_ARM ch2 %s count %u at buffer offset %u", verify ? "VERIFY (no memory write)" : "ISA->RAM", dcount, boff);
+  ddst_say("fdc DDMA_ARM ch2 ISA->RAM (master clear, address/count/command/mode; channel stays masked)");
+  if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &dst, sizeof(dst), &r)) { ddst_say("fdc DDMA_ARM failed: nothing armed"); goto out; }
+  armed = 1;
+  /* 2026-12-14: the installed driver writes the 8237 command register with
+     04h for ISA->RAM (BuildCommand in ddma.c).  In the 8237, command bit 2 is
+     "controller disable": the first run got 1-2 bytes and a clean FDC result.
+     The Dec 1 driver that read whole sectors wrote 00h.  Until a rebuilt
+     driver is installed, write 00h here once, the same shape as sbst_arm_ai:
+     a throw-away config read, then the one window write, channel still masked. */
+  if (cmdfix) {
+    IT8888_CFG_ACCESS ca;
+    double t0, dt;
+    BOOL ok;
+    uint16_t cp = (uint16_t)(0x83A0u + 0x08u);   /* ch2 DDMA base + command */
+    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+    t0 = sbst_ms();
+    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+    dt = sbst_ms() - t0;
+    ddst_say("fdc throw-away IT8888 config read before the one window write: %08X in %.3f ms", (unsigned)ca.Value, dt);
+    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc   config read %s: stopping (armed but masked)", ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; goto out; }
+    ddst_say("fdc write %04X = 00: 8237 command register, controller enabled (driver wrote 04h; channel still masked)", (unsigned)cp);
+    if (sbst_out(h, cp, 0x00)) goto finish;
+  } else {
+    ddst_say("fdc cmdfix=0: 8237 command register left at the driver's 04h");
+  }
+  if (readback) {
+    /* Channel still masked, nothing started: read what the 8237 holds.
+       Four flip-flop reads (+0 +1 +4 +5) leave the flip-flop where it was. */
+    IT8888_CFG_ACCESS ca;
+    double t0, dt;
+    BOOL ok;
+    uint8_t a0 = 0, a1 = 0, a2 = 0, c0 = 0, c1 = 0;
+    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+    t0 = sbst_ms();
+    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+    dt = sbst_ms() - t0;
+    ddst_say("fdc throw-away IT8888 config read before the readback: %08X in %.3f ms", (unsigned)ca.Value, dt);
+    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc   config read %s: stopping (armed but masked)", ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; goto out; }
+    if (sbst_in(h, (uint16_t)wbase, &a0) || sbst_in(h, (uint16_t)(wbase + 1), &a1) || sbst_in(h, (uint16_t)(wbase + 2), &a2) ||
+        sbst_in(h, (uint16_t)(wbase + 4), &c0) || sbst_in(h, (uint16_t)(wbase + 5), &c1)) { ddst_say("fdc readback failed or slow: stopping (armed but masked)"); goto out; }
+    ddst_say("fdc readback: address %02X%02X%02X, count %02X%02X (want %06X, %04X)", a2, a1, a0, c1, c0,
+             (unsigned)((di.LogicalAddress + boff) & 0xFFFFFFu), (unsigned)(dcount - 1));
+  }
+  ddst_say("fdc DDMA_START (unmask channel 2; the FDC holds DREQ2 low until READ DATA runs)");
+  if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &dst, sizeof(dst), &r)) { ddst_say("fdc DDMA_START failed"); goto finish; }
+
+  /* 6. READ DATA, one sector */
+oldarm_go:
+  {
+    uint8_t cmd[9];
+    cmd[0] = 0x46; cmd[1] = (uint8_t)(head << 2); cmd[2] = (uint8_t)cyl; cmd[3] = (uint8_t)head; cmd[4] = (uint8_t)sec;
+    cmd[5] = 0x02; cmd[6] = (uint8_t)sec; cmd[7] = (uint8_t)gpl; cmd[8] = 0xFF;
+    ddst_say("FDC: READ DATA 46 %02X %02X %02X %02X 02 %02X %02X FF", cmd[1], cmd[2], cmd[3], cmd[4], cmd[6], cmd[7]);
+    if (fdc_send(h, base, cmd, 9, "READ DATA")) goto stop_fdc;
+  }
+  memset(res, 0, sizeof(res));
+  if (quiet) { ddst_say("FDC: %u ms off the bus before polling for the result", quiet); Sleep(quiet); }
+  n = fdc_result(h, base, res, 7, 1500.0);
+  ddst_say("FDC: result (%d bytes) %02X %02X %02X %02X %02X %02X %02X", n, res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
+  if (n == 7) goto finish;   /* the last card access was a result read */
+
+stop_fdc:
+  if (fdc_dead) goto finish;   /* finish is refused anyway (sbst_dead): the gate decides */
+  ddst_say("FDC: no full result: DOR 08 (reset, gate still on: DRQ inactive), MSR read, then the finish");
+  fdc_out(h, (uint16_t)(base + 2), 0x08);
+  fdc_in(h, (uint16_t)(base + 4), &m);
+  n = 0;
+
+finish:
+  /* 7. finish (the gate read is inside); never after a slow access */
+  if (sbst_dead) {
+    ddst_say("fdc: NOT finishing (a slow or refused access was seen): channel 2 stays armed; power off at the wall for 30 s");
+    goto out;
+  }
+  if (armed == 2) {
+    /* raw finish, the proven post-TC shape: posted writes first (mask, master
+       clear), then one config read */
+    IT8888_CFG_ACCESS ca;
+    double t0, dt;
+    BOOL ok;
+    /* 2026-12-14 04:31: without this throw-away config read the mask write
+       right after the FDC result reads took 40.9 ms (the window is slow after
+       an ISA I/O cycle until a config cycle); DDMA_FINISH does the same read. */
+    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+    t0 = sbst_ms();
+    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+    dt = sbst_ms() - t0;
+    ddst_say("fdc oldarm finish: throw-away config read %08X in %.3f ms, then +F=04, +D=00 (posted writes), then a config read", (unsigned)ca.Value, dt);
+    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc: config read %s: not finishing; power off at the wall for 30 s", ok ? "SLOW" : "refused"); sbst_dead = 1; goto out; }
+    if (sbst_out(h, (uint16_t)(wbase + 0xF), 0x04) || sbst_out(h, (uint16_t)(wbase + 0xD), 0x00)) { ddst_say("fdc: raw finish failed: power off at the wall for 30 s"); goto out; }
+    memset(&ca, 0, sizeof(ca)); ca.Offset = 4; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+    DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+    ddst_say("fdc   cfg04 = %08X%s", (unsigned)ca.Value, ca.Value == 0xFFFFFFFFu ? " (the lost first cycle; reading once more)" : "");
+    if (ca.Value == 0xFFFFFFFFu) {
+      DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+      ddst_say("fdc   cfg04 = %08X", (unsigned)ca.Value);
+      if (ca.Value == 0xFFFFFFFFu) { ddst_say("fdc: IT8888 not answering: touch nothing, power off at the wall"); sbst_dead = 1; goto out; }
+    }
+  } else if (sbst_finish(h, "fdc")) { ddst_say("fdc: finish failed or slow: power off at the wall for 30 s"); goto out; }
+  armed = 0;
+  if (readback) {
+    /* After FINISH (mask + master clear, then a config read): master clear
+       leaves the 8237 address and count registers alone, so the current
+       count says how many cycles the channel really ran. */
+    IT8888_CFG_ACCESS ca;
+    double t0, dt;
+    BOOL ok;
+    uint8_t a0 = 0, a1 = 0, a2 = 0, c0 = 0, c1 = 0;
+    unsigned left, ran;
+    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+    t0 = sbst_ms();
+    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+    dt = sbst_ms() - t0;
+    ddst_say("fdc throw-away IT8888 config read before the after-readback: %08X in %.3f ms", (unsigned)ca.Value, dt);
+    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc   config read %s: not reading the window", ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; goto out; }
+    if (sbst_in(h, (uint16_t)wbase, &a0) || sbst_in(h, (uint16_t)(wbase + 1), &a1) || sbst_in(h, (uint16_t)(wbase + 2), &a2) ||
+        sbst_in(h, (uint16_t)(wbase + 4), &c0) || sbst_in(h, (uint16_t)(wbase + 5), &c1)) { ddst_say("fdc after-readback failed or slow"); goto out; }
+    left = ((unsigned)c1 << 8) | c0;
+    /* 2026-12-14 06:04: after a full transfer the IT8888 shows the base
+       address and count again (it reloads at terminal count), not FFFF. */
+    if (left == 0xFFFFu || (left == dcount - 1u && ((uint32_t)a2 << 16 | (uint32_t)a1 << 8 | a0) == (uint32_t)((di.LogicalAddress + boff) & 0xFFFFFFu))) {
+      ddst_say("fdc after: address %02X%02X%02X, count %04X: back at the start values: the channel reached terminal count (all %u cycles)", a2, a1, a0, left, dcount);
+    } else {
+      ran = dcount - 1u - left;
+      ddst_say("fdc after: address %02X%02X%02X, count %04X: the channel ran %u of %u cycles and stopped early", a2, a1, a0, left, ran, dcount);
+    }
+  }
+
+  /* 8. motor off, gate stays on */
+  if (!fdc_out(h, (uint16_t)(base + 2), 0x0C)) fdc_in(h, (uint16_t)(base + 4), &m);
+  memset(whole, 0, sizeof(whole));
+  for (i = 0; i < 16; ++i) {
+    memset(&dd, 0, sizeof(dd)); dd.Offset = (uint32_t)(i * 256); dd.Count = 256;
+    if (!ioctl(h, IOCTL_IT8888_DMA_DUMP, &dd, sizeof(dd), &dd, sizeof(dd), &r)) { ddst_say("DMA_DUMP failed"); goto out; }
+    memcpy(whole + i * 256, dd.Data, 256);
+  }
+  memcpy(sector, whole + boff, 512);
+  for (i = 0; i < 512; ++i) if (sector[i] == 0xA5) ++untouched;
+  for (i = 0; i < 4096; ++i) if ((i < (int)boff || i >= (int)boff + 512) && whole[i] != 0xA5) ++changed_hi;
+  ddst_say("buffer: %d bytes changed outside %u-%u (the rest of the 4 KB buffer)", changed_hi, boff, boff + 511);
+  for (i = 0; i < 4096 && shown < 24; ++i) {
+    if (whole[i] != 0xA5) { ddst_say("  changed: offset %03X = %02X", i, whole[i]); ++shown; }
+  }
+  {
+    FILE *f = fopen(outpath, "wb");
+    if (f) { fwrite(sector, 1, 512, f); fclose(f); }
+    ddst_say("buffer: %d of 512 bytes still A5h (512 = DMA wrote nothing); %s %s", untouched, f ? "wrote" : "could not write", outpath);
+  }
+  {
+    char line[100];
+    for (i = 0; i < 64; i += 16) {
+      int k, o = 0;
+      for (k = 0; k < 16; ++k) o += snprintf(line + o, sizeof(line) - (size_t)o, "%02X ", sector[i + k]);
+      ddst_say("  %03X: %s", i, line);
+    }
+  }
+  if (n == 7 && (res[0] & 0xC0) == 0 && res[1] == 0 && res[2] == 0 && untouched < 512) {
+    ddst_say("RESULT: OK, sector read over DDMA channel 2 (result C/H/R/N %02X/%02X/%02X/%02X)", res[3], res[4], res[5], res[6]);
+    rc = 0;
+  } else if (n == 7 && (res[0] & 0xC0) == 0x40 && (res[1] & 0x80) && res[2] == 0) {
+    ddst_say("RESULT: data phase ended on end-of-cylinder, not terminal count: the FDC never saw TC from the bridge (ST0 %02X ST1 %02X)", res[0], res[1]);
+    rc = 3;
+  } else {
+    ddst_say("RESULT: FAILED (ST0 %02X ST1 %02X ST2 %02X, %d result bytes, %d bytes untouched)", res[0], res[1], res[2], n, untouched);
+    rc = 3;
+  }
+  goto out;
+
+fdc_fail:
+  ddst_say("FDC bring-up failed before any arm: nothing armed");
+out:
+  if (armed && !sbst_dead) ddst_say("fdc: channel 2 may still be armed: power off at the wall for 30 s");
+  free(wbuf);
+  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+  return rc;
+}
+
+/* ---- fdc-image: a whole disk (or a range) one sector at a time ----------
+   2026-12-14 06:45: fdc-read moves whole sectors once the ISA slot contacts
+   were cleaned.  fdc-image repeats that proven one-sector sequence for every
+   sector: gate read, DDMA_ARM ch2 (512 bytes at buffer offset 0), throw-away
+   config read + 83A8 = 00, DDMA_START, READ DATA (EOT = R), 7 result reads
+   (the last card access before the finish is a read), sbst_finish.  The FDC
+   is brought up once; the motor stays on; SEEK per cylinder.  A sector that
+   fails is retried (recalibrate + seek between tries); after the last try it
+   is zero-filled in the image and listed.  Any slow or refused access stops
+   everything at once (the image so far is written). */
+static int fdc_bringup(HANDLE h, uint16_t base, uint8_t ccr) {
+  uint8_t m = 0, st0 = 0, pcn = 0;
+  int i;
+  static const uint8_t spec[3] = {0x03, 0xDF, 0x20};   /* ND=0: DMA mode */
+  if (fdc_out(h, (uint16_t)(base + 2), 0x00)) return 1;
+  Sleep(50);
+  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 7), ccr) || fdc_in(h, (uint16_t)(base + 4), &m) ||
+      fdc_out(h, (uint16_t)(base + 2), 0x0C)) return 1;
+  Sleep(100);
+  for (i = 0; i < 4; ++i) if (fdc_sense(h, base, &st0, &pcn)) return 1;
+  if (fdc_send(h, base, spec, 3, "SPECIFY")) return 1;
+  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 2), 0x1C)) return 1;
+  Sleep(1000);
+  return 0;
+}
+static int fdc_recal(HANDLE h, uint16_t base) {
+  uint8_t st0 = 0, pcn = 0;
+  int i;
+  static const uint8_t recal[2] = {0x07, 0x00};
+  for (i = 0; i < 2; ++i) {
+    if (fdc_send(h, base, recal, 2, "RECALIBRATE")) return 1;
+    Sleep(1000);
+    if (fdc_sense(h, base, &st0, &pcn)) return 1;
+  }
+  ddst_say("img: RECALIBRATE -> ST0 %02X PCN %02X", st0, pcn);
+  return ((st0 & 0xF8) == 0x20 && pcn == 0) ? 0 : 1;
+}
+static int fdc_seek_to(HANDLE h, uint16_t base, unsigned head, unsigned pcyl, unsigned from) {
+  uint8_t seek[3], st0 = 0, pcn = 0;
+  unsigned d = pcyl > from ? pcyl - from : from - pcyl;
+  if (d == 0) return 0;
+  seek[0] = 0x0F; seek[1] = (uint8_t)(head << 2); seek[2] = (uint8_t)pcyl;
+  if (fdc_send(h, base, seek, 3, "SEEK")) return 1;
+  Sleep(d * 10u + 60u > 1000u ? 1000u : d * 10u + 60u);
+  if (fdc_sense(h, base, &st0, &pcn)) return 1;
+  ddst_say("img: SEEK %u -> ST0 %02X PCN %02X", pcyl, st0, pcn);
+  if ((st0 & 0xF8) != 0x20 || pcn != pcyl) return 1;
+  Sleep(25);
+  return 0;
+}
+/* 0 = sector read; 1 = FDC or data error, channel finished cleanly;
+   2 = the FDC never finished and was reset (bring it up again);
+   -1 = stop now (slow, refused, or not finished). */
+/* Sectors sec..eot of one track (one head), (eot - sec + 1) * 512 bytes at
+   buffer offset boff, in one arm.  Same codes as before. */
+static int fdc_dma_xfer(HANDLE h, uint16_t base, IT8888_DMA_WRITE *wbuf, unsigned boff, unsigned cyl, unsigned head,
+                        unsigned sec, unsigned eot, unsigned gpl, uint8_t *out, uint8_t *res, int *nres) {
+  unsigned cnt = (eot - sec + 1u) * 512u;
+  IT8888_DDMA_REQUEST q;
+  IT8888_DDMA_STATUS dst;
+  IT8888_DMA_DUMP dd;
+  IT8888_CFG_ACCESS ca;
+  DWORD r;
+  uint8_t m = 0, cmd[9];
+  int n = 0, i, untouched = 0, reset = 0;
+  double t0, dt;
+  BOOL ok;
+  memset(res, 0, 7);
+  *nres = 0;
+  wbuf->Offset = boff; wbuf->Count = cnt; memset(wbuf->Data, 0xA5, cnt);
+  if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wbuf, sizeof(*wbuf), NULL, 0, &r)) { ddst_say("img: DMA_WRITE (A5 fill) failed"); return -1; }
+  if (fdc_in(h, (uint16_t)(base + 4), &m)) return -1;
+  Sleep(10);
+  if (sbst_arm_gate(h, "img")) return -1;
+  memset(&q, 0, sizeof(q));
+  q.Channel = 2; q.Direction = IT8888_DIR_ISA_TO_RAM; q.BufferOffset = boff; q.Count = cnt;
+  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
+  if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &dst, sizeof(dst), &r)) { ddst_say("img: DDMA_ARM failed: nothing armed"); return -1; }
+  /* the installed driver writes command 04h (controller disable): 00h, as fdc-read cmdfix=1 */
+  memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+  t0 = sbst_ms();
+  ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+  dt = sbst_ms() - t0;
+  if (!ok || dt >= SBST_SLOW_MS) {
+    ddst_say("img: config read before 83A8 %s after %.3f ms: stopping (armed but masked); power off at the wall for 30 s", ok ? "SLOW" : "refused", dt);
+    sbst_dead = 1; sbst_nowin = 1; return -1;
+  }
+  if (sbst_out(h, 0x83A8, 0x00)) goto finish;
+  if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &dst, sizeof(dst), &r)) { ddst_say("img: DDMA_START failed"); goto finish; }
+  cmd[0] = 0x46; cmd[1] = (uint8_t)(head << 2); cmd[2] = (uint8_t)cyl; cmd[3] = (uint8_t)head; cmd[4] = (uint8_t)sec;
+  cmd[5] = 0x02; cmd[6] = (uint8_t)eot; cmd[7] = (uint8_t)gpl; cmd[8] = 0xFF;
+  ddst_say("img: READ DATA C/H %u/%u sectors %u-%u (%u bytes)", cyl, head, sec, eot, cnt);
+  if (fdc_send(h, base, cmd, 9, "READ DATA")) goto stop_fdc;
+  n = fdc_result(h, base, res, 7, 2500.0);
+  ddst_say("img: result (%d) %02X %02X %02X %02X %02X %02X %02X", n, res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
+  if (n == 7) goto finish;
+stop_fdc:
+  if (fdc_dead) goto finish;
+  ddst_say("img: no full result: DOR 08 (reset, gate still on), MSR read, then the finish");
+  fdc_out(h, (uint16_t)(base + 2), 0x08);
+  fdc_in(h, (uint16_t)(base + 4), &m);
+  reset = 1;
+finish:
+  if (sbst_dead) { ddst_say("img: NOT finishing (a slow or refused access): power off at the wall for 30 s"); return -1; }
+  if (sbst_finish(h, "img") || sbst_dead) { ddst_say("img: finish failed or slow: power off at the wall for 30 s"); return -1; }
+  if (fdc_dead) return -1;
+  for (i = 0; i < (int)(cnt / 256u); ++i) {
+    memset(&dd, 0, sizeof(dd)); dd.Offset = boff + (uint32_t)(i * 256); dd.Count = 256;
+    if (!ioctl(h, IOCTL_IT8888_DMA_DUMP, &dd, sizeof(dd), &dd, sizeof(dd), &r)) { ddst_say("img: DMA_DUMP failed"); return -1; }
+    memcpy(out + i * 256, dd.Data, 256);
+  }
+  for (i = 0; i < 512; ++i) if (out[cnt - 512u + (unsigned)i] == 0xA5) ++untouched;   /* the last sector */
+  *nres = n;
+  if (reset) return 2;
+  if (n == 7 && (res[0] & 0xC0) == 0 && res[1] == 0 && res[2] == 0 && untouched < 512) return 0;
+  ddst_say("img: C/H %u/%u sectors %u-%u failed: ST0 %02X ST1 %02X ST2 %02X (at R %u), %d bytes of the last sector still A5h", cyl, head, sec, eot,
+           res[0], res[1], res[2], res[5], untouched);
+  return 1;
+}
+static int fdc_dma_one(HANDLE h, uint16_t base, IT8888_DMA_WRITE *wbuf, unsigned boff, unsigned cyl, unsigned head, unsigned sec,
+                       unsigned gpl, uint8_t *out512, uint8_t *res, int *nres) {
+  return fdc_dma_xfer(h, base, wbuf, boff, cyl, head, sec, sec, gpl, out512, res, nres);
+}
+
+/* 2026-12-14 07:38: Ctrl-C during fdc-image left channel 2 armed (abandoned
+   arm, wall power-off).  Ctrl-C now only asks; the loop stops between
+   transfers, after the current one has finished cleanly. */
+static volatile LONG fdc_stop_req;
+static BOOL WINAPI fdc_ctrl(DWORD t) {
+  if (t == CTRL_C_EVENT || t == CTRL_BREAK_EVENT) {
+    if (!fdc_stop_req) fputs("\n  Ctrl-C: stopping after the current transfer finishes (do not close the window)\n", stdout);
+    fdc_stop_req = 1;
+    return TRUE;
+  }
+  return FALSE;
+}
+static int cmd_fdc_image(HANDLE h, int ac, char **av) {
+  uint16_t base = 0x87F0;
+  unsigned step = 2, spt = 9, heads = 2, cyls = 40, gpl = 0x2A, start = 0, count = 0, retries = 5, total;
+  unsigned lba, cyl, head, sec, curp = 0, nbad = 0, nretried = 0, lastcyl = 0xFFFFu, t;
+  int force = 0, a, rc = 1, k = 0, nres = 0, stopped = 0, ok_cnt = 0;
+  unsigned trackmode = 1, boff = 0, ntrack_ok = 0, ntrack_fail = 0, ma_run = 0;
+  int user_stop = 0, wrong_geom = 0;
+  unsigned bpbcheck = 1;
+  uint8_t ccr = 0x01, m = 0, res[7], sector[512];
+  static uint8_t trk[8192];
+  uint8_t *img = NULL;
+  unsigned *bad = NULL;
+  char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k", msg[512];
+  IT8888_STATE ds;
+  IT8888_DMA_ALLOC_REQUEST aq;
+  IT8888_DMA_INFO di;
+  IT8888_DMA_WRITE *wbuf = NULL;
+  DWORD r;
+  double tstart;
+  for (a = 2; a < ac; ++a) {
+    if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
+    else if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
+    else if (!strncmp(av[a], "base=", 5)) base = (uint16_t)u32(av[a] + 5);
+    else if (!strncmp(av[a], "geom=", 5)) strncpy(geo, av[a] + 5, sizeof(geo) - 1);
+    else if (!strncmp(av[a], "start=", 6)) start = u32(av[a] + 6);
+    else if (!strncmp(av[a], "count=", 6)) count = u32(av[a] + 6);
+    else if (!strncmp(av[a], "retries=", 8)) retries = u32(av[a] + 8);
+    else if (!strncmp(av[a], "force=", 6)) force = (int)u32(av[a] + 6);
+    else if (!strncmp(av[a], "track=", 6)) trackmode = u32(av[a] + 6);
+    else if (!strncmp(av[a], "bpb=", 4)) bpbcheck = u32(av[a] + 4);
+    else {
+      fprintf(stderr, "fdc-image [track=1|0] [out=disk.img] [geom=360k|360k-250|320k|320k-250|1200k] [bpb=1] [start=lba] [count=n] [retries=5] [base=0x87F0] [log=path]\n"
+                      "  reads the disk one sector at a time over DDMA channel 2 (the fdc-read sequence) into one image file\n"
+                      "  default: the whole disk; a sector that still fails after the retries is zero-filled and listed\n"
+                      "  track=1 (default): one DMA arm per track side (READ DATA R=1..EOT); a track that fails falls back\n"
+                      "           to single sectors from the failing one.  track=0: one sector per arm, as before\n"
+                      "  bpb=1 (default): after the first track, check the boot sector's sectors per track and size against\n"
+                      "         geom= and stop with the right geom= if they differ (bpb=0: no check)\n"
+                      "  the console shows one line per track; every step is in the log\n");
+      return 2;
+    }
+  }
+  if (!strcmp(geo, "360k")) { ccr = 0x01; step = 2; spt = 9; cyls = 40; gpl = 0x2A; }
+  else if (!strcmp(geo, "360k-250")) { ccr = 0x02; step = 2; spt = 9; cyls = 40; gpl = 0x2A; }
+  else if (!strcmp(geo, "1200k")) { ccr = 0x00; step = 1; spt = 15; cyls = 80; gpl = 0x1B; }
+  else if (!strcmp(geo, "320k")) { ccr = 0x01; step = 2; spt = 8; cyls = 40; gpl = 0x2A; }
+  else if (!strcmp(geo, "320k-250")) { ccr = 0x02; step = 2; spt = 8; cyls = 40; gpl = 0x2A; }
+  else { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
+  total = cyls * heads * spt;
+  if (count == 0) count = total - (start < total ? start : total);
+  if (start >= total || start + count > total || retries < 1 || retries > 50) {
+    fprintf(stderr, "fdc-image: start + count must be within %u sectors for %s, retries 1-50\n", total, geo); return 2;
+  }
+  if (base < 0x8000 || base > 0x8FF8 || (base >= 0x8378 && base <= 0x83FF)) {
+    fprintf(stderr, "base must be in 8000-8FF8 and clear of the IT8888 DDMA block 8380-83FF\n"); return 2;
+  }
+  if (!outpath[0]) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(outpath, sizeof(outpath), "fdc-image-%s-%04u%02u%02u-%02u%02u%02u.img", geo, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+  if (!logpath[0]) snprintf(logpath, sizeof(logpath), "%s.log", outpath);
+  img = (uint8_t *)calloc(count, 512);
+  bad = (unsigned *)calloc(count, sizeof(unsigned));
+  wbuf = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wbuf));
+  if (!img || !bad || !wbuf) { fprintf(stderr, "out of memory\n"); goto out_nolog; }
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); goto out_nolog; }
+  ddst_flush = 1; ddst_console = 1;
+  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
+  fdc_stop_req = 0;
+  SetConsoleCtrlHandler(fdc_ctrl, TRUE);
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  ddst_say("fdc-image: %s, sectors %u-%u of %u, FDC at %04X, out %s, log %s", geo, start, start + count - 1, total, base, outpath, logpath);
+  {
+    int re = ddst_reinstalled(msg, sizeof(msg));
+    ddst_say("preflight: %s", msg);
+    (void)ddst_features(h);
+    if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first (force=1 to run anyway)"); goto out; }
+  }
+  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); goto out; }
+  if (!(ds.ChannelAllowMask & 0x04u)) { ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X); run set_channel_mask.ps1 0x0E and power-cycle", (unsigned)ds.ChannelAllowMask); goto out; }
+  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); goto out; }
+  memset(&aq, 0, sizeof(aq)); aq.Size = 16384; aq.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
+  if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &aq, sizeof(aq), &di, sizeof(di), &r)) { ddst_say("DMA_ALLOC failed"); goto out; }
+  ddst_say("buffer: logical %08llX size %u", (unsigned long long)di.LogicalAddress, di.Size);
+  if (di.LogicalAddress + di.Size > 0x01000000ULL) { ddst_say("buffer is not below 16 MB: stopping"); goto out; }
+  /* the 8237 address counter is 16 bits: keep a whole track inside one 64 KB page */
+  {
+    unsigned lo = (unsigned)(di.LogicalAddress & 0xFFFFu), need = spt * 512u;
+    if (lo + need > 0x10000u) boff = 0x10000u - lo;
+    if (boff + need > di.Size) { ddst_say("buffer: no %u bytes inside one 64 KB page: stopping", need); goto out; }
+    ddst_say("buffer: transfers start at offset %u (physical %06llX), %u bytes per track inside one 64 KB page", boff,
+             (unsigned long long)(di.LogicalAddress + boff), need);
+  }
+
+  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
+  ddst_say("FDC: first MSR %02X", m);
+  if (m == 0xFF) { ddst_say("nothing answers at %04X: run dev_fdc_readid.ps1 first this boot (it sets cfg60 = E30087F0)", base + 4); goto out; }
+  ddst_say("FDC: reset, CCR %02X, SPECIFY 03 DF 20 (DMA), motor A on, RECALIBRATE", ccr);
+  if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { ddst_say("FDC bring-up failed before any arm: nothing armed"); goto out; }
+  curp = 0;
+  tstart = sbst_ms();
+  for (lba = start; lba < start + count && !stopped; ++lba) {
+    cyl = lba / (heads * spt); head = (lba / spt) % heads; sec = lba % spt + 1;
+    if (fdc_stop_req) { ddst_say("img: Ctrl-C: stopped cleanly before C/H/S %u/%u/%u (lba %u), channel finished", cyl, head, sec, lba); stopped = 1; user_stop = 1; break; }
+    if (cyl != lastcyl) {
+      if (fdc_seek_to(h, base, head, cyl * step, curp)) {
+        ddst_say("img: SEEK to %u failed: recalibrate and try once more", cyl * step);
+        if (fdc_dead || fdc_recal(h, base)) { stopped = 1; break; }
+        curp = 0;
+        if (fdc_seek_to(h, base, head, cyl * step, curp)) { ddst_say("img: SEEK failed twice: stopping"); stopped = 1; break; }
+      }
+      curp = cyl * step; lastcyl = cyl;
+    }
+    if (trackmode && sec == 1 && lba + spt <= start + count) {
+      /* one arm for the whole track side */
+      ddst_console = 0;
+      k = fdc_dma_xfer(h, base, wbuf, boff, cyl, head, 1, spt, gpl, trk, res, &nres);
+      ddst_console = 1;
+      if (k < 0) { stopped = 1; ddst_say("img: stopped at C/H %u/%u (track read)", cyl, head); break; }
+      if (k == 0) {
+        memcpy(img + (size_t)(lba - start) * 512, trk, spt * 512u);
+        ok_cnt += (int)spt; ++ntrack_ok;
+        lba += spt - 1u;
+        goto track_done;
+      }
+      ++ntrack_fail;
+      if (k == 1 && nres == 7 && lba == start && (res[1] & 0x01) && res[5] == 1) {
+        ddst_say("img: no sector headers found on the first track (ST1 %02X: missing address mark) at this data rate: the disk is not %s "
+                 "(try another geom=), or the track is unformatted. Stopping; the channel is finished.", res[1], geo);
+        stopped = 1; wrong_geom = 1; break;
+      }
+      if (k == 1 && nres == 7 && res[5] > 1 && res[5] <= spt && res[3] == cyl && res[4] == head) {
+        /* the FDC stopped at R = res[5]: sectors before it came in whole */
+        unsigned good = res[5] - 1u;
+        memcpy(img + (size_t)(lba - start) * 512, trk, good * 512u);
+        ok_cnt += (int)good;
+        lba += good; sec += good;
+        ddst_say("img: C%02u H%u: track read stopped at sector %u; sectors 1-%u kept, single sectors from %u", cyl, head, res[5], good, res[5]);
+      } else {
+        ddst_say("img: C%02u H%u: track read failed; single sectors for the whole track", cyl, head);
+      }
+      if (k == 2) {
+        if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { stopped = 1; break; }
+        curp = 0;
+        if (fdc_seek_to(h, base, head, cyl * step, curp)) { stopped = 1; break; }
+        curp = cyl * step;
+      }
+    }
+    ddst_console = 0;
+    for (t = 0; t < retries; ++t) {
+      k = fdc_dma_one(h, base, wbuf, boff, cyl, head, sec, gpl, sector, res, &nres);
+      if (k == 0) break;
+      if (k < 0) { stopped = 1; break; }
+      if (fdc_stop_req) break;   /* the transfer finished cleanly; stop at the top of the loop */
+      ++nretried;
+      if (k == 2) {
+        ddst_say("img: bring the FDC up again after the reset");
+        if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { stopped = 1; break; }
+        curp = 0;
+      } else if (t + 2 == retries && retries > 1) {
+        /* 2026-12-14 07:18: a CRC retry is just another pass under the head
+           (~0.2 s); recalibrate + seek (~2.5 s) only before the last try */
+        if (fdc_recal(h, base)) { stopped = 1; break; }
+        curp = 0;
+      }
+      if (curp != cyl * step) {
+        if (fdc_seek_to(h, base, head, cyl * step, curp)) { stopped = 1; break; }
+        curp = cyl * step;
+      }
+    }
+    ddst_console = 1;
+    if (stopped) { ddst_say("img: stopped at C/H/S %u/%u/%u (lba %u)", cyl, head, sec, lba); break; }
+    if (k == 0) { memcpy(img + (size_t)(lba - start) * 512, sector, 512); ++ok_cnt; }
+    else if (k == 1 && (res[1] & 0x20) && nres == 7) {
+      /* 2026-12-14 07:03: ST1/ST2 20 = CRC error in the data field: the DMA
+         moved all 512 bytes, the media read was bad.  Keep the last try's
+         data (usually a few bits off) rather than zeros, like ddrescue. */
+      memcpy(img + (size_t)(lba - start) * 512, sector, 512);
+      bad[nbad++] = lba;
+      ddst_say("img: lba %u (C/H/S %u/%u/%u) CRC error on all %u tries: kept the last try's data", lba, cyl, head, sec, retries);
+    }
+    else { bad[nbad++] = lba; ddst_say("img: lba %u (C/H/S %u/%u/%u) unreadable after %u tries: zero-filled", lba, cyl, head, sec, retries); }
+    if (k == 1 && nres == 7 && (res[1] & 0x01)) {
+      if (++ma_run >= 4) {
+        ddst_say("img: 4 sectors in a row with no address mark: wrong geom= (data rate) or an unformatted area. Stopping; the channel is finished.");
+        stopped = 1; wrong_geom = 1; ++lba; break;
+      }
+    } else if (k == 0) ma_run = 0;
+  track_done:
+    sec = lba % spt + 1;
+    if (bpbcheck && start == 0 && lba + 1 == spt) {
+      /* 2026-12-14 08:01: a DOS 2.0 320K disk (8 sectors/track, media FF) read
+         as 360K gave a "bad" sector 9 on every track (ST1 04: no such sector). */
+      const uint8_t *b = img;
+      unsigned bps = b[11] | (unsigned)b[12] << 8, bspt = b[24] | (unsigned)b[25] << 8, bhd = b[26] | (unsigned)b[27] << 8;
+      unsigned btot = b[19] | (unsigned)b[20] << 8;
+      bpbcheck = 0;
+      if (bps == 512 && bspt >= 8 && bspt <= 18 && bhd >= 1 && bhd <= 2 && btot >= 320 && btot <= 2880) {
+        ddst_say("img: boot sector: %u sectors/track, %u heads, %u sectors, media %02X", bspt, bhd, btot, b[21]);
+        if (bspt != spt || btot != total || bhd != heads) {
+          const char *g = (bspt == 8 && btot == 640) ? "320k" : (bspt == 9 && btot == 720) ? "360k" : (bspt == 15 && btot == 2400) ? "1200k" : NULL;
+          ddst_say("img: the disk's own boot sector says it is not %s%s%s%s. Stopping cleanly (bpb=0 reads it as %s anyway).", geo,
+                   g ? ": run again with geom=" : " (no matching geom= here)", g ? g : "", "", geo);
+          stopped = 1; wrong_geom = 1; ++lba; break;
+        }
+      } else {
+        ddst_say("img: boot sector has no usable BPB (DOS 1.x or not a DOS disk): keeping geom=%s", geo);
+      }
+    }
+    if (sec == spt || lba + 1 == start + count) {
+      double el = (sbst_ms() - tstart) / 1000.0;
+      unsigned done = lba - start + 1;
+      ddst_say("track C%02u H%u done: %u of %u sectors, %u bad, %.0f s, about %.0f s left", cyl, head, done, count, nbad, el,
+               el / done * (count - done));
+    }
+  }
+  /* motor off, gate stays on */
+  if (!sbst_dead && !fdc_dead && !fdc_out(h, (uint16_t)(base + 2), 0x0C)) fdc_in(h, (uint16_t)(base + 4), &m);
+  {
+    FILE *f = fopen(outpath, "wb");
+    size_t want = (size_t)(stopped ? (lba - start) : count) * 512;
+    if (f) { fwrite(img, 1, want, f); fclose(f); }
+    ddst_say("image: %s %s (%u bytes)", f ? "wrote" : "could not write", outpath, (unsigned)want);
+  }
+  if (nbad) {
+    unsigned i;
+    for (i = 0; i < nbad; ++i) ddst_say("  bad: lba %u (C/H/S %u/%u/%u)", bad[i], bad[i] / (heads * spt), (bad[i] / spt) % heads, bad[i] % spt + 1);
+  }
+  if (stopped) ddst_say("RESULT: STOPPED after %d good sectors (see the log); %s", ok_cnt,
+                        sbst_dead ? "a slow or refused access: power off at the wall for 30 s before anything else" :
+                        user_stop ? "you pressed Ctrl-C; the channel was finished cleanly, nothing to power off" :
+                        wrong_geom ? "wrong geom= or unformatted; the channel was finished cleanly" : "FDC error");
+  else ddst_say("RESULT: %s, %d of %u sectors read, %u bad, %u retries; track reads %u whole, %u fell back to single sectors (%.0f s)",
+                nbad ? "DONE WITH BAD SECTORS" : "OK", ok_cnt, count, nbad, nretried, ntrack_ok, ntrack_fail, (sbst_ms() - tstart) / 1000.0);
+  rc = stopped ? 3 : (nbad ? 1 : 0);
+out:
+  ddst_console = 1;
+  SetConsoleCtrlHandler(fdc_ctrl, FALSE);
+  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+out_nolog:
+  free(img); free(bad); free(wbuf);
+  return rc;
+}
+
+/* ---- fdc-write-test: the RAM->ISA direction on one scratch track ----------
+   2026-12-14 08:13: every floppy transfer so far was ISA->RAM.  This formats
+   ONE track (FORMAT TRACK: the C/H/R/N table goes out over DMA), writes a
+   known pattern to all its sectors in one WRITE DATA (one arm), then reads
+   the track back with the proven fdc-image path and compares.  It destroys
+   that track: refused without wipe=yes and an explicit cyl=.  Same safety
+   shape as fdc_dma_xfer: gate read, DDMA_ARM (RAM->ISA), throw-away config
+   read + 83A8 = 00 (as the Dec 1 driver), DDMA_START, the FDC command, 7
+   result reads (the last card access before the finish is a read), finish. */
+static int fdc_dma_out(HANDLE h, uint16_t base, IT8888_DMA_WRITE *wbuf, unsigned boff, const uint8_t *data, unsigned cnt,
+                       const uint8_t *cmd, int ncmd, const char *what, uint8_t *res, int *nres) {
+  IT8888_DDMA_REQUEST q;
+  IT8888_DDMA_STATUS dst;
+  IT8888_CFG_ACCESS ca;
+  DWORD r;
+  uint8_t m = 0;
+  int n = 0, reset = 0;
+  double t0, dt;
+  BOOL ok;
+  memset(res, 0, 7);
+  *nres = 0;
+  wbuf->Offset = boff; wbuf->Count = cnt; memcpy(wbuf->Data, data, cnt);
+  if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wbuf, sizeof(*wbuf), NULL, 0, &r)) { ddst_say("wr: DMA_WRITE (load) failed"); return -1; }
+  if (fdc_in(h, (uint16_t)(base + 4), &m)) return -1;
+  Sleep(10);
+  if (sbst_arm_gate(h, "wr")) return -1;
+  memset(&q, 0, sizeof(q));
+  q.Channel = 2; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = boff; q.Count = cnt;
+  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
+  if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &dst, sizeof(dst), &r)) { ddst_say("wr: DDMA_ARM failed: nothing armed"); return -1; }
+  /* the driver writes command 08h for RAM->ISA (compressed timing); the Dec 1
+     floppy driver wrote 00h in both directions: 00h here, as for reads */
+  memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
+  t0 = sbst_ms();
+  ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
+  dt = sbst_ms() - t0;
+  if (!ok || dt >= SBST_SLOW_MS) {
+    ddst_say("wr: config read before 83A8 %s after %.3f ms: stopping (armed but masked); power off at the wall for 30 s", ok ? "SLOW" : "refused", dt);
+    sbst_dead = 1; sbst_nowin = 1; return -1;
+  }
+  if (sbst_out(h, 0x83A8, 0x00)) goto finish;
+  if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &dst, sizeof(dst), &r)) { ddst_say("wr: DDMA_START failed"); goto finish; }
+  ddst_say("wr: %s (%u bytes RAM->ISA)", what, cnt);
+  if (fdc_send(h, base, cmd, ncmd, what)) goto stop_fdc;
+  n = fdc_result(h, base, res, 7, 2500.0);
+  ddst_say("wr: result (%d) %02X %02X %02X %02X %02X %02X %02X", n, res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
+  if (n == 7) goto finish;
+stop_fdc:
+  if (fdc_dead) goto finish;
+  ddst_say("wr: no full result: DOR 08 (reset, gate still on), MSR read, then the finish");
+  fdc_out(h, (uint16_t)(base + 2), 0x08);
+  fdc_in(h, (uint16_t)(base + 4), &m);
+  reset = 1;
+finish:
+  if (sbst_dead) { ddst_say("wr: NOT finishing (a slow or refused access): power off at the wall for 30 s"); return -1; }
+  if (sbst_finish(h, "wr") || sbst_dead) { ddst_say("wr: finish failed or slow: power off at the wall for 30 s"); return -1; }
+  if (fdc_dead) return -1;
+  *nres = n;
+  if (reset) return 2;
+  if (n == 7 && (res[0] & 0xC0) == 0 && res[1] == 0 && res[2] == 0) return 0;
+  return 1;
+}
+
+/* READ ID on the current cylinder, no DMA: prints C/H/R/N or the error */
+static int fdc_readid(HANDLE h, uint16_t base, unsigned head, const char *when) {
+  uint8_t c[2], r7[7];
+  int n;
+  c[0] = 0x4A; c[1] = (uint8_t)(head << 2);
+  if (fdc_send(h, base, c, 2, "READ ID")) return -1;
+  memset(r7, 0, sizeof(r7));
+  n = fdc_result(h, base, r7, 7, 1500.0);
+  if (n != 7) { ddst_say("READ ID %s: %d result bytes", when, n); return -1; }
+  ddst_say("READ ID %s: %02X %02X %02X  C=%02X H=%02X R=%02X N=%02X%s", when, r7[0], r7[1], r7[2], r7[3], r7[4], r7[5], r7[6],
+           (r7[0] & 0xC0) == 0 ? "  (ID found)" : (r7[1] & 0x01) ? "  (no ID address mark: nothing readable on this track)" : "  (error)");
+  return (r7[0] & 0xC0) == 0 ? 0 : 1;
+}
+static int cmd_fdc_write_test(HANDLE h, int ac, char **av) {
+  uint16_t base = 0x87F0;
+  unsigned step = 2, spt = 9, heads = 2, cyls = 40, gpl = 0x2A, fgpl = 0x50, cyl = 0xFFFFu, head = 0, have_cyl = 0, wipe = 0, seed = 0x5A;
+  unsigned boff = 0, i, s, diffs = 0, firstdiff = 0xFFFFFFFFu, nofmt = 0;
+  int force = 0, a, rc = 1, k, nres = 0;
+  uint8_t ccr = 0x01, m = 0, res[7], st3 = 0;
+  static uint8_t ids[18 * 4], pat[8192], back[8192];
+  char logpath[MAX_PATH] = "", geo[16] = "360k", msg[512];
+  IT8888_STATE ds;
+  IT8888_DMA_ALLOC_REQUEST aq;
+  IT8888_DMA_INFO di;
+  IT8888_DMA_WRITE *wbuf = NULL;
+  DWORD r;
+  for (a = 2; a < ac; ++a) {
+    if (!strncmp(av[a], "cyl=", 4)) { cyl = u32(av[a] + 4); have_cyl = 1; }
+    else if (!strncmp(av[a], "head=", 5)) head = u32(av[a] + 5);
+    else if (!strcmp(av[a], "wipe=yes")) wipe = 1;
+    else if (!strncmp(av[a], "format=", 7)) nofmt = u32(av[a] + 7) ? 0u : 1u;
+    else if (!strncmp(av[a], "geom=", 5)) strncpy(geo, av[a] + 5, sizeof(geo) - 1);
+    else if (!strncmp(av[a], "seed=", 5)) seed = u32(av[a] + 5) & 0xFFu;
+    else if (!strncmp(av[a], "base=", 5)) base = (uint16_t)u32(av[a] + 5);
+    else if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
+    else if (!strncmp(av[a], "force=", 6)) force = (int)u32(av[a] + 6);
+    else {
+      fprintf(stderr, "fdc-write-test cyl=C [head=0|1] wipe=yes [format=1|0] [geom=360k|360k-250|320k|320k-250|1200k] [seed=n] [log=path]\n"
+                      "  DESTROYS one track: formats cylinder C head H, writes a pattern to every sector over DMA (RAM->ISA),\n"
+                      "  reads the track back over DMA (ISA->RAM) and compares.  Use a scratch disk with the notch uncovered.\n"
+                      "  format=0: no FORMAT TRACK; WRITE DATA onto the sectors already on that track (tests the write alone)\n"
+                      "  READ ID runs before and after each step (no DMA) to show what is on the track\n");
+      return 2;
+    }
+  }
+  if (!strcmp(geo, "360k")) { ccr = 0x01; step = 2; spt = 9; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
+  else if (!strcmp(geo, "360k-250")) { ccr = 0x02; step = 2; spt = 9; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
+  else if (!strcmp(geo, "320k")) { ccr = 0x01; step = 2; spt = 8; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
+  else if (!strcmp(geo, "320k-250")) { ccr = 0x02; step = 2; spt = 8; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
+  else if (!strcmp(geo, "1200k")) { ccr = 0x00; step = 1; spt = 15; cyls = 80; gpl = 0x1B; fgpl = 0x54; }
+  else { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
+  if (!wipe || !have_cyl) { fprintf(stderr, "fdc-write-test: refusing: it erases a track. Give cyl=C and wipe=yes (and use a scratch disk).\n"); return 2; }
+  if (cyl >= cyls || head >= heads) { fprintf(stderr, "cyl must be 0-%u and head 0-1 for %s\n", cyls - 1, geo); return 2; }
+  if (!logpath[0]) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(logpath, sizeof(logpath), "fdc-write-test-%04u%02u%02u-%02u%02u%02u.log", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+  wbuf = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wbuf));
+  if (!wbuf) return 1;
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); free(wbuf); return 1; }
+  ddst_flush = 1; ddst_console = 1;
+  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  ddst_say("fdc-write-test: %s, cylinder %u head %u (physical cylinder %u), %u sectors, FDC at %04X, log %s", geo, cyl, head, cyl * step, spt, base, logpath);
+  {
+    int re = ddst_reinstalled(msg, sizeof(msg));
+    ddst_say("preflight: %s", msg);
+    (void)ddst_features(h);
+    if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first"); goto out; }
+  }
+  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); goto out; }
+  if (!(ds.ChannelAllowMask & 0x04u)) { ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X)", (unsigned)ds.ChannelAllowMask); goto out; }
+  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); goto out; }
+  memset(&aq, 0, sizeof(aq)); aq.Size = 16384; aq.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
+  if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &aq, sizeof(aq), &di, sizeof(di), &r)) { ddst_say("DMA_ALLOC failed"); goto out; }
+  if (di.LogicalAddress + di.Size > 0x01000000ULL) { ddst_say("buffer is not below 16 MB: stopping"); goto out; }
+  {
+    unsigned lo = (unsigned)(di.LogicalAddress & 0xFFFFu), need = spt * 512u;
+    if (lo + need > 0x10000u) boff = 0x10000u - lo;
+    if (boff + need > di.Size) { ddst_say("buffer: no %u bytes inside one 64 KB page: stopping", need); goto out; }
+  }
+  ddst_say("buffer: physical %06llX, transfers at offset %u", (unsigned long long)di.LogicalAddress, boff);
+
+  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
+  if (m == 0xFF) { ddst_say("nothing answers at %04X: run dev_fdc_readid.ps1 first this boot", base + 4); goto out; }
+  if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { ddst_say("FDC bring-up failed before any arm: nothing armed"); goto out; }
+  if (fdc_seek_to(h, base, head, cyl * step, 0)) { ddst_say("SEEK failed before any arm: nothing armed"); goto out_motor; }
+  {
+    uint8_t sds[2];
+    sds[0] = 0x04; sds[1] = (uint8_t)(head << 2);
+    if (fdc_send(h, base, sds, 2, "SENSE DRIVE STATUS") || fdc_result(h, base, &st3, 1, 500.0) != 1) { ddst_say("SENSE DRIVE STATUS failed"); goto out_motor; }
+    ddst_say("FDC: SENSE DRIVE STATUS -> ST3 %02X%s", st3, (st3 & 0x40) ? " (WRITE PROTECTED)" : "");
+    if (st3 & 0x40) { ddst_say("RESULT: the disk is write protected (notch covered): nothing was written. Uncover the notch on a SCRATCH disk."); rc = 3; goto out_motor; }
+  }
+
+  fdc_readid(h, base, head, "before");
+  if (nofmt) { ddst_say("format=0: no FORMAT TRACK, writing onto the existing sectors"); goto write_data; }
+  /* 1. FORMAT TRACK: the ID table goes out over DMA */
+  for (s = 0; s < spt; ++s) { ids[s * 4] = (uint8_t)cyl; ids[s * 4 + 1] = (uint8_t)head; ids[s * 4 + 2] = (uint8_t)(s + 1); ids[s * 4 + 3] = 2; }
+  {
+    uint8_t cmd[6];
+    cmd[0] = 0x4D; cmd[1] = (uint8_t)(head << 2); cmd[2] = 0x02; cmd[3] = (uint8_t)spt; cmd[4] = (uint8_t)fgpl; cmd[5] = 0xF6;
+    k = fdc_dma_out(h, base, wbuf, boff, ids, spt * 4u, cmd, 6, "FORMAT TRACK", res, &nres);
+    if (k < 0) goto out;
+    if (k != 0) {
+      ddst_say("RESULT: FORMAT TRACK failed (ST0 %02X ST1 %02X ST2 %02X)%s", res[0], res[1], res[2],
+               (res[1] & 0x02) ? ": write protected" : (res[1] & 0x10) ? ": overrun/underrun - the DMA did not keep up" : "");
+      rc = 3; goto out_motor;
+    }
+    ddst_say("FORMAT TRACK OK: %u sector IDs written for C%u H%u", spt, cyl, head);
+  }
+  for (i = 0; i < 3; ++i) fdc_readid(h, base, head, "after format");
+write_data:
+  /* 2. WRITE DATA, the whole track in one arm */
+  for (i = 0; i < spt * 512u; ++i) {
+    unsigned sct = i / 512u, o = i % 512u;
+    pat[i] = (uint8_t)((o < 4) ? (o == 0 ? cyl : o == 1 ? head : o == 2 ? sct + 1 : seed) : ((i * 7u + sct * 13u + seed) & 0xFFu) ^ (uint8_t)(o >> 8));
+  }
+  {
+    uint8_t cmd[9];
+    cmd[0] = 0x45; cmd[1] = (uint8_t)(head << 2); cmd[2] = (uint8_t)cyl; cmd[3] = (uint8_t)head; cmd[4] = 1;
+    cmd[5] = 0x02; cmd[6] = (uint8_t)spt; cmd[7] = (uint8_t)gpl; cmd[8] = 0xFF;
+    k = fdc_dma_out(h, base, wbuf, boff, pat, spt * 512u, cmd, 9, "WRITE DATA", res, &nres);
+    if (k < 0) goto out;
+    if (k != 0) {
+      ddst_say("RESULT: WRITE DATA failed at R %u (ST0 %02X ST1 %02X ST2 %02X)%s", res[5], res[0], res[1], res[2],
+               (res[1] & 0x10) ? ": underrun - the DMA did not keep up" : (res[1] & 0x02) ? ": write protected" : "");
+      rc = 3; goto out_motor;
+    }
+    ddst_say("WRITE DATA OK: %u bytes written to C%u H%u sectors 1-%u", spt * 512u, cyl, head, spt);
+  }
+  fdc_readid(h, base, head, "after write");
+  /* 3. read the track back (ISA->RAM, the fdc-image path) and compare */
+  ddst_console = 0;
+  k = fdc_dma_xfer(h, base, wbuf, boff, cyl, head, 1, spt, gpl, back, res, &nres);
+  ddst_console = 1;
+  if (k < 0) goto out;
+  if (k != 0) { ddst_say("RESULT: read-back failed (ST0 %02X ST1 %02X ST2 %02X at R %u)", res[0], res[1], res[2], res[5]); rc = 3; goto out_motor; }
+  for (i = 0; i < spt * 512u; ++i) if (back[i] != pat[i]) { if (firstdiff == 0xFFFFFFFFu) firstdiff = i; ++diffs; }
+  if (diffs) {
+    ddst_say("RESULT: read-back differs in %u of %u bytes (first at sector %u offset %u: wrote %02X read %02X)", diffs, spt * 512u,
+             firstdiff / 512u + 1, firstdiff % 512u, pat[firstdiff], back[firstdiff]);
+    rc = 3;
+  } else {
+    ddst_say("RESULT: OK - formatted, wrote %u bytes over DMA RAM->ISA, read them back over DMA ISA->RAM, all identical", spt * 512u);
+    rc = 0;
+  }
+out_motor:
+  if (!sbst_dead && !fdc_dead && !fdc_out(h, (uint16_t)(base + 2), 0x0C)) fdc_in(h, (uint16_t)(base + 4), &m);
+out:
+  ddst_console = 1;
+  free(wbuf);
+  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+  return rc;
+}
+
 static void usage(void) {
-  puts("it8888ctl commands:\n state (driver owner/armed record, no bus cycle) safety (driver rule 6 / slow checks: show or set, no bus cycle) info io-timing ddma-step-test sb-step-test pgus-check port-cfg-probe ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
+  puts("it8888ctl commands:\n fdc-read (one floppy sector over DDMA ch2) fdc-image (a whole floppy, sector by sector, into an image file) fdc-write-test (format + write + read back ONE scratch track) state (driver owner/armed record, no bus cycle) safety (driver rule 6 / slow checks: show or set, no bus cycle) info io-timing ddma-step-test sb-step-test pgus-check port-cfg-probe ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
        "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
        "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test gus-ddma-wav-stream\n irq-status "
        "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
@@ -13792,6 +14844,12 @@ int main(int ac, char **av) {
     rc = cmd_sb_step_test(h, ac, av);
   else if (IS("pgus-check"))
     rc = cmd_pgus_check(h, ac, av);
+  else if (IS("fdc-write-test"))
+    rc = cmd_fdc_write_test(h, ac, av);
+  else if (IS("fdc-image"))
+    rc = cmd_fdc_image(h, ac, av);
+  else if (IS("fdc-read"))
+    rc = cmd_fdc_read(h, ac, av);
   else if (IS("port-cfg-probe"))
     rc = cmd_port_cfg_probe(h, ac, av);
   else if (IS("io-timing"))
