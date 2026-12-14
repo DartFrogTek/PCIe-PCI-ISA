@@ -1,0 +1,79 @@
+diff --git a/src/dosbox.cpp b/src/dosbox.cpp
+index 622b80c..10b7be5 100644
+--- a/src/dosbox.cpp
++++ b/src/dosbox.cpp
+@@ -1420,6 +1420,8 @@ void DOSBOX_RealInit() {
+ 
+ const char *sbGetSectionName(const size_t ci);
+ 
++void ISA8888_AddConfigSection(void);
++
+ void DOSBOX_SetupConfigSections(void) {
+     Prop_int* Pint;
+     Prop_hex* Phex;
+@@ -5565,6 +5567,8 @@ void DOSBOX_SetupConfigSections(void) {
+     Pbool->Set_help("If set, allocate a memory block per device driver. If not set, then where possible, the device driver chain is packed together within the DOS kernel without any MCB blocks to cover them, which is normal MS-DOS behavior");
+     Pbool->SetBasic(false);
+ 
++    ISA8888_AddConfigSection();
++
+     control->AddSection_line("autoexec",&Null_Init);
+ 
+     control->AddSection_line("devices",&Null_Init);
+diff --git a/src/gui/sdlmain.cpp b/src/gui/sdlmain.cpp
+index 4c30840..70fa9ce 100644
+--- a/src/gui/sdlmain.cpp
++++ b/src/gui/sdlmain.cpp
+@@ -7954,6 +7954,7 @@ void PRINTER_Init();
+ #endif
+ void PARALLEL_Init();
+ void DONGLE_Init();
++void ISA8888_Init();
+ void DOS_Init();
+ void XMS_Init();
+ #if !defined(OSFREE)
+@@ -9903,6 +9904,7 @@ int main(int argc, char* argv[]) SDL_MAIN_NOEXCEPT {
+         INT10_Init();
+         SERIAL_Init();
+         DONGLE_Init();
++        ISA8888_Init();
+ #if C_PRINTER
+         PRINTER_Init();
+ #endif
+diff --git a/src/hardware/Makefile.am b/src/hardware/Makefile.am
+index 159f1ef..ad53b1a 100644
+--- a/src/hardware/Makefile.am
++++ b/src/hardware/Makefile.am
+@@ -7,7 +7,7 @@ EXTRA_DIST = opl.cpp opl.h adlib.h dbopl.h hardopl.h pci_devices.h voodoo_types.
+ 
+ noinst_LIBRARIES = libhardware.a
+ 
+-libhardware_a_SOURCES = adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
++libhardware_a_SOURCES = isa8888.cpp isa8888_bridge.c isa8888_backend_win32.c isa8888_backend_sim.c adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
+ 			memory.cpp mixer.cpp pcspeaker.cpp pci_bus.cpp pic.cpp sblaster.cpp tandy_sound.cpp timer.cpp \
+ 			vga.cpp vga_attr.cpp vga_crtc.cpp vga_dac.cpp vga_draw.cpp vga_gfx.cpp vga_other.cpp \
+ 			vga_memory.cpp vga_misc.cpp vga_seq.cpp vga_xga.cpp vga_s3.cpp vga_s3d.cpp vga_tseng.cpp vga_paradise.cpp \
+diff --git a/vs/dosbox-x.vcxproj b/vs/dosbox-x.vcxproj
+index cc9f9bb..26233fa 100644
+--- a/vs/dosbox-x.vcxproj
++++ b/vs/dosbox-x.vcxproj
+@@ -1526,6 +1526,19 @@ for /d %%i in ("$(SolutionDir)\..\contrib\translations\*") do copy "%%i\*.lng" "
+     <ClCompile Include="..\src\hardware\pas.cpp" />
+     <ClCompile Include="..\src\hardware\dma.cpp" />
+     <ClCompile Include="..\src\hardware\dongle.cpp" />
++    <ClCompile Include="..\src\hardware\isa8888.cpp" />
++    <ClCompile Include="..\src\hardware\isa8888_bridge.c">
++      <CompileAs>CompileAsC</CompileAs>
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="..\src\hardware\isa8888_backend_win32.c">
++      <CompileAs>CompileAsC</CompileAs>
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="..\src\hardware\isa8888_backend_sim.c">
++      <CompileAs>CompileAsC</CompileAs>
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
+     <ClCompile Include="..\src\hardware\esfmu\esfm.c" />
+     <ClCompile Include="..\src\hardware\esfmu\esfm_registers.c" />
+     <ClCompile Include="..\src\hardware\floppy.cpp" />
