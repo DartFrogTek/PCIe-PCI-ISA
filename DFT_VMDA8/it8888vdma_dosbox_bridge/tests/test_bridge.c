@@ -3773,6 +3773,228 @@ static void test_sb_read_after_write(void) {
   sb_done(s, br, "read after write during the ring");
 }
 
+/* ------------------------------------------------------------- NE2000 */
+
+/* A small DP8390 behind the alias window: CR with pages, ISR (write 1 to
+   clear), IMR, remote DMA over 32 KB with RSAR/RBCR, data port in word
+   mode, reset port.  Separate from `sim`: the NE2000 has no DMA. */
+typedef struct ne_sim {
+  uint64_t now;
+  uint8_t cr, isr, imr, dcr, rsar0, rsar1, rbcr0, rbcr1;
+  uint8_t mem[0x8000];
+  uint16_t rptr, rcnt;
+  unsigned byte_data, word_data, writes, reads, resets;
+  int last_was_write;
+  uint16_t last_port;
+  uint8_t last_wval;
+  unsigned raised, lowered;
+  int line;
+} ne_sim;
+
+static uint16_t ne_off(uint16_t port) { return (uint16_t)(port - (ALIAS + 0x300)); }
+static void ne_rd_word(ne_sim *n, uint16_t *v) {
+  *v = (uint16_t)(n->mem[n->rptr & 0x7FFF] | (n->mem[(n->rptr + 1) & 0x7FFF] << 8));
+  n->rptr = (uint16_t)(n->rptr + 2);
+  n->rcnt = (uint16_t)(n->rcnt > 2 ? n->rcnt - 2 : 0);
+  if (!n->rcnt) n->isr |= 0x40;
+}
+static int ne_b_read(void *c, uint16_t port, uint8_t *v) {
+  ne_sim *n = (ne_sim *)c;
+  uint16_t o = ne_off(port);
+  int page = n->cr >> 6;
+  n->reads++; n->last_was_write = 0; n->last_port = port;
+  if (o >= 0x18) { n->resets++; n->cr = 0x21; n->isr |= 0x80; n->imr = 0; *v = 0; return 0; }
+  if (o >= 0x10) { uint16_t w; n->byte_data++; ne_rd_word(n, &w); *v = (uint8_t)w; return 0; }
+  if (o == 0) *v = n->cr;
+  else if (page == 0 && o == 7) *v = n->isr;
+  else *v = 0x5A;
+  return 0;
+}
+static int ne_b_write(void *c, uint16_t port, uint8_t v) {
+  ne_sim *n = (ne_sim *)c;
+  uint16_t o = ne_off(port);
+  int page = n->cr >> 6;
+  n->writes++; n->last_was_write = 1; n->last_port = port; n->last_wval = v;
+  if (o >= 0x18) { n->resets++; n->cr = 0x21; n->isr |= 0x80; n->imr = 0; return 0; }
+  if (o >= 0x10) { n->byte_data++; return 0; }
+  if (o == 0) {
+    n->cr = v;
+    if ((v & 0x38) == 0x08 || (v & 0x38) == 0x10) {   /* remote read / write */
+      n->rptr = (uint16_t)(n->rsar0 | (n->rsar1 << 8));
+      n->rcnt = (uint16_t)(n->rbcr0 | (n->rbcr1 << 8));
+    }
+    return 0;
+  }
+  if (page != 0) return 0;
+  switch (o) {
+  case 7: n->isr &= (uint8_t)~v; break;
+  case 8: n->rsar0 = v; break;
+  case 9: n->rsar1 = v; break;
+  case 0xA: n->rbcr0 = v; break;
+  case 0xB: n->rbcr1 = v; break;
+  case 0xE: n->dcr = v; break;
+  case 0xF: n->imr = v; break;
+  }
+  return 0;
+}
+static int ne_b_read16(void *c, uint16_t port, uint16_t *v) {
+  ne_sim *n = (ne_sim *)c;
+  n->reads++; n->last_was_write = 0; n->last_port = port;
+  if (ne_off(port) < 0x10 || ne_off(port) >= 0x18) { *v = 0xFFFF; return 0; }
+  n->word_data++;
+  ne_rd_word(n, v);
+  return 0;
+}
+static int ne_b_write16(void *c, uint16_t port, uint16_t v) {
+  ne_sim *n = (ne_sim *)c;
+  n->writes++; n->last_was_write = 1; n->last_port = port;
+  if (ne_off(port) < 0x10 || ne_off(port) >= 0x18) return 0;
+  n->word_data++;
+  n->mem[n->rptr & 0x7FFF] = (uint8_t)v;
+  n->mem[(n->rptr + 1) & 0x7FFF] = (uint8_t)(v >> 8);
+  n->rptr = (uint16_t)(n->rptr + 2);
+  n->rcnt = (uint16_t)(n->rcnt > 2 ? n->rcnt - 2 : 0);
+  if (!n->rcnt) n->isr |= 0x40;
+  return 0;
+}
+static uint64_t ne_b_now(void *c) { return ((ne_sim *)c)->now += 5; }
+static void ne_b_sleep(void *c, uint32_t ms) { ((ne_sim *)c)->now += (uint64_t)ms * 1000u; }
+static void ne_h_raise(void *c, unsigned irq) { ne_sim *n = (ne_sim *)c; (void)irq; n->raised++; n->line = 1; }
+static void ne_h_lower(void *c, unsigned irq) { ne_sim *n = (ne_sim *)c; (void)irq; n->lowered++; n->line = 0; }
+static void ne_h_log(void *c, int level, const char *m) { (void)c; if (level <= ISA8888_LOG_WARN) printf("    [log] %s\n", m); }
+
+static isa8888_bridge *ne_make(ne_sim *n, int with16) {
+  isa8888_config cfg;
+  isa8888_backend be;
+  isa8888_host host;
+  memset(n, 0, sizeof(*n));
+  n->now = 1000000;
+  n->cr = 0x21;
+  isa8888_config_defaults(&cfg, ISA8888_CARD_NE2K);
+  if (isa8888_config_parse_ports(&cfg, "300-31f", ALIAS) != 0)
+    return NULL;
+  memset(&be, 0, sizeof(be));
+  be.ctx = n;
+  be.port_read = ne_b_read;
+  be.port_write = ne_b_write;
+  if (with16) {
+    be.port_read16 = ne_b_read16;
+    be.port_write16 = ne_b_write16;
+  }
+  be.now_us = ne_b_now;
+  be.sleep_ms = ne_b_sleep;
+  memset(&host, 0, sizeof(host));
+  host.ctx = n;
+  host.raise_irq = ne_h_raise;
+  host.lower_irq = ne_h_lower;
+  host.log = ne_h_log;
+  return isa8888_create(&cfg, &be, &host);
+}
+
+static void ne_remote(isa8888_bridge *br, uint16_t addr, uint16_t count, uint8_t cmd) {
+  isa8888_io_write(br, 0x300, 0x22);
+  isa8888_io_write(br, 0x308, (uint8_t)addr);
+  isa8888_io_write(br, 0x309, (uint8_t)(addr >> 8));
+  isa8888_io_write(br, 0x30A, (uint8_t)count);
+  isa8888_io_write(br, 0x30B, (uint8_t)(count >> 8));
+  isa8888_io_write(br, 0x300, cmd);
+}
+
+static void test_ne2k(void) {
+  ne_sim *n = (ne_sim *)malloc(sizeof(ne_sim));
+  isa8888_bridge *br = ne_make(n, 1);
+  isa8888_stats st;
+  uint16_t w0, w1;
+  unsigned r0;
+  printf("ne2000\n");
+  CHECK(br != NULL, "create");
+  if (!br) { free(n); return; }
+  CHECK(isa8888_owns_port(br, 0x300) && isa8888_owns_port(br, 0x31F) && !isa8888_owns_port(br, 0x320), "owns 300-31F");
+
+  /* reset, as ne.c does: read the reset port, write it back */
+  (void)isa8888_io_read(br, 0x31F);
+  isa8888_io_write(br, 0x31F, 0);
+  CHECK(n->resets == 2, "reset port reaches the card (%u)", n->resets);
+
+  /* word-mode remote write then read: one 16-bit cycle per word */
+  isa8888_io_write(br, 0x30E, 0x49);
+  ne_remote(br, 0x4000, 4, 0x12);
+  isa8888_io_write16(br, 0x310, 0xBEEF);
+  isa8888_io_write16(br, 0x310, 0x1234);
+  ne_remote(br, 0x4000, 4, 0x0A);
+  w0 = isa8888_io_read16(br, 0x310);
+  w1 = isa8888_io_read16(br, 0x310);
+  CHECK(w0 == 0xBEEF && w1 == 0x1234, "data port words round trip (%04X %04X)", w0, w1);
+  CHECK(n->word_data == 4 && n->byte_data == 0, "data port: %u word cycles, %u byte cycles (want 4, 0)", n->word_data, n->byte_data);
+  /* a word access to a register is two byte accesses */
+  r0 = n->reads;
+  (void)isa8888_io_read16(br, 0x300);
+  CHECK(n->reads == r0 + 2, "word read of CR/01h is two byte reads");
+
+  /* IRQ from ISR & IMR, polled each tick on page 0 */
+  isa8888_io_write(br, 0x307, 0xFF);   /* ack everything */
+  isa8888_io_write(br, 0x30F, 0x01);   /* IMR: PRX */
+  CHECK(n->raised == 0, "nothing pending yet");
+  n->isr |= 0x01;                       /* a frame arrived */
+  isa8888_tick(br);
+  CHECK(n->raised == 1 && n->line, "PRX raises the guest IRQ on the next tick");
+  isa8888_tick(br);
+  CHECK(n->raised == 1, "not raised twice for one ISR");
+  n->isr |= 0x40;                       /* RDC: masked */
+  isa8888_io_write(br, 0x307, 0x01);   /* guest acks PRX */
+  CHECK(!n->line && n->lowered == 1, "ack of the only enabled cause lowers the line");
+  isa8888_tick(br);
+  CHECK(n->raised == 1, "a masked cause (RDC) does not raise");
+
+  /* the guest masks inside its handler, then unmasks with a cause pending */
+  n->isr |= 0x01;
+  isa8888_tick(br);
+  CHECK(n->raised == 2, "second frame raises again");
+  isa8888_io_write(br, 0x30F, 0x00);
+  CHECK(!n->line, "IMR 00h lowers the line");
+  isa8888_io_write(br, 0x30F, 0x01);
+  CHECK(n->line && n->raised == 3, "IMR back with PRX pending: a new edge");
+  isa8888_io_write(br, 0x307, 0x01);
+  CHECK(!n->line, "ack lowers");
+
+  /* page 1: the bridge must not read offset 07h (CURR there) */
+  isa8888_io_write(br, 0x300, 0x62);
+  n->isr |= 0x01;
+  r0 = n->reads;
+  isa8888_tick(br);
+  CHECK(n->reads == r0 && n->raised == 3, "no poll and no IRQ while the guest is on page 1");
+  isa8888_io_write(br, 0x300, 0x22);
+  isa8888_tick(br);
+  CHECK(n->raised == 4, "back on page 0: the pending frame raises");
+  /* the guest's own ISR read updates the line too */
+  n->isr = 0;
+  (void)isa8888_io_read(br, 0x307);
+  CHECK(!n->line, "guest ISR read of 00h lowers the line");
+
+  /* reset clears the IMR shadow */
+  isa8888_io_write(br, 0x31F, 0);
+  n->isr |= 0x01;
+  isa8888_tick(br);
+  CHECK(n->raised == 4, "after a reset IMR is 0: no IRQ");
+
+  isa8888_get_stats(br, &st);
+  CHECK(st.ne_word_reads == 2 && st.ne_word_writes == 2, "word stats %llu/%llu",
+        (unsigned long long)st.ne_word_reads, (unsigned long long)st.ne_word_writes);
+  CHECK(st.ne_poll_skips == 1, "one poll skipped on page 1 (%u)", (unsigned)st.ne_poll_skips);
+  isa8888_destroy(br);
+  CHECK(!n->last_was_write && n->last_port == ALIAS + 0x307 && n->cr == 0x21,
+        "exit stops the NIC (CR 21h) and ends on a read of ISR");
+
+  /* no backend 16-bit: the data port falls back to two byte cycles */
+  br = ne_make(n, 0);
+  isa8888_io_write(br, 0x30E, 0x49);
+  ne_remote(br, 0x4000, 4, 0x0A);
+  (void)isa8888_io_read16(br, 0x310);
+  CHECK(n->byte_data == 2 && n->word_data == 0, "no port_read16: two byte cycles (%u)", n->byte_data);
+  isa8888_destroy(br);
+  free(n);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "steer")) {
     g_steer_all = 1;
@@ -3814,6 +4036,7 @@ int main(int argc, char **argv) {
   test_sb_apogee();
   test_sb_sc_loop();
   test_refuse_channel();
+  test_ne2k();
   printf("\nSB card writes during DMA over all tests: %u by the bridge on its own, %u by the guest\n", g_bw_dma, g_gw_dma);
   CHECK(g_bw_dma == 0, "no bridge-originated card write while the SB is in DMA (%u seen)", g_bw_dma);
   printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);

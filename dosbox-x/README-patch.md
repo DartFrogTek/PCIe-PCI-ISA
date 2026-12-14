@@ -17,7 +17,13 @@ The DOSBox-X used for the card runs is a local clone of the official project, wi
   - `src/gui/sdlmain.cpp`: declares and calls `ISA8888_Init()`.
   - `src/hardware/Makefile.am`: adds the four bridge sources to `libhardware_a_SOURCES`.
   - `vs/dosbox-x.vcxproj`: adds `isa8888.cpp` and the three `.c` files (compiled as C, no precompiled header) and their headers.
+- **`dosbox-x-isa8888-full.patch`** (2026-12-14, NE2000 work): one patch with everything. It holds the same 4 hook changes as the readable patch, plus the 8 bridge files as new files in `src/hardware/`, which adds card = ne2k. Checks done:
+  - `git apply --check --ignore-whitespace` on a clean checkout of the upstream commit: OK.
+  - `git apply --check -R` against the working clone: OK.
+  - With it, nothing needs copying by hand. Apply it, then build.
 - **`isa8888-test/`:** the test folder used by the run scripts (configs, games, logs). It is not part of the patch.
+  - `isa8888-test/ne2k.conf` is the NE2000 config used by `dev_ne2k.ps1`. It also turns off the DOS idle API (`[dos] dos idle api = false`). With that idle on, mTCP PING hung after its first reply.
+  - `isa8888-test/net/MTCP.CFG` is the mTCP starting config. DHCP adds the lease to it. The `net` folder also needs `NE2000.COM` (Crynwr `pktd11.zip`) and the mTCP programs (`mTCP_2026-10-10.zip`). Those are third-party binaries, so they are not kept here.
 
 ## Bridge files to copy into `src\hardware`
 
@@ -46,6 +52,8 @@ cd dosbox-x
 git checkout 05b0cfa68f9a95aacc0d462e96e3911cd597c98d
 git apply --ignore-whitespace ..\PCIe-PCI-ISA\dosbox-x\dosbox-x-hooks-readable.patch
 ```
+
+Or apply everything in one step (hooks and bridge files) with `git apply --ignore-whitespace ..\PCIe-PCI-ISA\dosbox-x\dosbox-x-isa8888-full.patch`, and skip the copy step below. The full patch is a snapshot from 2026-12-14 12:4x: if the bridge files in this repo are newer, copy them over afterwards.
 
 Then copy the 8 files in the table into `src\hardware\`. Then build from a Developer Command Prompt (or after `vcvars64.bat`):
 

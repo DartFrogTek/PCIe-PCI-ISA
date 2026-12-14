@@ -8,6 +8,10 @@ extern "C" {
 /* Open \\.\IT8888VDMA and fill `be`.  Returns 0 on success; on failure `err`
    (if not NULL) receives a short reason.  Not available off Windows (-1). */
 int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen);
+/* As isa8888_win32_open, but no IT8888 config cycle ever (no GET_INFO, no
+   DDMA, isa8888_win32_cfg_read refused): card = ne2k, where a config cycle
+   after NE2000 port I/O froze the PC twice (2026-12-14). */
+int isa8888_win32_open_no_config(isa8888_backend *be, char *err, size_t errlen);
 void isa8888_win32_close(isa8888_backend *be);
 /* Times the watchdog had to finish a transfer the emulator left armed. */
 uint32_t isa8888_win32_watchdog_count(const isa8888_backend *be);

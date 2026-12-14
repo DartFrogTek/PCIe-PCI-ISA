@@ -26,7 +26,8 @@
 #include "mem.h"
 #include "paging.h"
 #include "pic.h"
-#include "pic.h"
+#include "regs.h"
+#include "callback.h"
 #include "dma.h"
 #include "timer.h"
 #include "setup.h"
@@ -51,6 +52,7 @@ static struct {
     bool dead_reported = false;
     FILE *trace = NULL;
     double trace_t0 = 0.0;
+    bool trace_io = false;    /* "trace io": every guest access and tick to the trace, on disk before the access */
     IO_ReadHandleObject rd[ISA8888_MAX_RANGES];
     IO_WriteHandleObject wr[ISA8888_MAX_RANGES];
     /* sim position metric (sim_oracle) */
@@ -66,8 +68,16 @@ static struct {
 
 /* ---- emulator side of the bridge ---- */
 
-static void host_raise_irq(void *, unsigned irq) { PIC_ActivateIRQ(irq); }
-static void host_lower_irq(void *, unsigned irq) { PIC_DeActivateIRQ(irq); }
+static void trace_line(const char *msg, bool commit);
+static bool trace_io_on(void);
+static void host_raise_irq(void *, unsigned irq) {
+    if (trace_io_on()) { char m[40]; sprintf(m, "IRQ %u raised", irq); trace_line(m, false); }
+    PIC_ActivateIRQ(irq);
+}
+static void host_lower_irq(void *, unsigned irq) {
+    if (trace_io_on()) { char m[40]; sprintf(m, "IRQ %u lowered", irq); trace_line(m, false); }
+    PIC_DeActivateIRQ(irq);
+}
 
 static int host_dma_get(void *, unsigned ch, isa8888_dma_state *st) {
     DmaChannel *c = GetDMAChannel((uint8_t)ch);
@@ -271,12 +281,29 @@ static void host_log(void *, int level, const char *msg) {
 
 /* ---- DOSBox-X callbacks ---- */
 
-static Bitu isa8888_port_read(Bitu port, Bitu /*iolen*/) {
-    return isa.br ? isa8888_io_read(isa.br, (uint16_t)port) : 0xFF;
+static bool trace_io_on(void) { return isa.trace_io && isa.trace != NULL; }
+
+/* trace io = true (2026-12-14, the first NE2000 run froze the PC with no
+   log): each guest access is written and committed to the trace file before
+   it reaches the card, so after a freeze the last line is the access that
+   hung.  Each line costs a few ms of disk commit: diagnosis only. */
+static Bitu isa8888_port_read(Bitu port, Bitu iolen) {
+    if (!isa.br) return iolen == 2 ? 0xFFFF : 0xFF;
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "IO in  %03X w%u ...", (unsigned)port, (unsigned)iolen); trace_line(m, false); }
+    /* Word handlers are installed for card = ne2k only (the 16-bit data port). */
+    const Bitu v = iolen == 2 ? (Bitu)isa8888_io_read16(isa.br, (uint16_t)port) : (Bitu)isa8888_io_read(isa.br, (uint16_t)port);
+    if (isa.trace_io) { sprintf(m, "IO in  %03X = %0*X", (unsigned)port, iolen == 2 ? 4 : 2, (unsigned)v); trace_line(m, false); }
+    return v;
 }
 
-static void isa8888_port_write(Bitu port, Bitu val, Bitu /*iolen*/) {
-    if (isa.br) isa8888_io_write(isa.br, (uint16_t)port, (uint8_t)val);
+static void isa8888_port_write(Bitu port, Bitu val, Bitu iolen) {
+    if (!isa.br) return;
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "IO out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
+    if (iolen == 2) isa8888_io_write16(isa.br, (uint16_t)port, (uint16_t)val);
+    else isa8888_io_write(isa.br, (uint16_t)port, (uint8_t)val);
+
 }
 
 static void isa8888_dma_callback(DmaChannel *chan, DMAEvent event) {
@@ -350,6 +377,27 @@ static void isa8888_tick_handler(void) {
             isa.stall_last = wall_ms();
         }
     }
+    if (isa.trace_io) {
+        /* every 100 ms: where the guest is, and whether the BIOS clock runs */
+        static unsigned n = 0;
+        if (++n % 100u == 0u) {
+            char m[400];
+            const unsigned gcs = (unsigned)SegValue(cs), gip = (unsigned)(reg_eip & 0xFFFFu);
+            const PhysPt sp = ((PhysPt)SegValue(ss) << 4) + (reg_esp & 0xFFFFu);
+            const char *cb = "";
+            if (gcs == CB_SEG && gip >= CB_SOFFSET) {
+                const char *d = CALLBACK_GetDescription((gip - CB_SOFFSET) / CB_SIZE);
+                if (d) cb = d;
+            }
+            sprintf(m, "guest at %04X:%04X [%s] IF=%u AX=%04X BX=%04X CX=%04X DX=%04X SS:SP=%04X:%04X stack %04X %04X %04X %04X %04X %04X %04X %04X, BIOS ticks %u, PIC mask %02X/%02X",
+                    gcs, gip, cb, GETFLAG(IF) ? 1u : 0u, (unsigned)reg_ax, (unsigned)reg_bx, (unsigned)reg_cx, (unsigned)reg_dx,
+                    (unsigned)SegValue(ss), (unsigned)(reg_esp & 0xFFFFu),
+                    mem_readw(sp), mem_readw(sp + 2), mem_readw(sp + 4), mem_readw(sp + 6),
+                    mem_readw(sp + 8), mem_readw(sp + 10), mem_readw(sp + 12), mem_readw(sp + 14),
+                    (unsigned)mem_readd(0x46C), (unsigned)IO_ReadB(0x21), (unsigned)IO_ReadB(0xA1));
+            trace_line(m, false);
+        }
+    }
     isa8888_tick(isa.br);
     if (!isa.dead_reported && isa8888_is_dead(isa.br)) {
         isa.dead_reported = true;
@@ -390,6 +438,10 @@ static void isa8888_close_bridge(void) {
                 (unsigned)st.ddma_arms, (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts,
                 (unsigned)st.ddma_fallbacks, (unsigned)st.gus_skips,
                 (unsigned)st.irqs_raised, isa.sim ? 0u : (unsigned)isa8888_win32_watchdog_count(&isa.be));
+        if (isa.cfg.card == ISA8888_CARD_NE2K)
+            LOG_MSG("ISA8888: NE2000: %llu 16-bit data port reads, %llu writes; %u ISR polls by the bridge (%u skipped: guest on page 1-3), %u resets; slowest port access %u us",
+                    (unsigned long long)st.ne_word_reads, (unsigned long long)st.ne_word_writes,
+                    (unsigned)st.ne_isr_polls, (unsigned)st.ne_poll_skips, (unsigned)st.ne_resets, (unsigned)st.io_us_max);
         if (st.watch_samples)
             LOG_MSG("ISA8888: GUS voice watch: %u positions read, %u found a voice over 1 KB past its end",
                     (unsigned)st.watch_samples, (unsigned)st.watch_escapes);
@@ -585,6 +637,7 @@ static void isa8888_start(Section *sec) {
     int kind = ISA8888_CARD_GENERIC;
     if (card == "gus") kind = ISA8888_CARD_GUS;
     else if (card == "sb") kind = ISA8888_CARD_SB;
+    else if (card == "ne2k") kind = ISA8888_CARD_NE2K;
     else if (card != "generic") LOG_MSG("ISA8888: unknown card '%s', using generic", card.c_str());
 
     isa8888_config_defaults(&isa.cfg, kind);
@@ -592,6 +645,7 @@ static void isa8888_start(Section *sec) {
     if (base != 0) isa.cfg.base = (uint16_t)base;
     isa.cfg.irq = section->Get_int("irq");
     isa.cfg.dma = section->Get_int("dma");
+    if (kind == ISA8888_CARD_NE2K) isa.cfg.dma = -1; /* PIO only */
     isa.cfg.ddma_rate = (uint32_t)section->Get_int("ddma rate");
     {
         const int poll = section->Get_int("status poll ms");
@@ -646,8 +700,11 @@ static void isa8888_start(Section *sec) {
             isa.trace_t0 = wall_ms();
             if (isa.trace == NULL)
                 LOG_MSG("ISA8888: cannot open trace file '%s'", tf.c_str());
-            else
+            else {
                 trace_line("bridge starting (first column: real ms since start)");
+                isa.trace_io = section->Get_bool("trace io");
+                if (isa.trace_io) trace_line("trace io: every guest access, IRQ change, and guest CS:IP every 100 ms");
+            }
         }
     }
 
@@ -661,6 +718,9 @@ static void isa8888_start(Section *sec) {
                PicoGUS SB build's OPL at base+0..3, inside the proven SB
                window).  Never 388 + 8000: the IT8888's DDMA registers. */
             sprintf(tmp, "%x-%x", isa.cfg.base, isa.cfg.base + 0xF);
+        else if (kind == ISA8888_CARD_NE2K)
+            /* registers 00-0F, data port 10-17, reset port 18-1F */
+            sprintf(tmp, "%x-%x", isa.cfg.base, isa.cfg.base + 0x1F);
         else
             tmp[0] = 0;
         ports = tmp;
@@ -701,8 +761,9 @@ static void isa8888_start(Section *sec) {
     LOG_MSG("ISA8888: this is the simulator-only build (no driver code): only backend=sim works. Bridge not started.");
     return;
 #endif
-    trace_line("opening the it8888vdma driver");
-    if (isa8888_win32_open(&isa.be, err, sizeof(err)) != 0) {
+    trace_line(kind == ISA8888_CARD_NE2K ? "opening the it8888vdma driver (NE2000: no config cycles)" : "opening the it8888vdma driver");
+    if ((kind == ISA8888_CARD_NE2K ? isa8888_win32_open_no_config(&isa.be, err, sizeof(err))
+                                   : isa8888_win32_open(&isa.be, err, sizeof(err))) != 0) {
         LOG_MSG("ISA8888: %s. Bridge not started.", err);
         return;
     }
@@ -770,6 +831,24 @@ static void isa8888_start(Section *sec) {
         }
     }
 
+    /* NE2000 (2026-12-14): no IT8888 config cycle at all, not even a read of
+       cfg64: the first config cycle after NE2000 port I/O froze the whole PC
+       twice (GET_INFO at this open, after the PROM/ARP tests).  The window
+       (cfg64 = E5008300) is checked by dev_ne2k.ps1 through the boot marker
+       dev_ne2k_prom.ps1 writes.  Ports: one 32-port range at the card base. */
+    if (kind == ISA8888_CARD_NE2K && !isa.sim) {
+        if (isa.cfg.n_ranges != 1 ||
+            (unsigned)(isa.cfg.ranges[0].guest_last - isa.cfg.ranges[0].guest_first) != 0x1Fu ||
+            isa.cfg.ranges[0].guest_first != (uint16_t)isa.cfg.base) {
+            LOG_MSG("ISA8888: NE2000: the ports must be one 32-port range at the card base (leave 'ports' empty). Bridge not started.");
+            isa8888_win32_close(&isa.be);
+            isa.backend_open = false;
+            if (isa.trace) { trace_line("NE2000: port range refused, bridge not started"); trace_line("bridge stopped"); fclose(isa.trace); isa.trace = NULL; }
+            return;
+        }
+        trace_line("NE2000: driver open, no config cycle (window checked by the launcher's boot marker)");
+    }
+
     isa8888_host host;
     memset(&host, 0, sizeof(host));
     host.raise_irq = host_raise_irq;
@@ -787,13 +866,16 @@ static void isa8888_start(Section *sec) {
         return;
     }
 
-    /* Byte handlers only: DOSBox-X splits word I/O into two byte accesses,
-       low port first, which is what the cards expect. */
+    /* Byte handlers: DOSBox-X splits word I/O into two byte accesses, low
+       port first, which is what the 8-bit cards expect.  NE2000: byte and
+       word handlers, so the data port gets real 16-bit cycles (rep insw);
+       the bridge splits a word access to any other port itself. */
+    const Bitu iomask = kind == ISA8888_CARD_NE2K ? (IO_MB | IO_MW) : IO_MB;
     for (int i = 0; i < isa.cfg.n_ranges; i++) {
         const isa8888_port_range &r = isa.cfg.ranges[i];
         const Bitu count = (Bitu)(r.guest_last - r.guest_first) + 1u;
-        isa.rd[i].Install(r.guest_first, isa8888_port_read, IO_MB, count);
-        isa.wr[i].Install(r.guest_first, isa8888_port_write, IO_MB, count);
+        isa.rd[i].Install(r.guest_first, isa8888_port_read, iomask, count);
+        isa.wr[i].Install(r.guest_first, isa8888_port_write, iomask, count);
         LOG_MSG("ISA8888: guest ports %03X-%03X -> real %04X-%04X",
                 r.guest_first, r.guest_last, r.host_first, (unsigned)(r.host_first + count - 1));
     }
@@ -805,11 +887,12 @@ static void isa8888_start(Section *sec) {
     isa8888_hook_dma();
     TIMER_AddTickHandler(isa8888_tick_handler);
     isa.tick_added = true;
-    isa.irq_poll_us = kind == ISA8888_CARD_GUS ? section->Get_int("gus irq poll us") : 0;
+    isa.irq_poll_us = kind == ISA8888_CARD_GUS ? section->Get_int("gus irq poll us") :
+                      kind == ISA8888_CARD_NE2K ? section->Get_int("ne2k irq poll us") : 0;
     if (isa.irq_poll_us > 0) {
         if (isa.irq_poll_us < 50) isa.irq_poll_us = 50;
         PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
-        LOG_MSG("ISA8888: GUS IRQ status also polled every %d us", isa.irq_poll_us);
+        LOG_MSG("ISA8888: %s IRQ status also polled every %d us", kind == ISA8888_CARD_NE2K ? "NE2000" : "GUS", isa.irq_poll_us);
     }
     LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
             kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ?
@@ -847,16 +930,18 @@ void ISA8888_AddConfigSection(void) {
                     "Needs Windows and the it8888vdma driver. Turn off the emulated device that\n"
                     "uses the same ports (sbtype=none, gus=false, oplmode=none).");
 
-    const char *cards[] = { "generic", "gus", "sb", 0 };
+    const char *cards[] = { "generic", "gus", "sb", "ne2k", 0 };
     Pstring = secprop->Add_string("card", Property::Changeable::OnlyAtStart, "generic");
     Pstring->Set_values(cards);
     Pstring->Set_help("What the card is:\n"
                       "  generic  port I/O only (AdLib/OPL, MPU-401 output, card setup tools)\n"
                       "  gus      Gravis Ultrasound / PicoGUS in GUS mode: ports, IRQ, DMA sample upload\n"
-                      "  sb       Sound Blaster / PicoGUS in SB mode: ports, IRQ, 8-bit DMA playback");
+                      "  sb       Sound Blaster / PicoGUS in SB mode: ports, IRQ, 8-bit DMA playback\n"
+                      "  ne2k     NE2000 Ethernet card: ports (16-bit data port), IRQ from the polled ISR;\n"
+                      "           set [ne2000] ne2000=false, base=300, irq=3 (the packet driver's IRQ)");
 
     Phex = secprop->Add_hex("base", Property::Changeable::OnlyAtStart, 0);
-    Phex->Set_help("Base port the guest uses for the card (0 = 240 for gus, 220 for sb).");
+    Phex->Set_help("Base port the guest uses for the card (0 = 240 for gus, 220 for sb, 300 for ne2k).");
 
     Pint = secprop->Add_int("irq", Property::Changeable::OnlyAtStart, 5);
     Pint->Set_help("IRQ raised in the guest for the card (-1 = none).");
@@ -1048,6 +1133,10 @@ void ISA8888_AddConfigSection(void) {
     Pbool = secprop->Add_bool("gus raw kick", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("GUS: send the game's DMA start value unchanged. Off (default): the DMA rate bits and\n"
                     "DMA IRQ enable are cleared on the card (fastest rate, like the proven 01h kick).");
+    Pbool = secprop->Add_bool("trace io", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("With a trace file: write every guest port access, every guest IRQ raise/lower, and\n"
+                    "every 100 ms the guest's CS:IP and BIOS tick count to it (not committed per line).");
+
     Pstring = secprop->Add_string("trace file", Property::Changeable::OnlyAtStart, "");
     Pstring->Set_help("Write every bridge message and each DMA step to this file, flushed to disk\n"
                       "line by line, so it survives a hard freeze. Empty = off.");
@@ -1063,4 +1152,7 @@ void ISA8888_AddConfigSection(void) {
     Pint = secprop->Add_int("status poll ms", Property::Changeable::OnlyAtStart, 2);
     Pint->Set_help("GUS: read the card's IRQ status port every this many ms of emulated time.\n"
                    "Each read is a round trip through the driver; 1 can starve the emulator.");
+    Pint = secprop->Add_int("ne2k irq poll us", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("card=ne2k: also read the 8390 ISR every this many us of emulated time, between\n"
+                   "the 1 ms status polls, so a received frame reaches the packet driver sooner (0 = off).");
 }

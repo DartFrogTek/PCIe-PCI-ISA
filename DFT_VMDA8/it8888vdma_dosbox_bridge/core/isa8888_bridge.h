@@ -32,7 +32,9 @@ extern "C" {
 enum isa8888_card {
   ISA8888_CARD_GENERIC = 0, /* port passthrough only */
   ISA8888_CARD_GUS = 1,     /* GF1: DMA sample upload, IRQ from status port */
-  ISA8888_CARD_SB = 2       /* Sound Blaster DSP: 8-bit DMA playback */
+  ISA8888_CARD_SB = 2,      /* Sound Blaster DSP: 8-bit DMA playback */
+  ISA8888_CARD_NE2K = 3     /* NE2000 (DP8390): PIO only, 16-bit data port,
+                               guest IRQ from a polled ISR & IMR */
 };
 
 enum isa8888_log_level {
@@ -263,6 +265,8 @@ typedef struct isa8888_backend {
   void *ctx;
   int (*port_read)(void *ctx, uint16_t port, uint8_t *val);
   int (*port_write)(void *ctx, uint16_t port, uint8_t val);
+  /* Optional: one 16-bit I/O read (low byte from port, high from port+1). */
+  int (*port_read16)(void *ctx, uint16_t port, uint16_t *val);
   /* Optional: one 16-bit I/O write (low byte to port, high to port+1). */
   int (*port_write16)(void *ctx, uint16_t port, uint16_t val);
   /* Optional: one 32-bit I/O write (bytes to port..port+3, low first). */
@@ -400,6 +404,11 @@ typedef struct isa8888_stats {
   uint32_t sb_guard_blocks; /* rule 6: guard read failed or slow: DDMA calls stopped */
   uint64_t sb_guard_wait_us; /* rule 6: off-bus waits after the guard reads */
   uint32_t gus_guard_reads;  /* GUS rule 6 (gus_rule6_read): reads of base+6 before a DDMA arm or at exit */
+  /* NE2000 (card = ne2k) */
+  uint64_t ne_word_reads, ne_word_writes; /* 16-bit data port accesses sent as one 16-bit cycle */
+  uint32_t ne_isr_polls;     /* ISR reads by the bridge (tick polls and after a guest IMR/ISR write) */
+  uint32_t ne_poll_skips;    /* tick polls not made: the guest had the 8390 on page 1-3 */
+  uint32_t ne_resets;        /* guest accesses to the reset port (base+18h-1Fh) */
 } isa8888_stats;
 
 typedef struct isa8888_bridge isa8888_bridge;
@@ -427,6 +436,13 @@ int isa8888_owns_port(const isa8888_bridge *br, uint16_t port);
 
 uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port);
 void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val);
+/* 16-bit guest access (low byte at port, high at port+1).  NE2000: the data
+   port (base+10h-17h) goes to the card as ONE 16-bit cycle when the backend
+   has port_read16/port_write16 (the card is in word mode, DCR WTS=1, and a
+   byte cycle there would move the remote DMA by one byte); everything else
+   is two byte accesses, low port first, as DOSBox-X splits them. */
+uint16_t isa8888_io_read16(isa8888_bridge *br, uint16_t port);
+void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val);
 
 /* Emulated 8237 mask bit of the configured channel changed. */
 void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked);

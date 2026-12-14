@@ -38,6 +38,7 @@ typedef struct win32_ctx {
   IT8888_DDMA_FINISH_RESULT last_finish; /* what the driver saw at the last finish */
   uint8_t *batch;                        /* IOCTL_IT8888_PORT_BATCH buffer */
   uint16_t ddma_base[8];                 /* DDMA slave window per channel (GET_INFO) */
+  int no_config;                         /* isa8888_win32_open_no_config: never a config cycle */
   /* Rule 6 (SB, 2026-12-12): no IOCTL that makes the driver do a config cycle
      or a DDMA-window access may be the next bus cycle after a card write.
      The bridge core already reads base+0Ch before its own DDMA calls; this
@@ -232,6 +233,19 @@ static int w_port_write(void *ctx, uint16_t port, uint8_t val) {
   in.Value = val;
   return dev_ioctl(c, IOCTL_IT8888_PORT_WRITE, &in, sizeof(in), NULL, 0) ? 0
                                                                           : -1;
+}
+
+static int w_port_read16(void *ctx, uint16_t port, uint16_t *val) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  IT8888_PORT_ACCESS in, out;
+  memset(&in, 0, sizeof(in));
+  memset(&out, 0, sizeof(out));
+  in.Port = port;
+  in.Width = 2;
+  if (!dev_ioctl(c, IOCTL_IT8888_PORT_READ, &in, sizeof(in), &out, sizeof(out)))
+    return -1;
+  *val = (uint16_t)out.Value;
+  return 0;
 }
 
 static int w_port_write16(void *ctx, uint16_t port, uint16_t val) {
@@ -447,7 +461,22 @@ static DWORD WINAPI watchdog_main(LPVOID arg) {
 
 static void w_stop_all(void *ctx);
 
+static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_config);
+
 int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
+  return open_impl(be, err, errlen, 0);
+}
+
+/* NE2000 (2026-12-14): two whole-PC freezes, each at the first IT8888 config
+   cycle (GET_INFO in this open) after NE2000 port I/O, though the last card
+   access was a read; 14 minutes of NE2000 I/O with no config cycle were
+   clean.  This open does no config cycle (no GET_INFO, no DDMA, cfg reads
+   refused); the boot's setup is checked by the launcher's marker instead. */
+int isa8888_win32_open_no_config(isa8888_backend *be, char *err, size_t errlen) {
+  return open_impl(be, err, errlen, 1);
+}
+
+static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_config) {
   win32_ctx *c;
   IT8888_INFO info;
 
@@ -507,8 +536,9 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
     }
   }
   memset(&info, 0, sizeof(info));
-  if (!dev_ioctl(c, IOCTL_IT8888_GET_INFO, NULL, 0, &info, sizeof(info)) ||
-      !info.Started) {
+  c->no_config = no_config;
+  if (!no_config && (!dev_ioctl(c, IOCTL_IT8888_GET_INFO, NULL, 0, &info, sizeof(info)) ||
+      !info.Started)) {
     if (err)
       snprintf(err, errlen, GetLastError() == ERROR_SHARING_VIOLATION ?
                "the it8888vdma driver is in use by another program (error 32): close it and start again; not a wedge" :
@@ -536,6 +566,7 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   be->ctx = c;
   be->port_read = w_port_read;
   be->port_write = w_port_write;
+  be->port_read16 = w_port_read16;
   be->port_write16 = w_port_write16;
   be->port_write32 = w_port_write32;
   be->spin_us = w_spin_us;
@@ -556,7 +587,7 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
      back to PIO uploads. */
   {
     ULONG f = 0;
-    if (dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
+    if (!no_config && dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
         (f & IT8888_FEATURE_DDMA_CFG_SETTLE)) {
       be->ddma_arm_start = w_ddma_arm_start;
       be->ddma_arm_ring = w_ddma_arm_ring; /* used only with sb ring = true */
@@ -670,7 +701,7 @@ uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) 
 int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *val) {
   win32_ctx *c = (win32_ctx *)be->ctx;
   IT8888_CFG_ACCESS a;
-  if (!c)
+  if (!c || c->no_config)
     return -1;
   memset(&a, 0, sizeof(a));
   a.Offset = off;
@@ -691,6 +722,9 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   if (err)
     snprintf(err, errlen, "no driver code in this build (simulator-only, or not Windows)");
   return -1;
+}
+int isa8888_win32_open_no_config(isa8888_backend *be, char *err, size_t errlen) {
+  return isa8888_win32_open(be, err, errlen);
 }
 void isa8888_win32_close(isa8888_backend *be) { (void)be; }
 uint32_t isa8888_win32_watchdog_count(const isa8888_backend *be) {

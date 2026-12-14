@@ -157,6 +157,14 @@ struct isa8888_bridge {
   uint8_t gus_kick_val;
   uint8_t gus_irq_level;
   uint32_t gus_poll_phase; /* ticks since the last status-port read */
+
+  /* NE2000: shadows of what the guest wrote, so the bridge's own ISR poll
+     never changes the 8390's register page and knows the IMR (a page 2
+     register: reading it back would mean a page switch behind the guest). */
+  uint8_t ne_page;         /* CR bits 7:6 as the guest last set them */
+  uint8_t ne_imr;          /* IMR (page 0 reg 0Fh write) */
+  uint8_t ne_irq_level;    /* guest IRQ line as the bridge drives it */
+  uint32_t ne_poll_phase;
   uint64_t t_last_finish;  /* host us when the last DDMA finish returned (0 = none) */
   uint32_t gus_uploads;    /* GUS uploads armed so far */
   uint16_t gus_r42, gus_r43, gus_r44; /* guest's DMA start / DRAM address regs */
@@ -512,6 +520,53 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
     br->guest_io = g;
     br->in_protect = 0;
   }
+}
+
+/* One 16-bit cycle (NE2000 data port).  Without backend 16-bit support, two
+   byte accesses, low first. */
+static uint16_t raw_read16(isa8888_bridge *br, uint16_t guest_port) {
+  uint16_t hp, v = 0xFFFF;
+  uint64_t t0;
+  int rc;
+  if (br->dead || !map_port(br, guest_port, &hp) || !map_port(br, (uint16_t)(guest_port + 1u), NULL))
+    return 0xFFFF;
+  if (!br->be.port_read16)
+    return (uint16_t)(raw_read(br, guest_port) | ((uint16_t)raw_read(br, (uint16_t)(guest_port + 1u)) << 8));
+  if (br->batching)
+    bq_flush(br);
+  t0 = br->be.now_us(br->be.ctx);
+  rc = br->be.port_read16(br->be.ctx, hp, &v);
+  if (rc == 0) {
+    br->r6_wpend = 0;
+    br->rw_pend = 0;
+  }
+  tr_add(br, br->guest_io ? 'R' : 'r', guest_port | 0x10000u, rc == 0 ? v : 0xFFFFu, t0, br->be.now_us(br->be.ctx) - t0);
+  io_time(br, t0);
+  if (rc != 0)
+    return 0xFFFF;
+  br->stats.port_reads++;
+  return v;
+}
+
+static void raw_write16(isa8888_bridge *br, uint16_t guest_port, uint16_t val) {
+  uint16_t hp;
+  uint64_t t0;
+  int rc;
+  if (br->dead || !map_port(br, guest_port, &hp) || !map_port(br, (uint16_t)(guest_port + 1u), NULL))
+    return;
+  if (!br->be.port_write16 || br->batching) {
+    raw_write(br, guest_port, (uint8_t)val);
+    raw_write(br, (uint16_t)(guest_port + 1u), (uint8_t)(val >> 8));
+    return;
+  }
+  t0 = br->be.now_us(br->be.ctx);
+  rc = br->be.port_write16(br->be.ctx, hp, val);
+  if (r6_track(br))
+    br->r6_wpend = 1;
+  tr_add(br, br->guest_io ? 'W' : 'w', guest_port | 0x10000u, val, t0, br->be.now_us(br->be.ctx) - t0);
+  io_time(br, t0);
+  if (rc == 0)
+    br->stats.port_writes++;
 }
 
 static void irq_raise(isa8888_bridge *br) {
@@ -1593,6 +1648,101 @@ static void gus_tick(isa8888_bridge *br) {
   if (br->gus_poll_phase++ % br->cfg.status_poll_ticks != 0)
     return;
   gus_poll_status(br); /* status poll, then the voice watch if it is on */
+}
+
+/* ----------------------------------------------------------------- NE2000 */
+
+/* DP8390 page 0: CR 00h, ISR 07h (read/ack), IMR 0Fh (write).  Data port
+   base+10h-17h, reset port base+18h-1Fh.  The rev 00 ISA8888 board has no
+   IRQ line, so the guest's IRQ follows (ISR & IMR & 7Fh), read by the bridge
+   while the guest has page 0 selected (proven register map on the
+   EN-2000PXA, dev_ne2k_prom.ps1 2026-12-14). */
+#define NE_CR 0x00
+#define NE_ISR 0x07
+#define NE_IMR 0x0F
+#define NE_DATA 0x10
+#define NE_RESET 0x18
+
+static void ne_update_irq(isa8888_bridge *br, uint8_t isr) {
+  int pend = (isr & br->ne_imr & 0x7Fu) != 0;
+  if (br->cfg.irq < 0)
+    return;
+  if (pend && !br->ne_irq_level) {
+    br->ne_irq_level = 1;
+    irq_raise(br);
+  } else if (!pend && br->ne_irq_level) {
+    br->ne_irq_level = 0;
+    irq_lower(br);
+  }
+}
+
+/* The bridge's own ISR read: page 0 only (on page 1, offset 07h is CURR). */
+static void ne_poll(isa8888_bridge *br) {
+  uint8_t isr;
+  if (br->dead || br->cfg.irq < 0)
+    return;
+  if (br->ne_page != 0) {
+    br->stats.ne_poll_skips++;
+    return;
+  }
+  isr = raw_read(br, (uint16_t)(br->cfg.base + NE_ISR));
+  br->stats.ne_isr_polls++;
+  if (!br->dead)
+    ne_update_irq(br, isr);
+}
+
+static void ne_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  raw_write(br, port, val);
+  if (off >= NE_RESET && off <= 0x1F) {
+    /* reset: the 8390 comes back stopped on page 0 with interrupts masked */
+    br->stats.ne_resets++;
+    br->ne_page = 0;
+    br->ne_imr = 0;
+    ne_update_irq(br, 0);
+    return;
+  }
+  if (off == NE_CR) {
+    br->ne_page = (uint8_t)(val >> 6);
+    return;
+  }
+  if (br->ne_page == 0 && off == NE_IMR) {
+    br->ne_imr = val;
+    ne_poll(br); /* the line follows the new mask at once, as on the card */
+  } else if (br->ne_page == 0 && off == NE_ISR) {
+    ne_poll(br); /* an acknowledge: lower the line if nothing is left */
+  }
+}
+
+static uint8_t ne_read(isa8888_bridge *br, uint16_t port) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  uint8_t v = raw_read(br, port);
+  if (br->dead)
+    return v;
+  if (off >= NE_RESET && off <= 0x1F) {
+    br->stats.ne_resets++;
+    br->ne_page = 0;
+    br->ne_imr = 0;
+    ne_update_irq(br, 0);
+  } else if (off == NE_CR) {
+    br->ne_page = (uint8_t)(v >> 6);
+  } else if (off == NE_ISR && br->ne_page == 0) {
+    ne_update_irq(br, v); /* the guest's own read is a free poll */
+  }
+  return v;
+}
+
+static void ne_tick(isa8888_bridge *br) {
+  if (br->cfg.irq < 0)
+    return;
+  if (br->ne_poll_phase++ % (br->cfg.status_poll_ticks ? br->cfg.status_poll_ticks : 1u) != 0)
+    return;
+  ne_poll(br);
+}
+
+static int ne_is_data(const isa8888_bridge *br, uint16_t port) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  return br->cfg.card == ISA8888_CARD_NE2K && off >= NE_DATA && off < NE_RESET;
 }
 
 /* --------------------------------------------------------------------- SB */
@@ -3429,6 +3579,12 @@ void isa8888_config_defaults(isa8888_config *cfg, int card) {
     cfg->dma = 1;
     cfg->gus_pio_word = 1; /* proven 2026-12-11: 96% speed, clean sound */
     cfg->gus_pio_dword = 1; /* io-timing 2026-12-11: 32-bit upload write verified */
+  } else if (card == ISA8888_CARD_NE2K) {
+    cfg->base = 0x300;
+    cfg->irq = 3;
+    cfg->dma = -1;             /* PIO only: an NE2000 has no ISA DMA */
+    cfg->status_poll_ticks = 1; /* ISR every emulated ms */
+    cfg->slow_stop_us = 20000;
   } else if (card == ISA8888_CARD_SB) {
     cfg->base = 0x220;
     cfg->irq = 5;
@@ -3725,6 +3881,11 @@ void isa8888_destroy(isa8888_bridge *br) {
   }
   if (br->cfg.card == ISA8888_CARD_SB)
     sb_opl_silence(br);
+  if (br->cfg.card == ISA8888_CARD_NE2K && !br->dead) {
+    /* leave the NIC stopped (no more receive into its ring), last access a read */
+    raw_write(br, (uint16_t)(br->cfg.base + NE_CR), 0x21);
+    (void)raw_read(br, (uint16_t)(br->cfg.base + NE_ISR));
+  }
   free(br->shadow);
   free(br->scratch);
   free(br->tap);
@@ -3750,10 +3911,41 @@ uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port) {
     v = gus_read(br, port);
   else if (br->cfg.card == ISA8888_CARD_SB)
     v = sb_read(br, port);
+  else if (br->cfg.card == ISA8888_CARD_NE2K)
+    v = ne_read(br, port);
   else
     v = raw_read(br, port);
   br->guest_io = 0;
   return v;
+}
+
+uint16_t isa8888_io_read16(isa8888_bridge *br, uint16_t port) {
+  uint16_t v;
+  if (br->dead)
+    return 0xFFFF;
+  if (ne_is_data(br, port)) {
+    br->guest_io = 1;
+    v = raw_read16(br, port);
+    br->guest_io = 0;
+    br->stats.ne_word_reads++;
+    return v;
+  }
+  v = isa8888_io_read(br, port);
+  return (uint16_t)(v | ((uint16_t)isa8888_io_read(br, (uint16_t)(port + 1u)) << 8));
+}
+
+void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val) {
+  if (br->dead)
+    return;
+  if (ne_is_data(br, port)) {
+    br->guest_io = 1;
+    raw_write16(br, port, val);
+    br->guest_io = 0;
+    br->stats.ne_word_writes++;
+    return;
+  }
+  isa8888_io_write(br, port, (uint8_t)val);
+  isa8888_io_write(br, (uint16_t)(port + 1u), (uint8_t)(val >> 8));
 }
 
 void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
@@ -3764,6 +3956,8 @@ void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
     gus_write(br, port, val);
   else if (br->cfg.card == ISA8888_CARD_SB)
     sb_write(br, port, val);
+  else if (br->cfg.card == ISA8888_CARD_NE2K)
+    ne_write(br, port, val);
   else
     raw_write(br, port, val);
   br->guest_io = 0;
@@ -3803,6 +3997,11 @@ void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked) {
    past their end until the guest's handler moves them (2026-12-12 trace:
    10 ms buffers, IRQ seen up to 2 emulated ms late by the 2 ms tick poll). */
 void isa8888_poll_irq(isa8888_bridge *br) {
+  if (br && !br->dead && br->cfg.card == ISA8888_CARD_NE2K && br->cfg.irq >= 0) {
+    br->stats.irq_polls++;
+    ne_poll(br);
+    return;
+  }
   if (!br || br->dead || br->cfg.card != ISA8888_CARD_GUS || br->cfg.irq < 0)
     return;
   br->stats.irq_polls++;
@@ -3814,6 +4013,8 @@ void isa8888_tick(isa8888_bridge *br) {
     return;
   if (br->cfg.card == ISA8888_CARD_GUS)
     gus_tick(br);
+  else if (br->cfg.card == ISA8888_CARD_NE2K)
+    ne_tick(br);
   else if (br->cfg.card == ISA8888_CARD_SB) {
     sb_service(br);
     ses_service(br);
