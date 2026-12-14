@@ -198,6 +198,11 @@ default.
   card mixer **26h (FM) = FFh** and **04h (voice) = AAh**. Each mixer value
   is written once at the game's first SB access, card idle, each write
   followed by a read.
+- 2026-12-14: back to stock. Doom keeps its DEFAULT.ORG volumes (music_volume
+  8, sfx_volume 8) and nothing is written to the card's mixer unless
+  `-MixerFm`/`-MixerVoice` is given (card profile `Levels = @{}`). The PicoGUS
+  powers on with 04h = EEh and 26h = EEh. Measurements: SB_STEP_TEST_REVIEW.md
+  42f-42g.
   - Heard: "works way better".
   - Override with `-MusicVol`, `-SfxVol`, `-MixerFm`, `-MixerVoice`; -1
     leaves the mixer alone.
@@ -531,3 +536,7 @@ plus one of these:
   `N without TC`.
 - `Using PIO uploads on this boot: no DDMA after a reinstall until a reboot`:
   the driver was reinstalled after this boot started (dev_gus_doom.ps1).
+
+## Roadmap
+
+See [../ROADMAP.md](../ROADMAP.md). First item: a taskbar icon and card control app with volume sliders (FM, voice, master) for sound cards. Design notes: SB_STEP_TEST_REVIEW.md 42f; measurements: 42g. Tools already there: it8888ctl `sb-step-test 2 mixdump=1 [mixset=...]`, tools\audiocap, levels.ps1.

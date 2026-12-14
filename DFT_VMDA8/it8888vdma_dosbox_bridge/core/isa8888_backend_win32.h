@@ -21,6 +21,11 @@ void isa8888_win32_set_guard(isa8888_backend *be, uint16_t host_port);
 /* Guard reads done by the backend itself; *blocks = guard reads that failed or
    took 20 ms or more (after one, every IOCTL is refused). */
 uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks);
+/* SB session ring (2026-12-14): 0 (default) = the proven arm path on every
+   driver: DDMA_ARM masked, one throw-away config read, the 8237 mode write
+   (base+0Bh, bit 4 added), DDMA_START.  1 = the driver's auto-init flag
+   (feature 08h) when the driver has it; never run on the card yet. */
+void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on);
 
 #ifdef __cplusplus
 }

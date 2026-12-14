@@ -23,7 +23,13 @@
 param(
     [string]$Dir = (Split-Path -Parent $MyInvocation.MyCommand.Path),
     [int]$Voice = 0xAA,     # the 04h value the recordings were made with
-    [switch]$Quiet
+    [switch]$Quiet,
+    # What-if: game-side level changes not yet recorded, in dB per program, e.g.
+    #   -MusicGain "duke=+2.1,rott=+2.1"  -SfxGain "doom=+5.5"
+    # (a guess for each game's own volume step; the table then also shows the
+    # best single 04h value with these applied).
+    [string]$MusicGain = "",
+    [string]$SfxGain = ""
 )
 $ErrorActionPreference = "Stop"
 
@@ -108,15 +114,43 @@ foreach ($p in $pairs) {
 }
 ""
 # every equal-nibble 04h value: effects move by 3 dB a nibble from the recorded one
-$best = $null
-foreach ($n in 0..15) {
-    $shift = (NibDb $n) - (NibDb $nib)
-    $worst = ($rows | ForEach-Object { [Math]::Abs($_.Diff + $shift) } | Measure-Object -Maximum).Maximum
-    if ($null -eq $best -or $worst -lt $best.Worst - 1e-9 -or ([Math]::Abs($worst - $best.Worst) -lt 1e-9 -and [Math]::Abs($n - $nib) -lt [Math]::Abs($best.N - $nib))) {
-        $best = [pscustomobject]@{ N = $n; Shift = $shift; Worst = $worst } }
+function Get-GainMap([string]$t) {
+    $m = @{}
+    foreach ($kv in @($t -split ',' | Where-Object { $_.Trim() })) {
+        $k, $v = $kv -split '=', 2
+        if ($null -eq $v -or -not ($v.Trim() -as [double] -ne $null)) { throw "what-if '$kv': give program=dB, e.g. duke=+2.1" }
+        $m[$k.Trim()] = [double]$v.Trim()
+    }
+    $m
 }
-$v = $best.N * 17
-"Recommended card mixer 04h (voice): {0:X2}h = {1} (effects {2:+0.0;-0.0;0.0} dB against {3:X2}h); worst music/effects imbalance left {4:N1} dB" -f $v, $v, $best.Shift, $Voice, $best.Worst
-foreach ($r in $rows) { "  {0,-10} effects minus music after: {1,6:+0.0;-0.0;0.0} dB (now {2,5:+0.0;-0.0;0.0})" -f $r.Prog, ($r.Diff + $best.Shift), $r.Diff }
+function Show-Best($rows, [string]$title) {
+    $best = $null
+    foreach ($n in 0..15) {
+        $shift = (NibDb $n) - (NibDb $nib)
+        $worst = ($rows | ForEach-Object { [Math]::Abs($_.Diff + $shift) } | Measure-Object -Maximum).Maximum
+        if ($null -eq $best -or $worst -lt $best.Worst - 1e-9 -or ([Math]::Abs($worst - $best.Worst) -lt 1e-9 -and [Math]::Abs($n - $nib) -lt [Math]::Abs($best.N - $nib))) {
+            $best = [pscustomobject]@{ N = $n; Shift = $shift; Worst = $worst } }
+    }
+    $v = $best.N * 17
+    "$title"
+    "Recommended card mixer 04h (voice): {0:X2}h = {1} (effects {2:+0.0;-0.0;0.0} dB against {3:X2}h); worst music/effects imbalance left {4:N1} dB" -f $v, $v, $best.Shift, $Voice, $best.Worst
+    foreach ($r in $rows) { "  {0,-10} effects minus music after: {1,6:+0.0;-0.0;0.0} dB (with no 04h change {2,5:+0.0;-0.0;0.0})" -f $r.Prog, ($r.Diff + $best.Shift), $r.Diff }
+    $script:lastBest = $best
+}
+Show-Best $rows "As recorded:"
+$v = $script:lastBest.N * 17
+$mg = Get-GainMap $MusicGain; $sg = Get-GainMap $SfxGain
+if ($mg.Count -or $sg.Count) {
+    foreach ($k in @($mg.Keys) + @($sg.Keys)) { if (-not ($rows | Where-Object Prog -eq $k)) { "what-if: no recordings of '$k' (ignored)" } }
+    $rw = @($rows | ForEach-Object {
+        $m = if ($mg.ContainsKey($_.Prog)) { $mg[$_.Prog] } else { 0.0 }
+        $f = if ($sg.ContainsKey($_.Prog)) { $sg[$_.Prog] } else { 0.0 }
+        [pscustomobject]@{ Prog = $_.Prog; MusicK = $_.MusicK + $m; SfxK = $_.SfxK + $f; Diff = $_.Diff + $f - $m } })
+    ""
+    $desc = @(); foreach ($r in $rw) { $m = if ($mg.ContainsKey($r.Prog)) { $mg[$r.Prog] } else { 0 }; $f = if ($sg.ContainsKey($r.Prog)) { $sg[$r.Prog] } else { 0 }; if ($m -or $f) { $desc += ("{0} music {1:+0.0;-0.0;0} effects {2:+0.0;-0.0;0}" -f $r.Prog, $m, $f) } }
+    Show-Best $rw ("What-if (predicted, not recorded): " + ($desc -join '; ') + " dB:")
+    $v = $script:lastBest.N * 17
+}
+""
 "Positive = effects louder.  Steps are 3 dB, so anything within 1.5 dB is as level as 04h can make it."
 "Set it in testkit\cards\<card>.psd1 Levels.MixerVoice (or try it once with dev_sb.ps1 -MixerVoice $v)."

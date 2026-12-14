@@ -48,6 +48,8 @@ typedef struct win32_ctx {
   int g_block;                           /* a guard read failed or was slow */
   volatile LONG g_gates;
   volatile LONG g_reads, g_blocks;
+  int ring_via_driver;                   /* isa8888_win32_set_ring_via_driver, default 0 */
+  int ring_last;                         /* last ring arm: 0 none, 1 port path, 2 driver flag */
 } win32_ctx;
 
 static BOOL raw_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
@@ -342,8 +344,9 @@ static int w_ddma_arm_start(void *ctx, unsigned ch, uint32_t count,
   return rc;
 }
 
-/* 8237 auto-init ring (sb ring).  With a driver that has the auto-init flag
-   (feature 08h) DDMA_ARM programs mode bit 4 itself.  Otherwise, as
+/* 8237 auto-init ring (sb ring).  Only when asked (sb arm via driver = true,
+   2026-12-14) and the driver has the auto-init flag (feature 08h) does
+   DDMA_ARM program mode bit 4 itself.  Otherwise (the default, proven), as
    `sb-step-test 7 mode=autoinit via=port`: DDMA_ARM leaves the channel
    masked, one throw-away config read settles the bus, one write of the 8237
    mode register (+0Bh) adds bit 4, and DDMA_START unmasks.  No deadline. */
@@ -356,8 +359,10 @@ static int w_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count) {
 
   if (ch != 1 && ch != 3)
     return -1;
-  via_driver = dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
+  via_driver = c->ring_via_driver &&
+               dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
                (f & IT8888_FEATURE_DDMA_AUTOINIT);
+  c->ring_last = via_driver ? 2 : 1;
   if (!via_driver && (c->ddma_base[ch] < 0x8380 || c->ddma_base[ch] > 0x83F0))
     return -1;
   memset(&q, 0, sizeof(q));
@@ -398,6 +403,16 @@ static int w_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count) {
   }
   LeaveCriticalSection(&c->lock);
   return rc;
+}
+
+/* For the bridge's "SB ring: armed" line. */
+static const char *w_ring_path(void *ctx) {
+  const win32_ctx *c = (const win32_ctx *)ctx;
+  if (c->ring_last == 2)
+    return "arm path: the driver's auto-init flag (feature 08h, mode 59h in DDMA_ARM; sb arm via driver = true)";
+  if (c->ring_last == 1)
+    return "arm path: proven (DDMA_ARM masked, config read, mode 59h at base+0Bh, DDMA_START)";
+  return "arm path: none yet";
 }
 
 static int w_ddma_finish(void *ctx, int *gone) {
@@ -454,11 +469,45 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
     free(c);
     return -1;
   }
+  /* 2026-12-14: the one-owner driver (feature 10h).  GET_STATE has no bus
+     cycle: say who has the driver, or that an armed channel was abandoned,
+     before the first hardware call.  Older drivers fail GET_STATE: skipped. */
+  {
+    IT8888_STATE st;
+    DWORD r = 0;
+    memset(&st, 0, sizeof(st));
+    if (DeviceIoControl(c->dev, IOCTL_IT8888_GET_STATE, NULL, 0, &st, sizeof(st), &r, NULL) &&
+        r >= sizeof(st) && st.Version == IT8888_STATE_VERSION) {
+      const char *why = NULL;
+      char tmp[400];
+      if ((st.Flags & IT8888_STATE_OWNED) && !(st.Flags & IT8888_STATE_CALLER_IS_OWNER)) {
+        snprintf(tmp, sizeof(tmp), "the it8888vdma driver is in use by another program (pid %u): close it "
+                 "(another DOSBox-X, it8888ctl, or driver_safety_check.ps1 hold) and start again. Nothing was "
+                 "sent to the bus; this is not a wedge", (unsigned)st.OwnerProcessId);
+        why = tmp;
+      } else if (st.Flags & IT8888_STATE_ABANDONED) {
+        snprintf(tmp, sizeof(tmp), "process %u exited with DMA channel %u still armed (flags %08X): the card may "
+                 "still be on it. Nothing was sent. Power off at the wall before using the card again",
+                 (unsigned)st.AbandonedProcessId, (unsigned)st.AbandonedChannel, (unsigned)st.AbandonedFlags);
+        why = tmp;
+      }
+      if (why) {
+        if (err)
+          snprintf(err, errlen, "%s", why);
+        CloseHandle(c->dev);
+        free(c->wr);
+        free(c);
+        return -1;
+      }
+    }
+  }
   memset(&info, 0, sizeof(info));
   if (!dev_ioctl(c, IOCTL_IT8888_GET_INFO, NULL, 0, &info, sizeof(info)) ||
       !info.Started) {
     if (err)
-      snprintf(err, errlen, "it8888vdma answered but the IT8888 is not started");
+      snprintf(err, errlen, GetLastError() == ERROR_SHARING_VIOLATION ?
+               "the it8888vdma driver is in use by another program (error 32): close it and start again; not a wedge" :
+               "it8888vdma answered but the IT8888 is not started");
     CloseHandle(c->dev);
     free(c->wr);
     free(c);
@@ -490,6 +539,7 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
   be->dma_buf_size = w_dma_buf_size;
   be->dma_write = w_dma_write;
   be->stop_all = w_stop_all;
+  be->ddma_ring_path = w_ring_path;
   /* DDMA uploads only with a driver that does a config read before every
      DDMA-window burst (IOCTL_IT8888_GET_FEATURES bit 2, 2026-12-12): after
      a GUS port access the window does not answer until a bus-3 config cycle
@@ -568,6 +618,12 @@ void isa8888_win32_set_guard(isa8888_backend *be, uint16_t host_port) {
     c->g_port = host_port;
 }
 
+void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on) {
+  win32_ctx *c = (win32_ctx *)be->ctx;
+  if (c)
+    c->ring_via_driver = on ? 1 : 0;
+}
+
 uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
   const win32_ctx *c = (const win32_ctx *)be->ctx;
   if (blocks)
@@ -610,6 +666,7 @@ int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *va
   return -1;
 }
 void isa8888_win32_set_guard(isa8888_backend *be, uint16_t host_port) { (void)be; (void)host_port; }
+void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on) { (void)be; (void)on; }
 uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
   (void)be;
   if (blocks)

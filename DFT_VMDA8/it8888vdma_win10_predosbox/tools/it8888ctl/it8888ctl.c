@@ -88,6 +88,7 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
   case IOCTL_IT8888_DMA_ALLOC: case IOCTL_IT8888_DMA_FREE: case IOCTL_IT8888_DMA_INFO: case IOCTL_IT8888_DMA_FILL:
   case IOCTL_IT8888_DMA_DUMP: case IOCTL_IT8888_DMA_WRITE: case IOCTL_IT8888_DMA_CHECK: case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_WAIT_IRQ: case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR: case IOCTL_IT8888_GET_FEATURES:
+  case IOCTL_IT8888_GET_STATE:
     return DeviceIoControl(h, code, in, inb, out, outb, ret, ov);
   default:
     break;
@@ -163,15 +164,91 @@ static HANDLE open_dev(void) {
   return h;
 #endif
 }
+/* 2026-12-14: plain words for the refusals the safety driver (features 10h-400h)
+   gives.  None of them is a wedge: the driver refused before any bus cycle. */
+static const char *drv_err_hint(DWORD e) {
+  switch (e) {
+  case ERROR_SHARING_VIOLATION:   /* 32: STATUS_SHARING_VIOLATION */
+    return "the it8888vdma driver is in use by another program (DOSBox-X, another it8888ctl, or "
+           "driver_safety_check.ps1 hold); nothing reached the bus. Close that program and run this again. Not a wedge";
+  case ERROR_BUSY:                /* 170: STATUS_DEVICE_BUSY */
+    return "busy: a DMA channel is armed, or a program exited with one still armed (see `it8888ctl state`). "
+           "Nothing reached the bus. If one was left armed, power off at the wall before the next card use";
+  case ERROR_ACCESS_DENIED:       /* 5: STATUS_ACCESS_DENIED from the channel allow mask */
+    return "refused by the driver's DMA channel allow mask (only channels 1 and 3 are wired on this board); "
+           "nothing reached the bus";
+  default:
+    return NULL;
+  }
+}
 static BOOL ioctl(HANDLE h, DWORD code, void *in, DWORD inb, void *out,
                   DWORD outb, DWORD *ret) {
   DWORD r = 0;
   BOOL ok = DeviceIoControl(h, code, in, inb, out, outb, &r, NULL);
   if (ret)
     *ret = r;
-  if (!ok)
-    fprintf(stderr, "ioctl 0x%08lx failed: %lu\n", code, GetLastError());
+  if (!ok) {
+    DWORD e = GetLastError();
+    const char *hint = drv_err_hint(e);
+    fprintf(stderr, "ioctl 0x%08lx failed: %lu%s%s\n", code, e, hint ? ": " : "", hint ? hint : "");
+    SetLastError(e);
+  }
   return ok;
+}
+/* GET_STATE (hardware-free).  0 = read, -1 = an older driver (or the fake). */
+static int drv_state(HANDLE h, IT8888_STATE *st) {
+  DWORD r = 0;
+  memset(st, 0, sizeof(*st));
+  if (!DeviceIoControl(h, IOCTL_IT8888_GET_STATE, NULL, 0, st, sizeof(*st), &r, NULL) ||
+      r < sizeof(*st) || st->Version != IT8888_STATE_VERSION)
+    return -1;
+  return 0;
+}
+/* 1 = another program owns the driver (message printed: exit 4, nothing sent). */
+static int drv_busy(HANDLE h) {
+  IT8888_STATE st;
+  if (drv_state(h, &st) != 0)
+    return 0;
+  if ((st.Flags & IT8888_STATE_OWNED) && !(st.Flags & IT8888_STATE_CALLER_IS_OWNER)) {
+    printf("BUSY: the it8888vdma driver is in use by another program (pid %u). Nothing was sent to the bus.\n"
+           "BUSY: close it (DOSBox-X, another it8888ctl, or driver_safety_check.ps1 hold) and run this again. This is not a wedge.\n",
+           (unsigned)st.OwnerProcessId);
+    fflush(stdout);
+    return 1;
+  }
+  if (st.Flags & IT8888_STATE_ABANDONED)
+    printf("NOTE: process %u exited with DMA channel %u still armed (flags %08X); the driver refuses new arms and DMA "
+           "buffer changes. Power off at the wall before the next card use (`it8888ctl state` shows it).\n",
+           (unsigned)st.AbandonedProcessId, (unsigned)st.AbandonedChannel, (unsigned)st.AbandonedFlags);
+  return 0;
+}
+/* state (2026-12-14): GET_FEATURES + GET_STATE only, no bus cycle.  Exit 0 free
+   or owned by nobody else, 4 another program owns the driver, 5 an abandoned
+   arm is recorded, 1 older driver. */
+static int cmd_state(HANDLE h) {
+  IT8888_STATE st;
+  if (drv_state(h, &st) != 0) {
+    printf("state: this driver has no GET_STATE (older driver, before features 10h-400h)\n");
+    return 1;
+  }
+  printf("state: features %08X; owned=%s (pid %u)%s; armed=%s (ch %u, flags %08X); abandoned=%s (ch %u, flags %08X, pid %u, total %u)\n",
+         (unsigned)st.Features, (st.Flags & IT8888_STATE_OWNED) ? "yes" : "no", (unsigned)st.OwnerProcessId,
+         (st.Flags & IT8888_STATE_CALLER_IS_OWNER) ? " (this process)" : "",
+         (st.Flags & IT8888_STATE_ARMED) ? "yes" : "no", (unsigned)st.ArmedChannel, (unsigned)st.ArmedFlags,
+         (st.Flags & IT8888_STATE_ABANDONED) ? "YES" : "no", (unsigned)st.AbandonedChannel, (unsigned)st.AbandonedFlags,
+         (unsigned)st.AbandonedProcessId, (unsigned)st.AbandonCount);
+  printf("state: channel allow mask %02X; refused: not owner %u, channel %u, DMA free while armed %u\n",
+         (unsigned)st.ChannelAllowMask, (unsigned)st.RefusedNotOwner, (unsigned)st.RefusedChannel, (unsigned)st.RefusedFreeArmed);
+  if ((st.Flags & IT8888_STATE_OWNED) && !(st.Flags & IT8888_STATE_CALLER_IS_OWNER)) {
+    printf("BUSY: in use by another program (pid %u); not a wedge\n", (unsigned)st.OwnerProcessId);
+    return 4;
+  }
+  if (st.Flags & IT8888_STATE_ABANDONED) {
+    printf("ABANDONED ARM: a program exited with DMA channel %u armed: power off at the wall before the next card use\n",
+           (unsigned)st.AbandonedChannel);
+    return 5;
+  }
+  return 0;
 }
 /* The first config cycle to the IT8888 after any I/O cycle to it returns
    all-ones (writes: see ddma-precheck first-read2), the next one works
@@ -10995,7 +11072,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
          "             [poll=1] [hz=440] [ch=1] [log=path] [force=0|1]\n"
          "sb-step-test 2 [probe=each|end] [cfgafter=N]   (freeze probe: config checks after card access)\n"
          "sb-step-test 4 probe=each   (config check (i)-(iii) after the FINISH, the mixer read, the 822E read and D3)\n"
-         "sb-step-test 7 mode=autoinit [refill=1|0] [via=auto|port|driver] [irqtime=1]   (8237 auto-init ring, no re-arm;\n"
+         "sb-step-test 7 mode=autoinit [refill=1|0] [via=auto|port|driver] [irqtime=1]   (8237 auto-init ring, no re-arm; via=auto = port;\n"
          "             irqtime=1: time the card's block IRQs by mixer 82h every 1 ms -> card clock vs host clock)\n"
          "sb-step-test 7 mode=fastrearm   (segments re-armed back to back, no log line in between)\n"
          "sb-step-test 7 mode=autoinit session=1 [bytes=128] [ringlen=32768] [seconds=300]   (the bridge's session ring\n"
@@ -11260,7 +11337,9 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   }
   if (stage == 7 && mode7 == 1) {
     uint32_t f = ddst_features(h);
-    if (via == 2) via = (f & IT8888_FEATURE_DDMA_AUTOINIT) ? 1u : 0u;
+    /* 2026-12-14: via=auto (also mode=scloop) keeps the proven port path on every
+       driver until the driver path has passed on the card; via=driver tests it. */
+    if (via == 2) via = 0u;
     if (via == 1 && !(f & IT8888_FEATURE_DDMA_AUTOINIT)) {
       ddst_say("preflight: FAIL - via=driver but the loaded driver (features %08X) lacks the auto-init flag (feature 00000008)", f);
       ddst_say("end: stage 7 refused by the preflight (nothing sent)");
@@ -13173,7 +13252,8 @@ done:
    only when the read before was fast.  Opening the device does nothing on
    the bus (the driver has no file-create callback).  A slow read (20 ms or
    more) or a refusal stops at once: STILL WEDGED, power off.  ALIVE needs a
-   fast read of 1283:8888.  Exit 0 alive, 3 still wedged, 1 error. */
+   fast read of 1283:8888.  Exit 0 alive, 3 still wedged, 4 busy (another
+   program owns the driver: error 32, not a wedge), 1 error. */
 static int cmd_alive(HANDLE h) {
   int k, good = 0;
   char bt[80] = "";
@@ -13202,7 +13282,19 @@ static int cmd_alive(HANDLE h) {
     dt = sbst_ms() - t0;
     if (!(dt >= 0.0 && dt < 1.0e9)) dt = 1.0e9;   /* a broken timer counts as slow, never as fast */
     if (!ok) {
-      printf("alive: read %d refused (error %lu) after %.3f ms\n", k, GetLastError(), dt);
+      DWORD e = GetLastError();
+      printf("alive: read %d refused (error %lu) after %.3f ms\n", k, e, dt);
+      if (e == ERROR_SHARING_VIOLATION) {   /* 2026-12-14: the one-owner rule, not a wedge */
+        IT8888_STATE st;
+        if (drv_state(h, &st) == 0 && (st.Flags & IT8888_STATE_OWNED))
+          printf("BUSY: the it8888vdma driver is in use by another program (pid %u); the read never reached the bus. "
+                 "Close that program and run alive again. This is NOT a wedge: no power-off needed for this.\n", (unsigned)st.OwnerProcessId);
+        else
+          printf("BUSY: the it8888vdma driver is in use by another program; the read never reached the bus. "
+                 "Close that program and run alive again. This is NOT a wedge: no power-off needed for this.\n");
+        fflush(stdout);
+        return 4;
+      }
       printf("STILL WEDGED (the driver refused the read): run nothing else; power off at the wall for 30 s\n");
       fflush(stdout);
       return 3;
@@ -13230,7 +13322,7 @@ static int cmd_alive(HANDLE h) {
 }
 
 static void usage(void) {
-  puts("it8888ctl commands:\n info io-timing ddma-step-test sb-step-test pgus-check port-cfg-probe ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
+  puts("it8888ctl commands:\n state (driver owner/armed record, no bus cycle) info io-timing ddma-step-test sb-step-test pgus-check port-cfg-probe ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
        "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
        "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test gus-ddma-wav-stream\n irq-status "
        "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
@@ -13246,6 +13338,14 @@ int main(int ac, char **av) {
   int rc = 0;
   char *c = av[1];
 #define IS(x) strcmp(c, x) == 0
+  /* 2026-12-14: with the one-owner driver, say BUSY before any command if
+     another program owns it (GET_STATE: no bus cycle); a stage test then never
+     starts, so no card-state marker can be left by a refusal. */
+  if (IS("state")) {
+    return cmd_state(h);   /* the handle closes at exit */
+  }
+  if (drv_busy(h))
+    return 4;   /* nothing sent; the handle closes at exit */
   if (IS("info"))
     rc = cmd_info(h);
   else if (IS("alive"))

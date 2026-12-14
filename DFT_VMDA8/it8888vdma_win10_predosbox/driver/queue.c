@@ -20,6 +20,56 @@
     info = (sz);     \
   } while (0)
 
+/* 2026-12-14: IOCTLs that touch no hardware (no config or port cycle) and
+   change no hardware state.  Any handle may call them, owner or not
+   (IT8888_SAFE_SINGLE_OWNER).  Everything else claims ownership. */
+static BOOLEAN It8888IoctlIsHardwareFree(ULONG code)
+{
+  switch (code) {
+  case IOCTL_IT8888_GET_FEATURES:
+  case IOCTL_IT8888_GET_STATE:
+  case IOCTL_IT8888_IRQ_STATUS:
+  case IOCTL_IT8888_TRACE_GET:
+  case IOCTL_IT8888_DMA_INFO:
+  case IOCTL_IT8888_8237_SNAPSHOT:
+  case IOCTL_IT8888_WAIT_IRQ:
+    return TRUE;
+  default:
+    return FALSE;
+  }
+}
+
+#if IT8888_SAFE_NO_FREE_ARMED
+/* A live (not dry-run) arm, or one a closed owner left behind. */
+static BOOLEAN It8888ArmLiveOrAbandoned(PDEVICE_CONTEXT ctx)
+{
+  return (ctx->Ddma.Armed && !(ctx->Ddma.Flags & IT8888_DDMA_FLAG_DRY_RUN)) || ctx->Abandoned;
+}
+#endif
+
+#if IT8888_SAFE_WAITIRQ_PARALLEL
+/* WAIT_IRQ, forwarded from the sequential queue to the parallel WaitQueue. */
+VOID It8888EvtIoWaitIrq(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBufferLength,
+                        size_t InputBufferLength, ULONG IoControlCode)
+{
+  PDEVICE_CONTEXT ctx = DeviceGetContext(WdfIoQueueGetDevice(Queue));
+  PIT8888_WAIT_IRQ_REQUEST in = NULL;
+  size_t inLen = 0;
+  NTSTATUS status;
+  UNREFERENCED_PARAMETER(OutputBufferLength);
+  UNREFERENCED_PARAMETER(InputBufferLength);
+  UNREFERENCED_PARAMETER(IoControlCode);
+  status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, &inLen);
+  if (NT_SUCCESS(status)) {
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -((LONGLONG)in->TimeoutMs * 10000LL);
+    status = KeWaitForSingleObject(&ctx->IrqEvent, Executive, KernelMode,
+                                   FALSE, in->TimeoutMs ? &timeout : NULL);
+  }
+  WdfRequestComplete(Request, status);
+}
+#endif
+
 VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                               size_t OutputBufferLength,
                               size_t InputBufferLength, ULONG IoControlCode)
@@ -29,11 +79,25 @@ VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
   PDEVICE_CONTEXT ctx = DeviceGetContext(WdfIoQueueGetDevice(Queue));
   NTSTATUS status = STATUS_SUCCESS;
   size_t info = 0;
+  WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
 
   do
   {
+    /* IT8888_SAFE_SINGLE_OWNER (2026-12-14): one handle at a time owns the
+       hardware IOCTLs; another gets ERROR_SHARING_VIOLATION (32). */
+    if (!It8888IoctlIsHardwareFree(IoControlCode) && !It8888ClaimOwner(ctx, file)) {
+      status = STATUS_SHARING_VIOLATION;
+      break;
+    }
     switch (IoControlCode)
     {
+    case IOCTL_IT8888_GET_STATE:
+    {
+      GET_OUT(IT8888_STATE, out);
+      It8888GetState(ctx, file, out);
+      COMPLETE(sizeof(*out));
+      break;
+    }
     case IOCTL_IT8888_PCI_CFGRW: {
     GET_IN(IT8888_PCI_CFG_RW, in);
     GET_OUT(IT8888_PCI_CFG_RW, out);
@@ -128,6 +192,14 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
     }
     case IOCTL_IT8888_DMA_ALLOC:
     {
+#if IT8888_SAFE_NO_FREE_ARMED
+      /* An allocation replaces (frees) the buffer a live channel reads. */
+      if (It8888ArmLiveOrAbandoned(ctx)) {
+        ctx->RefusedFreeArmed++;
+        status = STATUS_DEVICE_BUSY;
+        break;
+      }
+#endif
       GET_IN(IT8888_DMA_ALLOC_REQUEST, in);
       GET_OUT(IT8888_DMA_INFO, out);
       status = It8888DmaAllocate(ctx, in->Size, in->Reserved, out);
@@ -161,6 +233,13 @@ case IOCTL_IT8888_DMA_CHECK: {
     break;
 } case IOCTL_IT8888_DMA_FREE:
     {
+#if IT8888_SAFE_NO_FREE_ARMED
+      if (It8888ArmLiveOrAbandoned(ctx)) {
+        ctx->RefusedFreeArmed++;
+        status = STATUS_DEVICE_BUSY;
+        break;
+      }
+#endif
       It8888DmaFree(ctx);
       break;
     }
@@ -213,9 +292,22 @@ case IOCTL_IT8888_DMA_CHECK: {
     {
       GET_IN(IT8888_DDMA_REQUEST, in);
       GET_OUT(IT8888_DDMA_STATUS, out);
+#if IT8888_SAFE_CLOSE
+      /* A closed owner left a channel armed: the card may still be on it.
+         No new arm until DDMA_FINISH / DDMA_CLEAR / PANIC_RESET (a deliberate
+         recovery step) or a driver restart (power-off). */
+      if (ctx->Abandoned && !(in->Flags & IT8888_DDMA_FLAG_DRY_RUN)) {
+        status = STATUS_DEVICE_BUSY;
+        break;
+      }
+#endif
       status = It8888DdmaArm(ctx, in, out);
-      if (NT_SUCCESS(status))
+      if (NT_SUCCESS(status)) {
+        WdfSpinLockAcquire(ctx->OwnerLock);
+        ctx->ArmedBy = file;
+        WdfSpinLockRelease(ctx->OwnerLock);
         COMPLETE(sizeof(*out));
+      }
       break;
     }
     case IOCTL_IT8888_DDMA_START:
@@ -267,12 +359,14 @@ case IOCTL_IT8888_DDMA_PROBE: {
     case IOCTL_IT8888_DDMA_CLEAR:
     {
       It8888DdmaClear(ctx);
+      ctx->Abandoned = FALSE;
       break;
     }
     case IOCTL_IT8888_DDMA_FINISH:
     {
       GET_OUT(IT8888_DDMA_FINISH_RESULT, out);
       status = It8888DdmaFinish(ctx, out);
+      ctx->Abandoned = FALSE;
       /* STATUS_DEVICE_NOT_READY still carries a useful result */
       COMPLETE(sizeof(*out));
       break;
@@ -296,6 +390,12 @@ case IOCTL_IT8888_DDMA_PROBE: {
     }
     case IOCTL_IT8888_WAIT_IRQ:
     {
+#if IT8888_SAFE_WAITIRQ_PARALLEL
+      status = WdfRequestForwardToIoQueue(Request, ctx->WaitQueue);
+      if (NT_SUCCESS(status))
+        return;   /* completed by It8888EvtIoWaitIrq */
+      break;
+#else
       GET_IN(IT8888_WAIT_IRQ_REQUEST, in);
       LARGE_INTEGER timeout;
       timeout.QuadPart = -((LONGLONG)in->TimeoutMs * 10000LL);
@@ -305,6 +405,7 @@ case IOCTL_IT8888_DDMA_PROBE: {
       {
       }
       break;
+#endif
     }
     case IOCTL_IT8888_TRACE_GET:
     {
@@ -321,6 +422,7 @@ case IOCTL_IT8888_DDMA_PROBE: {
     case IOCTL_IT8888_PANIC_RESET:
     {
       status = It8888PanicReset(ctx);
+      ctx->Abandoned = FALSE;
       break;
     }
     case IOCTL_IT8888_CLEAR_ERRORS:

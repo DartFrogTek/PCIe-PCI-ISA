@@ -150,11 +150,24 @@ NTSTATUS Vdma8237Out(PDEVICE_CONTEXT ctx, USHORT port, UCHAR value)
 
   if (port >= 0xC0 && port <= 0xDF)
   {
+#if IT8888_SAFE_VDMA16_FIX
+    /* 2026-12-14: the 16-bit controller has 4 ports a channel (C0h/C2h ch4,
+       C4h/C6h ch5, C8h/CAh ch6, CCh/CEh ch7) and its control registers at
+       D0h-DEh.  The old decode tested rel % 8, so ch5/ch7 address and count
+       writes fell through to the control switch and were dropped, and every
+       D0h-DFh write computed channel 8 or 9 and returned
+       STATUS_INVALID_PARAMETER before reaching the switch. */
+    UCHAR ch = (port <= 0xCF) ? (UCHAR)(4 + (port - 0xC0) / 4) : 0;
+    USHORT rel = port - 0xC0;
+    USHORT sel = (port <= 0xCF) ? (USHORT)(rel % 4) : 1;   /* 1: control (switch below) */
+#else
     UCHAR ch = 4 + (UCHAR)((port - 0xC0) / 4);
     if (ch > 7)
       return STATUS_INVALID_PARAMETER;
     USHORT rel = port - 0xC0;
-    if ((rel % 8) == 0)
+    USHORT sel = (USHORT)(rel % 8);
+#endif
+    if (sel == 0)
     {
       if (!s->FlipFlop1)
         s->Ch[ch].BaseAddr = (s->Ch[ch].BaseAddr & 0xFF00) | value;
@@ -166,7 +179,7 @@ NTSTATUS Vdma8237Out(PDEVICE_CONTEXT ctx, USHORT port, UCHAR value)
       }
       s->FlipFlop1 ^= 1;
     }
-    else if ((rel % 8) == 2)
+    else if (sel == 2)
     {
       if (!s->FlipFlop1)
         s->Ch[ch].BaseCount = (s->Ch[ch].BaseCount & 0xFF00) | value;

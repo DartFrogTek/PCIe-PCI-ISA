@@ -259,6 +259,47 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_DDMA_CFG_SETTLE 0x00000002u /* a throw-away config read before every DDMA-window burst */
 #define IT8888_FEATURE_DDMA_MASK_FIX   0x00000004u /* finish masks with +F = 01h (else the old 04h) */
 #define IT8888_FEATURE_DDMA_AUTOINIT   0x00000008u /* DDMA_ARM honours IT8888_DDMA_FLAG_AUTOINIT */
+/* 2026-12-14 (source only, unproven until the person builds and runs the test
+   plan in FIX_PLACEMENT_AUDIT.md).  Each one is a compile switch in the driver
+   (IT8888_SAFE_* in it8888.h) and reports its bit only when built in. */
+#define IT8888_FEATURE_SINGLE_OWNER    0x00000010u /* one handle owns the hardware IOCTLs at a time; others get ERROR_SHARING_VIOLATION (observers may use the hardware-free IOCTLs) */
+#define IT8888_FEATURE_CLOSE_SAFE      0x00000020u /* a handle closed with a channel armed: no hardware access, the DMA buffer is kept, the event is latched in GET_STATE */
+#define IT8888_FEATURE_CHANNEL_ALLOW   0x00000040u /* DDMA unmask/START only on channels in the allow mask (GET_STATE.ChannelAllowMask) */
+#define IT8888_FEATURE_VDMA16_FIX      0x00000080u /* shadow 8237: channels 5/7 address/count and D0h-DEh control ports decoded */
+#define IT8888_FEATURE_DPC_ONESHOT     0x00000100u /* the interrupt DPC auto-finishes single-cycle arms only (not AUTOINIT) */
+#define IT8888_FEATURE_WAITIRQ_PARALLEL 0x00000200u /* WAIT_IRQ waits in its own queue, not in front of every other IOCTL */
+#define IT8888_FEATURE_NO_FREE_ARMED   0x00000400u /* DMA_FREE / DMA_ALLOC refused while a channel is armed (the card would DMA from freed memory) */
+
+/* IOCTL_IT8888_GET_STATE (added 2026-12-14): cached driver state, NO hardware
+   access (no config or port cycle), so any handle may call it at any time,
+   including a status-only "observer" (e.g. a tray app) while another program
+   owns the card.  Older drivers fail it (ERROR_INVALID_FUNCTION). */
+#define IOCTL_IT8888_GET_STATE \
+  IT8888_IOCTL(0x891, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_STATE_VERSION 1u
+#define IT8888_STATE_OWNED             0x00000001u /* a handle owns the hardware IOCTLs now */
+#define IT8888_STATE_CALLER_IS_OWNER   0x00000002u /* ... and it is the caller */
+#define IT8888_STATE_ARMED             0x00000004u /* Ddma.Armed */
+#define IT8888_STATE_ABANDONED         0x00000008u /* an owner closed (exit, kill or crash) with a channel armed; cleared by DDMA_FINISH, DDMA_CLEAR or PANIC_RESET */
+typedef struct IT8888_STATE
+{
+  uint32_t Version;            /* IT8888_STATE_VERSION */
+  uint32_t Features;           /* as GET_FEATURES */
+  uint32_t Flags;              /* IT8888_STATE_* */
+  uint32_t OwnerProcessId;     /* 0 when not owned */
+  uint32_t ChannelAllowMask;   /* bit n = channel n may be unmasked/started */
+  uint8_t  ArmedChannel;       /* valid with ARMED */
+  uint8_t  AbandonedChannel;   /* valid with ABANDONED */
+  uint16_t Reserved0;
+  uint32_t ArmedFlags;         /* IT8888_DDMA_FLAG_* of the live arm */
+  uint32_t AbandonedFlags;     /* IT8888_DDMA_FLAG_* of the abandoned arm */
+  uint32_t AbandonedProcessId; /* the process that closed with the arm live */
+  uint32_t AbandonCount;       /* since the driver started */
+  uint32_t RefusedNotOwner;    /* hardware IOCTLs refused because another handle owns them */
+  uint32_t RefusedChannel;     /* unmask/START refused by the channel allow mask */
+  uint32_t RefusedFreeArmed;   /* DMA_FREE/ALLOC refused while armed */
+  uint32_t Reserved[4];
+} IT8888_STATE, *PIT8888_STATE;
 typedef struct IT8888_CFG_ACCESS
 {
   uint16_t Offset;

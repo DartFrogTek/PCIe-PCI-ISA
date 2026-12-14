@@ -3617,3 +3617,40 @@ Measuring the card clock from the IRQ times to correct this is not worth it: eac
   - So a live write could go through the bridge itself, queued and sent between guest accesses, with index save and restore and a read after each write. It must never come from a second program opening the driver while DOSBox-X has it.
   - Until a tool stage proves a mid-transfer mixer write on the card, "live" means: apply at the next start, or with the card idle (no transfer, ring idle).
 - Games that write the mixer themselves (SB Pro and later; none of the SB 2.0 set so far): the bridge already logs "SB mixer write by the game". A general control would apply its levels on top of these writes, as a scale, rather than fight them. To be decided once such a game is in the test set.
+
+### 42g. Duke3D and ROTT measured; levels left at stock (2026-12-14)
+
+**Recordings** (tools\audiocap; same Line In level; the runs were clean): duke-music/duke-sfx and rott-music/rott-sfx, made with run_test.ps1 -NoSfx and -MusicVol 0.
+
+- `levels.ps1`, K-weighted, at FM FFh / voice AAh:
+
+  | Program | Music | Effects | Effects minus music |
+  |---|---|---|---|
+  | DOOM | -38.5 | -35.9 | +2.6 |
+  | Duke3D | -44.7 | -31.1 | +13.6 |
+  | ROTT | -45.3 | -31.4 | +13.8 |
+
+- So the card's FM music sits about 3-14 dB under the effects at these settings. One 04h value can't level all three: the best (77h) still leaves 6.4 dB.
+- Most of the gap is the games' own levels:
+  - DOOM's effects were at 8 of 15.
+  - The Apogee music is at 200 of 255.
+  - The Apogee AdLib driver plays quieter than DOOM's (6.2-6.8 dB under DOOM's music).
+- `levels.ps1 -MusicGain/-SfxGain` predicts other game settings: with everything at its maximum, 66h would leave 3.9 dB. These predictions are guesses about each game's volume curve.
+
+**Decision (the person):** "set it to what it should be default ... we shouldn't mess with this", with poor-quality speakers taken as part of what was heard. So everything is stock:
+
+- **Card mixer:** nothing written. The card profile has `Levels = @{}`, and dev_sb.ps1 passes `isa8888 sb mixer fm/voice = -1`.
+  - The bridge reads -1 as "do not write": isa8888.cpp maps it to cfg 0, and `sb_mixer_init` skips 0.
+  - DOSBox-X's own default for both options is also -1.
+- **Doom:** DEFAULT.ORG's music_volume 8 and sfx_volume 8 (dev_sb.ps1 -MusicVol default 15 -> 8).
+- **Duke3D / ROTT:** their files' MusicVolume 200 / FXVolume 220, unchanged.
+- Kept for later: -MusicVol / -SfxVol / -NoSfx / -MixerFm / -MixerVoice, levels.ps1, audiocap, the tool's mixdump stage, and the recordings.
+
+**What "stock" sounds like:**
+
+- PicoGUS v4.1.1 power-on (sbdsp.cpp `sbdsp_init` -> `sbmixer_reset`): voice 04h = EEh, FM 26h = EEh, master 22h = FFh.
+  - Against today's FFh/AAh (the v4.1.1 table, (n<<1)|(n>>3) in 1.5 dB steps: FFh is 31, EEh is 29, AAh is 21): voice EEh is 8 steps above AAh, and FM EEh is 2 steps under FFh.
+  - So stock voice is +12 dB over AAh, and FM is -3 dB from FFh.
+- Doom's music at 8 instead of 15 is about -5.5 dB (inferred).
+- So after a power cycle all PCM effects get much louder relative to the FM music than in today's runs. That is how the card and games ship.
+- Until the card is powered off, it still holds today's 26h = FFh and 04h = AAh: nothing writes the mixer now, so the next runs sound like today's apart from Doom's quieter music.

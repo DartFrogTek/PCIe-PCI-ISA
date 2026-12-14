@@ -21,25 +21,23 @@
         'sb opl read after write'             = 'true'
         'sb read after write during transfer' = 'true'
     }
-    # Output levels, ONE setting for every program on this card (2026-12-13: the person
-    # wants a general balance, not values per game).  The bridge writes them to the
-    # card's mixer once at start with the card idle (isa8888 sb mixer fm / voice).
-    # dev_sb.ps1 -MixerFm / -MixerVoice override them for one run (measuring).
-    #   MixerFm    26h FM (OPL) volume: FFh = loudest, already the top.
-    #   MixerVoice 04h voice (PCM) volume: AAh.  v4.1.1 firmware: each nibble step
-    #              is 3.0 dB (99h -3, BBh +3, CCh +6, DDh +9, EEh +12 dB from AAh).
-    #   Measured with tools\audiocap\levels.ps1 (music-only and effects-only
-    #   recordings of each program; it recommends one MixerVoice for all of them).
-    # The games' own volumes follow ONE convention, not tuned per game:
-    #   music at the game's maximum, effects at the game's shipped default.
-    #   Doom: music_volume 15 (max), sfx_volume 8 (DEFAULT.ORG).  Duke3D and ROTT:
-    #   their files' MusicVolume 200 / FXVolume 220 for now (music not yet at their
-    #   maximum 255: left as it was until the line-in measurements; a guess that
-    #   255 is about +2 dB).  -MusicVol / -SfxVol / -NoSfx override them for one run.
-    Levels      = @{
-        MixerFm    = 255
-        MixerVoice = 170
-    }
+    # Output levels: card defaults, nothing written (2026-12-14, the person: "set it
+    # to what it should be default ... we shouldn't mess with this").  Empty Levels:
+    # dev_sb.ps1 passes isa8888 sb mixer fm/voice = -1, which the bridge reads as
+    # "do not write" (isa8888.cpp: -1 -> cfg 0; sb_mixer_init writes nothing for 0),
+    # so the card keeps its own mixer values.  PicoGUS v4.1.1 power-on values
+    # (sbdsp.cpp sbdsp_init -> sbmixer_reset): voice 04h = EEh, FM 26h = EEh,
+    # master 22h = FFh.  A mixer value written by an earlier run or tool step stays
+    # until the card is powered off (or a mixer reset, 00h).
+    # dev_sb.ps1 -MixerFm / -MixerVoice still write a value for one run (measuring;
+    # 04h/26h nibble steps are 3.0 dB each, v4.1.1 table).  Put MixerFm/MixerVoice
+    # keys here to make a written value the default again.
+    # The games keep their own shipped volumes: Doom sfx_volume 8 and
+    # music_volume 8 (DEFAULT.ORG); Duke3D and ROTT MusicVolume 200 / FXVolume
+    # 220 (their files).  -MusicVol / -SfxVol / -NoSfx override them for one run.
+    # Earlier tuned values (2026-12-13): FM FFh, voice AAh, Doom music 15;
+    # measurements in SB_STEP_TEST_REVIEW.md 42f-42g (tools\audiocap\levels.ps1).
+    Levels      = @{}
     # DOSBox-X's own devices that must stay off this card's ports
     Dosbox      = @{
         'sblaster sbtype'   = 'none'

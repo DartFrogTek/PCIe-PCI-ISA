@@ -84,7 +84,29 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     memset(out, 0, outb);
   switch (code) {
   case IOCTL_IT8888_GET_FEATURES:
-    if (outb >= 4) { *(uint32_t *)out = 0x0Fu; n = 4; }
+    /* 0x7F0: the 2026-12-14 driver safety bits (public.h IT8888_FEATURE_SINGLE_OWNER..NO_FREE_ARMED), mirrored only */
+    if (outb >= 4) { *(uint32_t *)out = 0x0Fu | 0x7F0u; n = 4; }
+    break;
+  case IOCTL_IT8888_GET_STATE:   /* 2026-12-14: as the safety driver, idle and owned by the caller */
+    if (outb >= sizeof(IT8888_STATE)) {
+      IT8888_STATE *st = (IT8888_STATE *)out;
+      st->Version = IT8888_STATE_VERSION;
+      st->Features = 0x0Fu | 0x7F0u;
+      st->Flags = IT8888_STATE_OWNED | IT8888_STATE_CALLER_IS_OWNER;
+      st->OwnerProcessId = (uint32_t)GetCurrentProcessId();
+      st->ChannelAllowMask = 0x0Au;
+      /* test hooks: another owner, or an abandoned arm (dry runs only) */
+      if (getenv("ISA8888_FAKE_OTHER_OWNER")) {
+        st->Flags = IT8888_STATE_OWNED;
+        st->OwnerProcessId = (uint32_t)atoi(getenv("ISA8888_FAKE_OTHER_OWNER"));
+      }
+      if (getenv("ISA8888_FAKE_ABANDONED")) {
+        st->Flags |= IT8888_STATE_ABANDONED;
+        st->AbandonedChannel = 1; st->AbandonedFlags = 0x4005u; st->AbandonCount = 1;
+        st->AbandonedProcessId = (uint32_t)atoi(getenv("ISA8888_FAKE_ABANDONED"));
+      }
+      n = sizeof(IT8888_STATE);
+    }
     break;
   case IOCTL_IT8888_GET_INFO:
     if (outb >= sizeof(IT8888_INFO)) {

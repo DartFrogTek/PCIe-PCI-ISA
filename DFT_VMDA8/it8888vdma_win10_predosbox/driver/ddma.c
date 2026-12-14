@@ -67,7 +67,26 @@ ULONG It8888DdmaFeatures(VOID)
          | IT8888_FEATURE_DDMA_MASK_FIX
 #endif
          | IT8888_FEATURE_DDMA_AUTOINIT
+         | It8888SafeFeatures()   /* 2026-12-14 switches (device.c) */
       ;
+}
+
+/* IT8888_SAFE_CHANNEL_ALLOW (2026-12-14): may this channel be unmasked?  Only
+   channels whose DREQ has a source on the board (rev 00: 1 and 3, rule 3).
+   Unmasking a channel with a floating DREQ froze the bus. */
+static BOOLEAN DdmaUnmaskAllowed(PDEVICE_CONTEXT ctx, UCHAR ch)
+{
+#if IT8888_SAFE_CHANNEL_ALLOW
+  if (ch < 8 && (IT8888_DDMA_CHANNEL_ALLOW & (1u << ch)))
+    return TRUE;
+  ctx->RefusedChannel++;
+  It8888Trace(ctx, IT8888_TRACE_ERROR, 0xDD0000C0u | ch, IT8888_DDMA_CHANNEL_ALLOW, 0);
+  return FALSE;
+#else
+  UNREFERENCED_PARAMETER(ctx);
+  UNREFERENCED_PARAMETER(ch);
+  return TRUE;
+#endif
 }
 /* Callable at <= DISPATCH_LEVEL (the interrupt DPC's auto-finish uses it):
    BUS_INTERFACE_STANDARD GetBusData may be called at IRQL <= DISPATCH_LEVEL,
@@ -178,6 +197,11 @@ NTSTATUS It8888DdmaArm(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REQUEST req, PIT8888_DD
     if (req->Flags & IT8888_DDMA_FLAG_AUTOINIT)
         mode |= 0x10; /* 8237 mode bit 4: auto-initialize at TC */
 
+    /* Refused before any hardware access (dry runs touch no hardware). */
+    if ((req->Flags & IT8888_DDMA_FLAG_UNMASK) && !(req->Flags & IT8888_DDMA_FLAG_DRY_RUN) &&
+        !DdmaUnmaskAllowed(ctx, req->Channel))
+        return STATUS_ACCESS_DENIED;
+
     if (req->Flags & IT8888_DDMA_FLAG_DRY_RUN) {
         RtlZeroMemory(&ctx->Ddma, sizeof(ctx->Ddma));
         ctx->Ddma.Armed = 1;
@@ -270,6 +294,10 @@ NTSTATUS It8888DdmaStart(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
 
     if (!ctx->Ddma.Armed || ctx->Ddma.Base == 0) {
         st = STATUS_DEVICE_NOT_READY;
+        goto out_unlock;
+    }
+    if (!DdmaUnmaskAllowed(ctx, ctx->Ddma.Channel)) {
+        st = STATUS_ACCESS_DENIED;
         goto out_unlock;
     }
 

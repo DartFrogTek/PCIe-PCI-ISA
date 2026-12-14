@@ -1,5 +1,12 @@
 #include "it8888.h"
 
+/* 2026-12-14: per-handle context (the opener's process id, for GET_STATE). */
+typedef struct _IT8888_FILE_CONTEXT
+{
+  ULONG Pid;
+} IT8888_FILE_CONTEXT, *PIT8888_FILE_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IT8888_FILE_CONTEXT, It8888FileGetContext)
+
 NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
   UNREFERENCED_PARAMETER(Driver);
@@ -10,6 +17,16 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WDF_IO_QUEUE_CONFIG qcfg;
   WDF_INTERRUPT_CONFIG icfg; WDF_DMA_ENABLER_CONFIG dmacfg; WDF_PNPPOWER_EVENT_CALLBACKS pnp;
   UNICODE_STRING sym;
+  WDF_FILEOBJECT_CONFIG fcfg;
+  WDF_OBJECT_ATTRIBUTES fattrs;
+
+  /* 2026-12-14: file callbacks for the single owner and the close record
+     (IT8888_SAFE_SINGLE_OWNER / IT8888_SAFE_CLOSE).  Must be set before
+     WdfDeviceCreate.  Create always succeeds: a second opener only learns it
+     is not the owner when it calls a hardware IOCTL. */
+  WDF_FILEOBJECT_CONFIG_INIT(&fcfg, It8888EvtFileCreate, WDF_NO_EVENT_CALLBACK, It8888EvtFileCleanup);
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fattrs, IT8888_FILE_CONTEXT);
+  WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, &fattrs);
 
   WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_IT8888VDMA);
   WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered); WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp); pnp.EvtDevicePrepareHardware = It8888EvtPrepareHardware; pnp.EvtDeviceReleaseHardware = It8888EvtReleaseHardware; WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp); WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
@@ -31,6 +48,12 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   if (!NT_SUCCESS(status))
     return status;
 
+  WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+  lockAttrs.ParentObject = device;
+  status = WdfSpinLockCreate(&lockAttrs, &ctx->OwnerLock);
+  if (!NT_SUCCESS(status))
+    return status;
+
   It8888TraceInit(ctx);
   Vdma8237Reset(ctx);
 
@@ -45,6 +68,19 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
       WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Queue);
   if (!NT_SUCCESS(status))
     return status;
+
+#if IT8888_SAFE_WAITIRQ_PARALLEL
+  /* WAIT_IRQ is forwarded here, so a long wait no longer holds the sequential
+     queue (every other IOCTL used to wait behind it). */
+  {
+    WDF_IO_QUEUE_CONFIG wcfg;
+    WDF_IO_QUEUE_CONFIG_INIT(&wcfg, WdfIoQueueDispatchParallel);
+    wcfg.EvtIoDeviceControl = It8888EvtIoWaitIrq;
+    status = WdfIoQueueCreate(device, &wcfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->WaitQueue);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+#endif
 
   WDF_DMA_ENABLER_CONFIG_INIT(
       &dmacfg, WdfDmaProfilePacket64,
@@ -158,7 +194,15 @@ VOID It8888EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
    * starts touching the bridge, otherwise the next config/window read can
    * freeze the machine (see ddma.c).
    */
-  if (ctx->Ddma.Armed) {
+  /* IT8888_SAFE_DPC_ONESHOT (2026-12-14): not for AUTOINIT arms.  A looping
+     channel raises an IRQ per block (SB) and must stay live; finishing it here
+     would end the stream at its first block.  (No ISA IRQ reaches this driver
+     on the rev 00 board, so neither path runs there today.) */
+  if (ctx->Ddma.Armed
+#if IT8888_SAFE_DPC_ONESHOT
+      && !(ctx->Ddma.Flags & IT8888_DDMA_FLAG_AUTOINIT)
+#endif
+      ) {
     It8888DdmaFinishRaw(ctx);
     ctx->Ddma.AutoFinishCount++;
   }
@@ -166,3 +210,132 @@ VOID It8888EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
   KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
 }
 
+
+/* ---- 2026-12-14: single owner, close record, state (FIX_PLACEMENT_AUDIT.md) ---- */
+
+ULONG It8888SafeFeatures(VOID)
+{
+  return 0
+#if IT8888_SAFE_SINGLE_OWNER
+         | IT8888_FEATURE_SINGLE_OWNER
+#endif
+#if IT8888_SAFE_CLOSE
+         | IT8888_FEATURE_CLOSE_SAFE
+#endif
+#if IT8888_SAFE_CHANNEL_ALLOW
+         | IT8888_FEATURE_CHANNEL_ALLOW
+#endif
+#if IT8888_SAFE_VDMA16_FIX
+         | IT8888_FEATURE_VDMA16_FIX
+#endif
+#if IT8888_SAFE_DPC_ONESHOT
+         | IT8888_FEATURE_DPC_ONESHOT
+#endif
+#if IT8888_SAFE_WAITIRQ_PARALLEL
+         | IT8888_FEATURE_WAITIRQ_PARALLEL
+#endif
+#if IT8888_SAFE_NO_FREE_ARMED
+         | IT8888_FEATURE_NO_FREE_ARMED
+#endif
+      ;
+}
+
+VOID It8888EvtFileCreate(WDFDEVICE Device, WDFREQUEST Request, WDFFILEOBJECT FileObject)
+{
+  UNREFERENCED_PARAMETER(Device);
+  PIT8888_FILE_CONTEXT fc = It8888FileGetContext(FileObject);
+  fc->Pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+  WdfRequestComplete(Request, STATUS_SUCCESS);
+}
+
+/* Last handle of this file object closed: normal exit, kill or crash.  No
+   hardware access here (see IT8888_SAFE_CLOSE in it8888.h). */
+VOID It8888EvtFileCleanup(WDFFILEOBJECT FileObject)
+{
+  PDEVICE_CONTEXT ctx = DeviceGetContext(WdfFileObjectGetDevice(FileObject));
+  PIT8888_FILE_CONTEXT fc = It8888FileGetContext(FileObject);
+  BOOLEAN abandoned = FALSE;
+
+  WdfSpinLockAcquire(ctx->OwnerLock);
+#if IT8888_SAFE_CLOSE
+  if (ctx->ArmedBy == FileObject && ctx->Ddma.Armed &&
+      !(ctx->Ddma.Flags & IT8888_DDMA_FLAG_DRY_RUN)) {
+    ctx->Abandoned = TRUE;
+    ctx->AbandonedChannel = ctx->Ddma.Channel;
+    ctx->AbandonedFlags = ctx->Ddma.Flags;
+    ctx->AbandonedPid = fc->Pid;
+    ctx->AbandonCount++;
+    abandoned = TRUE;
+  }
+#endif
+  if (ctx->ArmedBy == FileObject)
+    ctx->ArmedBy = NULL;
+  if (ctx->Owner == FileObject) {
+    ctx->Owner = NULL;
+    ctx->OwnerPid = 0;
+  }
+  WdfSpinLockRelease(ctx->OwnerLock);
+
+  if (abandoned)
+    It8888Trace(ctx, IT8888_TRACE_ERROR, 0xC105EA4Du, ctx->AbandonedChannel, fc->Pid);
+}
+
+VOID It8888GetState(PDEVICE_CONTEXT ctx, WDFFILEOBJECT caller, PIT8888_STATE st)
+{
+  RtlZeroMemory(st, sizeof(*st));
+  st->Version = IT8888_STATE_VERSION;
+  st->Features = It8888DdmaFeatures();
+  WdfSpinLockAcquire(ctx->OwnerLock);
+  if (ctx->Owner) {
+    st->Flags |= IT8888_STATE_OWNED;
+    st->OwnerProcessId = ctx->OwnerPid;
+    if (ctx->Owner == caller)
+      st->Flags |= IT8888_STATE_CALLER_IS_OWNER;
+  }
+  if (ctx->Ddma.Armed) {
+    st->Flags |= IT8888_STATE_ARMED;
+    st->ArmedChannel = ctx->Ddma.Channel;
+    st->ArmedFlags = ctx->Ddma.Flags;
+  }
+  if (ctx->Abandoned) {
+    st->Flags |= IT8888_STATE_ABANDONED;
+    st->AbandonedChannel = ctx->AbandonedChannel;
+    st->AbandonedFlags = ctx->AbandonedFlags;
+    st->AbandonedProcessId = ctx->AbandonedPid;
+  }
+  st->AbandonCount = ctx->AbandonCount;
+#if IT8888_SAFE_CHANNEL_ALLOW
+  st->ChannelAllowMask = IT8888_DDMA_CHANNEL_ALLOW;
+#else
+  st->ChannelAllowMask = 0xEFu;   /* every channel but 4 */
+#endif
+  st->RefusedNotOwner = ctx->RefusedNotOwner;
+  st->RefusedChannel = ctx->RefusedChannel;
+  st->RefusedFreeArmed = ctx->RefusedFreeArmed;
+  WdfSpinLockRelease(ctx->OwnerLock);
+}
+
+/* Claims the hardware IOCTLs for this file object, or says another owns them.
+   Called for every IOCTL that is not hardware-free. */
+BOOLEAN It8888ClaimOwner(PDEVICE_CONTEXT ctx, WDFFILEOBJECT f)
+{
+#if IT8888_SAFE_SINGLE_OWNER
+  BOOLEAN ok;
+  if (!f)
+    return TRUE;   /* no file object (kernel caller): not ours to police */
+  WdfSpinLockAcquire(ctx->OwnerLock);
+  if (!ctx->Owner) {
+    ctx->Owner = f;
+    ctx->OwnerPid = It8888FileGetContext(f)->Pid;
+  }
+  ok = (ctx->Owner == f);
+  if (!ok)
+    ctx->RefusedNotOwner++;
+  WdfSpinLockRelease(ctx->OwnerLock);
+  return ok;
+#else
+  UNREFERENCED_PARAMETER(ctx);
+  UNREFERENCED_PARAMETER(f);
+  return TRUE;
+#endif
+}

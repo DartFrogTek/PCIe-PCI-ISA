@@ -268,6 +268,9 @@ typedef struct isa8888_backend {
      (port, DDMA, config, the close's finish and guard read).  Host-memory
      calls made before it still went through. */
   void (*stop_all)(void *ctx);
+  /* Optional (2026-12-14): how the last ddma_arm_ring set 8237 auto-init, for
+     the "SB ring: armed" log line.  NULL = not reported. */
+  const char *(*ddma_ring_path)(void *ctx);
 } isa8888_backend;
 
 /* The emulator. */

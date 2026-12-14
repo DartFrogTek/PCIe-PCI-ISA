@@ -66,8 +66,30 @@ function Ctl([string]$exe, [string[]]$a) {
     if ($DryRun) { return "" }
     $r = (& $exe @a 2>&1 | Out-String).TrimEnd()
     if ($r) { $r -split "`r?`n" | ForEach-Object { Say "    $_" } }
+    if ($LASTEXITCODE -eq 4) { Say "BUSY (exit 4): the it8888vdma driver is in use by another program; nothing was sent. Close it and run this again. Not a wedge."; Finish 1 }
     if ($LASTEXITCODE -ne 0) { Say "FAILED (exit $LASTEXITCODE). Stopping. Reboot before trying again."; Finish 1 }
     return $r
+}
+
+# Driver owner / abandoned-arm check (2026-12-14): `it8888ctl_dev.exe state` asks
+# the one-owner driver (features 10h-400h) for its cached state, no bus cycle.
+# Exit 4: another program has the driver (not a wedge); 5: a program exited with
+# a DMA channel armed (power off); anything else (0, or an older driver/tool): go on.
+function Test-DriverFree([string]$exe) {
+    if ($DryRun -or -not (Test-Path $exe)) { return $true }
+    $sr = (& $exe state 2>&1 | Out-String).TrimEnd()
+    $sc = $LASTEXITCODE
+    if ($sc -eq 4) {
+        if ($sr) { $sr -split "`r?`n" | ForEach-Object { Say "    $_" } }
+        Say "BUSY: the it8888vdma driver is in use by another program (pid in the line above): DOSBox-X, another it8888ctl, or driver_safety_check.ps1 hold. Nothing was sent to the card. Close it and run this again. This is NOT a wedge: no power-off needed."
+        return $false
+    }
+    if ($sc -eq 5) {
+        if ($sr) { $sr -split "`r?`n" | ForEach-Object { Say "    $_" } }
+        Say "A program exited with a DMA channel still armed (line above). Nothing was sent. Power off at the wall for 30 s, boot, then run this again."
+        return $false
+    }
+    return $true
 }
 
 Say "=== ISA8888 SB-mode setup, once per boot$(if ($DryRun) { ' (DRY RUN)' }) ==="
@@ -119,11 +141,17 @@ if ($dev) {
 # before a plain restart would make init, bridge-iowin and cfgwrite pile up
 # 40-50 ms timeouts, the pattern that froze the PC at 16:28 and 22:17 on
 # 2026-12-12.  Exit 0 ALIVE, 3 STILL WEDGED.
+Say "> $(Split-Path -Leaf $ctlDev) state"
+if (-not (Test-DriverFree $ctlDev)) { Finish 1 }
 Say "> $(Split-Path -Leaf $ctlDev) alive"
 if (-not $DryRun) {
     $ar = (& $ctlDev alive 2>&1 | Out-String).TrimEnd()
     $ac = $LASTEXITCODE
     if ($ar) { $ar -split "`r?`n" | ForEach-Object { Say "    $_" } }
+    if ($ac -eq 4) {
+        Say "BUSY: alive was refused because another program has the it8888vdma driver (error 32). Nothing reached the bus and no setup marker was written. Close that program and run this again. This is NOT a wedge: no power-off needed."
+        Finish 1
+    }
     if ($ac -ne 0) {
         Say "The IT8888 is not answering normally (alive exit $ac). Nothing else was sent and no setup marker was written."
         Say "Run nothing else: power off at the wall for 30 s, boot, then run this again."

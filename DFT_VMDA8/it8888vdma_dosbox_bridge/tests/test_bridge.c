@@ -144,6 +144,7 @@ typedef struct sim {
   int stopped;             /* backend stop_all called: every later call is a violation */
   unsigned v_after_stop;   /* backend calls after stop_all */
   unsigned log_trace;      /* "trace ..." log lines */
+  unsigned log_ring_path;  /* "SB ring: armed" lines that carry the backend's arm path (2026-12-14) */
   unsigned io_total;       /* port reads + writes the card saw */
   unsigned bw_dma;         /* card writes by the bridge on its own while the SB was in DMA (must be 0) */
   unsigned gw_dma;         /* the guest's card writes while the SB was in DMA */
@@ -576,6 +577,11 @@ static int b_arm_ring(void *c, unsigned ch, uint32_t count) {
   return rc;
 }
 
+static const char *b_ring_path(void *c) {
+  (void)c;
+  return "arm path: test backend";
+}
+
 static int b_finish(void *c, int *gone) {
   sim *s = (sim *)c;
   /* Rule 2 before rule 6 (2026-12-12 19:51): a finish is never preceded by a
@@ -628,6 +634,8 @@ static void h_log(void *c, int level, const char *msg) {
     ((sim *)c)->log_errors++;
   if (!strncmp(msg, "trace", 5))
     ((sim *)c)->log_trace++;
+  if (!strncmp(msg, "SB ring: armed", 14) && strstr(msg, "; arm path: test backend"))
+    ((sim *)c)->log_ring_path++;
   if (getenv("ISA8888_TEST_VERBOSE"))
     printf("    [log %d] %s\n", level, msg);
 }
@@ -688,8 +696,10 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   be.ddma_arm_start = b_arm;
   be.ddma_finish = b_finish;
   be.stop_all = b_stop_all;
-  if (make_ring)
+  if (make_ring) {
     be.ddma_arm_ring = b_arm_ring;
+    be.ddma_ring_path = b_ring_path;
+  }
   be.now_us = b_now;
   be.sleep_ms = b_sleep;
   be.spin_us = b_spin;
@@ -1809,6 +1819,7 @@ static void test_sb_ring(void) {
   dsp(br, 0x40); dsp(br, 256 - 45);
   CHECK(s->arms == 1 && s->ring_arms == 1 && s->count == 32768 && s->arm_after_40 == 1,
         "armed once, as a 32 KB ring, right after 40h xx (arms %u, rings %u, count %u)", s->arms, s->ring_arms, (unsigned)s->count);
+  CHECK(s->log_ring_path == 1, "the armed line names the backend's arm path (%u)", s->log_ring_path);
   dsp(br, 0x48); dsp(br, (uint8_t)((g.blk - 1) & 0xFF)); dsp(br, (uint8_t)((g.blk - 1) >> 8));
   dsp(br, 0x1C);
   CHECK(s->arms == 1 && s->finishes == 0, "no DDMA call at 48h or 1Ch");

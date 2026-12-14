@@ -11,6 +11,65 @@
 #include "public.h"
 
 #define IT8888_POOL_TAG '8tII'
+
+/*
+ * 2026-12-14 safety switches (FIX_PLACEMENT_AUDIT.md).  Each is a separate,
+ * revertible change: set it to 0 and rebuild to get the old behaviour back.
+ * Each one reports an IT8888_FEATURE_* bit (public.h) only when built in, so
+ * the tools and the bridge can tell old drivers from new.
+ *
+ * IT8888_SAFE_SINGLE_OWNER: the first handle that calls a hardware IOCTL owns
+ *   them until it closes; any other handle gets STATUS_SHARING_VIOLATION
+ *   (ERROR_SHARING_VIOLATION, 32) for those.  The hardware-free IOCTLs
+ *   (GET_FEATURES, GET_STATE, IRQ_STATUS, TRACE_GET, DMA_INFO,
+ *   8237_SNAPSHOT, WAIT_IRQ) work on any handle, so a status-only tray app can
+ *   watch while DOSBox-X plays.  Today's scripts never open two handles at
+ *   once (dev_sb.ps1 runs it8888ctl, then waits for DOSBox-X to exit).
+ * IT8888_SAFE_CLOSE: an owner closed with a channel armed (normal exit
+ *   without finish, kill, crash): the driver does NOT touch the hardware, keeps
+ *   the DMA buffer (the card may still be reading it) and latches the event in
+ *   GET_STATE (ABANDONED).  Why no finish here: the proven exits stop the card
+ *   on its live channel first (PicoGUS keeps DREQ after D0h/reset, and "never
+ *   mask under a live DREQ" is a wedge rule: REV §8-9, rule 5), and only the
+ *   card protocol (the bridge) knows how.  A config cycle right after a card
+ *   write without the rule 6 guard is also a known wedge.  So the driver records
+ *   it and leaves recovery to a power-off, as the card-dirty marker does.
+ * IT8888_SAFE_CHANNEL_ALLOW: DDMA unmask (ARM with UNMASK, START) only on
+ *   channels in IT8888_DDMA_CHANNEL_ALLOW (bit n = channel n).  Rev 00 board:
+ *   only DREQ1 and DREQ3 have a source (rule 3); unmasking 0/2/6 froze the
+ *   bus.  Arming without unmask (register writes only) stays allowed, as the
+ *   tool's probes do it.
+ * IT8888_SAFE_VDMA16_FIX: shadow 8237 decode of channels 5/7 and D0h-DEh.
+ * IT8888_SAFE_DPC_ONESHOT: the interrupt DPC auto-finish skips AUTOINIT arms
+ *   (it would end a looping stream at its first block IRQ).
+ * IT8888_SAFE_WAITIRQ_PARALLEL: WAIT_IRQ waits in a parallel queue.
+ * IT8888_SAFE_NO_FREE_ARMED: DMA_FREE / DMA_ALLOC refused while armed or
+ *   abandoned (STATUS_DEVICE_BUSY).
+ */
+#ifndef IT8888_SAFE_SINGLE_OWNER
+#define IT8888_SAFE_SINGLE_OWNER 1
+#endif
+#ifndef IT8888_SAFE_CLOSE
+#define IT8888_SAFE_CLOSE 1
+#endif
+#ifndef IT8888_SAFE_CHANNEL_ALLOW
+#define IT8888_SAFE_CHANNEL_ALLOW 1
+#endif
+#ifndef IT8888_DDMA_CHANNEL_ALLOW
+#define IT8888_DDMA_CHANNEL_ALLOW 0x0Au   /* channels 1 and 3 */
+#endif
+#ifndef IT8888_SAFE_VDMA16_FIX
+#define IT8888_SAFE_VDMA16_FIX 1
+#endif
+#ifndef IT8888_SAFE_DPC_ONESHOT
+#define IT8888_SAFE_DPC_ONESHOT 1
+#endif
+#ifndef IT8888_SAFE_WAITIRQ_PARALLEL
+#define IT8888_SAFE_WAITIRQ_PARALLEL 1
+#endif
+#ifndef IT8888_SAFE_NO_FREE_ARMED
+#define IT8888_SAFE_NO_FREE_ARMED 1
+#endif
 #define IT8888_CFG_CH01 0x40
 #define IT8888_CFG_CH23 0x44
 #define IT8888_CFG_CH45 0x48
@@ -128,11 +187,32 @@ typedef struct _DEVICE_CONTEXT
   ULONG LastIrqVector;
   ULONG LastIrqStatus;
   WDFWAITLOCK HwLock;
+  /* 2026-12-14 safety state (all touched at PASSIVE_LEVEL from the
+     sequential queue or the file callbacks, under OwnerLock). */
+  WDFSPINLOCK OwnerLock;
+  WDFFILEOBJECT Owner;          /* the handle that owns the hardware IOCTLs, or NULL */
+  ULONG OwnerPid;
+  WDFFILEOBJECT ArmedBy;        /* the handle whose ARM is live */
+  BOOLEAN Abandoned;
+  UCHAR AbandonedChannel;
+  ULONG AbandonedFlags;
+  ULONG AbandonedPid;
+  ULONG AbandonCount;
+  ULONG RefusedNotOwner;
+  ULONG RefusedChannel;
+  ULONG RefusedFreeArmed;
+  WDFQUEUE WaitQueue;           /* IT8888_SAFE_WAITIRQ_PARALLEL */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 
 DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DEVICE_FILE_CREATE It8888EvtFileCreate;
+EVT_WDF_FILE_CLEANUP It8888EvtFileCleanup;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL It8888EvtIoWaitIrq;
+ULONG It8888SafeFeatures(VOID);
+VOID It8888GetState(PDEVICE_CONTEXT ctx, WDFFILEOBJECT caller, PIT8888_STATE st);
+BOOLEAN It8888ClaimOwner(PDEVICE_CONTEXT ctx, WDFFILEOBJECT f);
 EVT_WDF_DRIVER_DEVICE_ADD It8888EvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE It8888EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE It8888EvtReleaseHardware;

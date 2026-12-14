@@ -30,6 +30,7 @@ param(
     [int]$MusicVol = -1,    # card: Doom music_volume 0-15, Duke3D/ROTT MusicVolume 0-255 (-1: the defaults)
     [int]$SfxVol = -1,      # card: Doom sfx_volume 0-15, Duke3D/ROTT FXVolume 0-255
     [switch]$NoSfx,         # card: music only (effects device off, no SB DMA): Doom, Duke3D, ROTT
+    [switch]$ArmViaDriver,  # card: session ring armed by the driver's auto-init flag (unproven; default the proven path)
     [switch]$DryRun,
     [switch]$List
 )
@@ -66,6 +67,7 @@ switch ($cardP.Kind) {
         if ($MusicVol -ge 0) { $a.MusicVol = $MusicVol }
         if ($SfxVol -ge 0) { $a.SfxVol = $SfxVol }
         if ($NoSfx) { $a.NoSfx = $true }
+        if ($ArmViaDriver) { $a.ArmViaDriver = $true }
         & (Join-Path $here $cardP.CardRunner) @a
     }
     "gus" {

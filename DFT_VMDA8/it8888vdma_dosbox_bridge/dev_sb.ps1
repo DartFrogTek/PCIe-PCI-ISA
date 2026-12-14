@@ -18,6 +18,9 @@
 #                                #   the program's config, commands and steps from the profiles;
 #                                #   pass checks at the end of the report.  run_test.ps1 calls this.
 #   .\dev_sb.ps1 -Segments       # the older segments (sb ring=false) instead of the session ring
+#   .\dev_sb.ps1 -ArmViaDriver   # session ring armed with the driver's auto-init flag (feature 08h,
+#                                #   isa8888 sb arm via driver=true): UNPROVEN on the card; default
+#                                #   is the proven arm path on every driver (2026-12-14)
 #   .\dev_sb.ps1 -TimeIrq        # session ring with guest IRQs from the host clock only
 #                                #   (sb irq from card=false; default: the card's block IRQ)
 #   .\dev_sb.ps1 -Lag            # session ring with a one-block delay: the card plays the
@@ -52,7 +55,7 @@ param(
     [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
     [switch]$CardOpl,       # music on the card's OPL: isa8888 ports=220-22f,388-38b:8220, DOSBox-X OPL off
     [switch]$OplAllWrites,  # with -CardOpl: isa8888 sb opl all writes=true (no skipping of unchanged OPL values; reads after writes stay)
-    [int]$MusicVol = 15,    # Doom music_volume 0-15 (was 8: the card's music was far below the effects); Duke3D/ROTT MusicVolume 0-255 (default: the file's)
+    [int]$MusicVol = 8,     # Doom music_volume 0-15 (8 = DEFAULT.ORG, the stock default; 15 from 2026-12-13 to 12-14); Duke3D/ROTT MusicVolume 0-255 (default: the file's)
     [int]$SfxVol = 8,       # Doom sfx_volume 0-15; Duke3D/ROTT FXVolume 0-255 (default: the file's)
     [int]$MixerFm = -1,     # -CardOpl: card mixer 26h (FM volume) written once at start, card idle; -1 leave, 255 = FFh loudest
     [int]$MixerVoice = -1,  # card mixer 04h (voice volume) the same way; -1 leave
@@ -62,6 +65,7 @@ param(
     [switch]$NoSfx,         # music only, no SB DMA at all: Doom snd_sfxdevice 0 (with -CardOpl), Duke3D FXDevice 13, ROTT FXMode 0
     [switch]$Ring,          # accepted for old command lines: the session ring is the default now
     [switch]$Segments,      # isa8888 sb ring=false
+    [switch]$ArmViaDriver,  # isa8888 sb arm via driver=true (unproven driver auto-init arm)
     [switch]$TimeIrq,       # isa8888 sb irq from card=false
     [switch]$Lag,           # isa8888 sb lag us=11520 (one 128-byte block at 11111 Hz)
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated SB 2.0 on (no card access)
@@ -88,7 +92,7 @@ if ($Program -ne "doom") {
         if ($PSBoundParameters.ContainsKey('SfxVol'))   { $gameLevels.SfxVol = $SfxVol }
         if ($NoSfx) { $gameLevels.NoSfx = [switch]$true }
         foreach ($v in $gameLevels.Values) { if ($v -is [int] -and ($v -lt 0 -or $v -gt 255)) { Write-Host "-MusicVol/-SfxVol 0-255 for $Program" -ForegroundColor Red; exit 2 } }
-        $MusicVol = 15; $SfxVol = 8; $NoSfx = [switch]$false   # the Doom checks below
+        $MusicVol = 8; $SfxVol = 8; $NoSfx = [switch]$false   # the Doom checks below
     } elseif ($NoSfx -or $PSBoundParameters.ContainsKey('MusicVol') -or $PSBoundParameters.ContainsKey('SfxVol')) {
         Write-Host "-NoSfx, -MusicVol and -SfxVol: Doom, Duke3D and ROTT only." -ForegroundColor Red; exit 2 }
     if ($DoomArgs) { Write-Host "-DoomArgs is Doom's." -ForegroundColor Red; exit 2 }
@@ -200,6 +204,14 @@ if ($Emulated) {
         $bootT = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
         if ($inst -and $inst -gt $bootT) { Say "The it8888vdma driver was (re)installed at $inst, after this boot started: no DDMA until a full power-on. Not started."; Finish }
     }
+    # 2026-12-14: the one-owner driver: refuse to start when another program has it
+    # (not a wedge) or a program left a DMA channel armed (power off).  No bus cycle.
+    if (-not $DryRun -and (Test-Path $ctlDev)) {
+        $sr = (& $ctlDev state 2>&1 | Out-String).TrimEnd()
+        $sc = $LASTEXITCODE
+        if ($sc -eq 4) { $sr -split "`r?`n" | ForEach-Object { Say "  $_" }; Say "BUSY: the it8888vdma driver is in use by another program (pid above): close it (another DOSBox-X, it8888ctl, or driver_safety_check.ps1 hold) and run this again. Not started; not a wedge."; Finish }
+        if ($sc -eq 5) { $sr -split "`r?`n" | ForEach-Object { Say "  $_" }; Say "A program exited with a DMA channel still armed (above): power off at the wall for 30 s, boot, set up, then run this again. Not started."; Finish }
+    }
     # Root port ASPM off (idempotent; dev_sb_setup.ps1 already did it this boot).
     if (-not $KeepAspm) {
         $aspmExe = $null
@@ -211,7 +223,7 @@ if ($Emulated) {
                 Push-Location $t
                 $r = (& $aspmExe aspm off 2>&1 | Out-String).TrimEnd()
                 Pop-Location
-                $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot' } |
+                $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot|BUSY|NOTE' } |
                     ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
             }
         } else { Say "ASPM: skipped, no it8888ctl with the aspm command." }
@@ -225,7 +237,8 @@ if ($Emulated) {
 # AdLib music was about 20 dB below its effects): the -CardOpl defaults now, unless given.
 if ($CardOpl) {
     # 12:59: -SfxVol 8 sounded best (demo2); the rest left for a later volume tool
-    # the card profile's Levels: one output balance for every program (sb20-picogus: FM 255, voice 170)
+    # the card profile's Levels (sb20-picogus since 2026-12-14: empty = card defaults, no mixer write;
+    # -MixerFm/-MixerVoice still write a value for one run)
     $cl = if ($cardP.Levels) { $cardP.Levels } else { @{} }
     if (-not $PSBoundParameters.ContainsKey('MixerFm') -and $cl.ContainsKey('MixerFm'))       { $MixerFm = [int]$cl.MixerFm }
     if (-not $PSBoundParameters.ContainsKey('MixerVoice') -and $cl.ContainsKey('MixerVoice')) { $MixerVoice = [int]$cl.MixerVoice }
@@ -291,6 +304,7 @@ if ($Emulated) {
     if ($Music) { $dbx['sblaster oplmode'] = 'opl2' }
     $brg = [ordered]@{}; foreach ($k in $cardP.Bridge.Keys) { if ($k -notlike 'sb mixer *') { $brg[$k] = $cardP.Bridge[$k] } }
     if ($Segments) { $brg['sb ring'] = 'false' }
+    if ($ArmViaDriver) { $brg['sb arm via driver'] = 'true' }
     if ($TimeIrq)  { $brg['sb irq from card'] = 'false' }
     if ($Lag)      { $brg['sb lag us'] = '11520' }
     # 2026-12-13: every card write followed by a read of 8220 (OPL as select, read,

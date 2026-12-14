@@ -648,7 +648,7 @@ static void isa8888_start(Section *sec) {
         return;
     }
 
-    char err[160];
+    char err[400];   /* 2026-12-14: room for the busy / abandoned-arm messages */
     isa.sim = std::string(section->Get_string("backend")) == "sim";
     isa.cfg.sb_tap = isa.sim ? 1u : 0u; /* the oracle's reference: bytes as the guest's 8237 passed them */
     if (isa.sim) {
@@ -739,6 +739,12 @@ static void isa8888_start(Section *sec) {
                 sprintf(msg, "SB: rule 6 guard read port %04X", (unsigned)(r.host_first + (gp - r.guest_first)));
                 trace_line(msg);
             }
+        }
+        /* 2026-12-14: the session ring keeps the proven arm path unless asked. */
+        if (section->Get_bool("sb arm via driver")) {
+            isa8888_win32_set_ring_via_driver(&isa.be, 1);
+            LOG_MSG("ISA8888: sb arm via driver = true: the session ring uses the driver's auto-init flag if the driver has it (UNPROVEN on the card)");
+            trace_line("SB: sb arm via driver = true (unproven driver auto-init path)");
         }
     }
 
@@ -854,6 +860,12 @@ void ISA8888_AddConfigSection(void) {
     Pint->Set_help("DDMA throughput in bytes per second used to time GUS uploads. The bridge stays\n"
                    "off the ISA bus until an upload would end at this rate, then polls for TC every\n"
                    "10 ms. Keep it at or above the real rate (110-120 KB/s measured).");
+
+    Pbool = secprop->Add_bool("sb arm via driver", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("sb ring: arm the session ring with the driver's 8237 auto-init flag (driver feature 08h)\n"
+                    "instead of the proven path (arm masked, one config read, the mode register write with\n"
+                    "auto-init added, start). false (default) = the proven path on every driver. true is\n"
+                    "for testing once 'sb-step-test 7 mode=autoinit via=driver' has passed on the card.");
 
     Pbool = secprop->Add_bool("sb ring", Property::Changeable::OnlyAtStart, true);
     Pbool->Set_help("SB DMA playback by a session ring (default): the IT8888 channel is armed ONCE, right after\n"

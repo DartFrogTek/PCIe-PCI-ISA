@@ -2312,11 +2312,15 @@ static int ses_arm(isa8888_bridge *br, int late, uint8_t cmd) {
     br->stats.sb_late_arms++;
     logf_(br, ISA8888_LOG_WARN, "SB ring: LATE arm at DSP %02Xh (no 40h time constant came "
           "first): %u-byte ring on channel %d armed before the command's last byte; no DDMA "
-          "call after this until exit", cmd, (unsigned)n, br->cfg.dma);
+          "call after this until exit%s%s", cmd, (unsigned)n, br->cfg.dma,
+          br->be.ddma_ring_path ? "; " : "",
+          br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
   } else {
     logf_(br, ISA8888_LOG_INFO, "SB ring: armed once for the session after the guest's time "
           "constant (40h %02X): %u-byte ring on channel %d, guard read + gate first; no DDMA "
-          "call after this until exit", cmd, (unsigned)n, br->cfg.dma);
+          "call after this until exit%s%s", cmd, (unsigned)n, br->cfg.dma,
+          br->be.ddma_ring_path ? "; " : "",
+          br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
   }
   return 0;
 }
