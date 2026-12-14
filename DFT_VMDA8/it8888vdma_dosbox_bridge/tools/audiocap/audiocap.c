@@ -5,8 +5,12 @@
 
      audiocap list
      audiocap record SECONDS OUT.wav [dev=N] [tones=440,660,1760]
-     audiocap analyze IN.wav [tones=440,660,1760]
+     audiocap analyze IN.wav [tones=440,660,1760] [lr=1]
      audiocap selftest
+
+   lr=1 (2026-12-14, the SB Pro stereo test): per second, each channel on its
+   own: strongest frequency, level of each tones= frequency, and a verdict
+   (L only / R only / both / silent / L = R, i.e. mono).
 
    Recording: 48000 Hz, 16-bit, stereo.  Analysis, per second and channel:
    RMS and peak in dBFS, clipped samples, the strongest frequency (8192-point
@@ -33,6 +37,9 @@
 
 static double g_tones[MAXT];
 static unsigned g_ntones;
+static int g_lr;               /* lr=1: per-channel strongest frequency, tones and verdict */
+#define SILENT_DB (-50.0)      /* lr=1: a channel under this RMS (dBFS) counts as silent */
+#define SAME_DB (-30.0)        /* lr=1: L-R difference this far under the louder channel = the same signal (mono) */
 
 /* ---------- analysis ---------- */
 
@@ -71,12 +78,42 @@ static double tone_db(const double *x, unsigned n, double f) {
   return db(2.0 * sqrt(re * re + im * im) / ws / 32768.0);
 }
 
-typedef struct { double rms[2], peak[2], top_hz, top_db, tone[MAXT]; unsigned clip[2]; } sec_res;
+typedef struct {
+  double rms[2], peak[2], top_hz, top_db, tone[MAXT]; unsigned clip[2];
+  double ctop_hz[2], ctop_db[2], ctone[2][MAXT], diff_db; /* lr=1: per channel; RMS of L-R in dBFS */
+} sec_res;
+
+/* strongest frequency of x[0..frames): the middle 8192 samples */
+static void top_freq(const double *x, unsigned frames, double *hz, double *dbv) {
+  static double re[FFTN], im[FFTN];
+  double best = 0, ws = 0;
+  unsigned i, n = frames >= FFTN ? FFTN : 0, bi = 0, off;
+  *hz = 0; *dbv = -240.0;
+  if (!n) return;
+  off = (frames - n) / 2;
+  for (i = 0; i < n; ++i) {
+    double h = 0.5 - 0.5 * cos(2.0 * PI * i / (n - 1));
+    re[i] = x[off + i] * h; im[i] = 0; ws += h;
+  }
+  fft(re, im, n);
+  for (i = 2; i < n / 2; ++i) { /* skip DC */
+    double m = re[i] * re[i] + im[i] * im[i];
+    if (m > best) { best = m; bi = i; }
+  }
+  if (bi > 0 && bi + 1 < n / 2) { /* parabolic interpolation on log magnitude */
+    double a = log(re[bi - 1] * re[bi - 1] + im[bi - 1] * im[bi - 1] + 1e-20);
+    double b = log(best + 1e-20);
+    double g = log(re[bi + 1] * re[bi + 1] + im[bi + 1] * im[bi + 1] + 1e-20);
+    double d = (a - 2 * b + g) != 0 ? 0.5 * (a - g) / (a - 2 * b + g) : 0;
+    *hz = ((double)bi + d) * RATE / n;
+  } else *hz = (double)bi * RATE / n;
+  *dbv = db(2.0 * sqrt(best) / ws / 32768.0);
+}
 
 static void analyse_second(const int16_t *pcm, unsigned frames, sec_res *r) {
-  static double mono[RATE], re[FFTN], im[FFTN];
-  double ss[2] = {0, 0}, pk[2] = {0, 0}, best = 0;
-  unsigned i, c, n, bi = 0;
+  static double mono[RATE], chx[2][RATE];
+  double ss[2] = {0, 0}, pk[2] = {0, 0}, sd = 0;
+  unsigned i, c;
   memset(r, 0, sizeof(*r));
   for (i = 0; i < frames; ++i) {
     for (c = 0; c < CH; ++c) {
@@ -85,37 +122,35 @@ static void analyse_second(const int16_t *pcm, unsigned frames, sec_res *r) {
       ss[c] += (double)v * v;
       if (a > pk[c]) pk[c] = a;
       if (v >= 32767 || v <= -32768) r->clip[c]++;
+      chx[c][i] = (double)v;
     }
     mono[i] = 0.5 * ((double)pcm[i * CH] + (double)pcm[i * CH + 1]);
+    sd += (chx[0][i] - chx[1][i]) * (chx[0][i] - chx[1][i]);
   }
   for (c = 0; c < CH; ++c) {
     r->rms[c] = db(sqrt(ss[c] / (frames ? frames : 1)) / 32768.0);
     r->peak[c] = db(pk[c] / 32768.0);
   }
-  /* strongest frequency: middle 8192 samples of the second */
-  n = frames >= FFTN ? FFTN : 0;
-  if (n) {
-    unsigned off = (frames - n) / 2;
-    double ws = 0;
-    for (i = 0; i < n; ++i) {
-      double h = 0.5 - 0.5 * cos(2.0 * PI * i / (n - 1));
-      re[i] = mono[off + i] * h; im[i] = 0; ws += h;
-    }
-    fft(re, im, n);
-    for (i = 2; i < n / 2; ++i) { /* skip DC */
-      double m = re[i] * re[i] + im[i] * im[i];
-      if (m > best) { best = m; bi = i; }
-    }
-    if (bi > 0 && bi + 1 < n / 2) { /* parabolic interpolation on log magnitude */
-      double a = log(re[bi - 1] * re[bi - 1] + im[bi - 1] * im[bi - 1] + 1e-20);
-      double b = log(best + 1e-20);
-      double g = log(re[bi + 1] * re[bi + 1] + im[bi + 1] * im[bi + 1] + 1e-20);
-      double d = (a - 2 * b + g) != 0 ? 0.5 * (a - g) / (a - 2 * b + g) : 0;
-      r->top_hz = ((double)bi + d) * RATE / n;
-    } else r->top_hz = (double)bi * RATE / n;
-    r->top_db = db(2.0 * sqrt(best) / ws / 32768.0);
-  }
+  r->diff_db = db(sqrt(sd / (frames ? frames : 1)) / 32768.0);
+  top_freq(mono, frames, &r->top_hz, &r->top_db);
   for (i = 0; i < g_ntones; ++i) r->tone[i] = tone_db(mono, frames, g_tones[i]);
+  if (g_lr)
+    for (c = 0; c < CH; ++c) {
+      top_freq(chx[c], frames, &r->ctop_hz[c], &r->ctop_db[c]);
+      for (i = 0; i < g_ntones; ++i) r->ctone[c][i] = tone_db(chx[c], frames, g_tones[i]);
+    }
+}
+
+/* lr=1 verdict for one second */
+static const char *lr_verdict(const sec_res *r, char *buf, size_t n) {
+  int l = r->rms[0] > SILENT_DB, rr = r->rms[1] > SILENT_DB;
+  double loud = r->rms[0] > r->rms[1] ? r->rms[0] : r->rms[1];
+  if (!l && !rr) return "silent";
+  if (l && rr && r->diff_db < loud + SAME_DB) return "L = R (the same signal: mono)";
+  if (l && !rr) { snprintf(buf, n, "L only, %.0f Hz", r->ctop_hz[0]); return buf; }
+  if (!l && rr) { snprintf(buf, n, "R only, %.0f Hz", r->ctop_hz[1]); return buf; }
+  snprintf(buf, n, "both: L %.0f Hz, R %.0f Hz", r->ctop_hz[0], r->ctop_hz[1]);
+  return buf;
 }
 
 static void report(const int16_t *pcm, unsigned frames) {
@@ -132,6 +167,14 @@ static void report(const int16_t *pcm, unsigned frames) {
            r.clip[0] + r.clip[1], r.top_hz, r.top_db);
     for (i = 0; i < g_ntones; ++i) printf("  %9.1f", r.tone[i]);
     printf("%s\n", r.clip[0] + r.clip[1] ? "  CLIPPED" : "");
+    if (g_lr) {
+      char vb[64];
+      printf("        L: %7.1f Hz @ %6.1f", r.ctop_hz[0], r.ctop_db[0]);
+      for (i = 0; i < g_ntones; ++i) printf("  %9.1f", r.ctone[0][i]);
+      printf("\n        R: %7.1f Hz @ %6.1f", r.ctop_hz[1], r.ctop_db[1]);
+      for (i = 0; i < g_ntones; ++i) printf("  %9.1f", r.ctone[1][i]);
+      printf("\n        L-R %6.1f dBFS  -> %s\n", r.diff_db, lr_verdict(&r, vb, sizeof(vb)));
+    }
     clipt += r.clip[0] + r.clip[1];
     if (r.peak[0] > maxpk) maxpk = r.peak[0];
     if (r.peak[1] > maxpk) maxpk = r.peak[1];
@@ -139,6 +182,7 @@ static void report(const int16_t *pcm, unsigned frames) {
   printf("total: %u frames (%.1f s), loudest peak %.1f dBFS, %u clipped samples%s\n", frames, (double)frames / RATE, maxpk, clipt,
          clipt ? " (input too hot: lower the recording level)" : maxpk < -30.0 ? " (very quiet: raise the recording level)" : "");
   if (g_ntones) printf("tone columns: dBFS of each frequency (a full-scale sine is 0); differences between columns are the relative levels\n");
+  if (g_lr) printf("lr=1: each channel on its own; silent = RMS under %.0f dBFS; \"L = R\" = L-R more than %.0f dB under the louder channel (mono)\n", SILENT_DB, -SAME_DB);
 }
 
 /* ---------- WAV ---------- */
@@ -262,7 +306,7 @@ static int cmd_record(unsigned seconds, const char *out, UINT dev) {
 /* ---------- self test (no device opened) ---------- */
 
 static int cmd_selftest(void) {
-  unsigned frames = 4 * RATE, i, fails = 0;
+  unsigned frames = 8 * RATE, i, fails = 0;
   int16_t *pcm = (int16_t *)malloc((size_t)frames * CH * 2u), *back;
   unsigned bf = 0;
   char tmp[MAX_PATH];
@@ -276,13 +320,21 @@ static int cmd_selftest(void) {
     if (v > 32767) v = 32767;
     if (v < -32768) v = -32768;
     pcm[i * CH] = pcm[i * CH + 1] = (int16_t)floor(v + 0.5);
+    if (s >= 4) { /* the stereo test: s4 L 440 only, s5 R 660 only, s6 both, s7 the same 440+660 on both (mono) */
+      double a = 32768.0 * pow(10, -12 / 20.0), lv = 0, rv = 0;
+      if (s == 4 || s == 6) lv = a * sin(2 * PI * 440 * t);
+      if (s == 5 || s == 6) rv = a * sin(2 * PI * 660 * t);
+      if (s == 7) lv = rv = 0.5 * a * (sin(2 * PI * 440 * t) + sin(2 * PI * 660 * t));
+      pcm[i * CH] = (int16_t)floor(lv + 0.5); pcm[i * CH + 1] = (int16_t)floor(rv + 0.5);
+    }
   }
-  g_tones[0] = 440; g_tones[1] = 660; g_tones[2] = 1760; g_ntones = 3;
-  printf("selftest: s0 440 Hz -12 dBFS; s1 + 1760 Hz -24 dBFS; s2 1760 Hz alone; s3 660 Hz clipping\n");
+  g_tones[0] = 440; g_tones[1] = 660; g_tones[2] = 1760; g_ntones = 3; g_lr = 1;
+  printf("selftest: s0 440 Hz -12 dBFS; s1 + 1760 Hz -24 dBFS; s2 1760 Hz alone; s3 660 Hz clipping; s4 L 440 only; s5 R 660 only; s6 both; s7 L = R\n");
   report(pcm, frames);
   {
-    sec_res r[4];
-    for (i = 0; i < 4; ++i) analyse_second(pcm + (size_t)i * RATE * CH, RATE, &r[i]);
+    sec_res r[8];
+    char vb[64];
+    for (i = 0; i < 8; ++i) analyse_second(pcm + (size_t)i * RATE * CH, RATE, &r[i]);
 #define T(c, m) do { if (!(c)) { printf("  FAIL: %s\n", m); fails++; } else printf("  ok: %s\n", m); } while (0)
     T(fabs(r[0].tone[0] + 12.0) < 0.3, "s0: 440 Hz measured -12 dBFS");
     T(fabs(r[0].rms[0] + 15.01) < 0.2, "s0: RMS -15 dBFS (a sine is 3 dB under its peak)");
@@ -290,6 +342,11 @@ static int cmd_selftest(void) {
     T(fabs(r[1].tone[2] + 24.0) < 0.3 && fabs(r[1].tone[0] + 12.0) < 0.3, "s1: 440 at -12 and 1760 at -24 in the same second");
     T(fabs(r[2].top_hz - 1760) < 5 && r[2].tone[0] < -60, "s2: 1760 alone, 440 absent");
     T(r[3].clip[0] > 0 && r[0].clip[0] == 0, "s3: clipping counted, none in s0");
+    T(!strncmp(lr_verdict(&r[4], vb, sizeof(vb)), "L only", 6) && fabs(r[4].ctop_hz[0] - 440) < 3, "s4: L only, 440 Hz");
+    T(!strncmp(lr_verdict(&r[5], vb, sizeof(vb)), "R only", 6) && fabs(r[5].ctop_hz[1] - 660) < 3, "s5: R only, 660 Hz");
+    T(!strncmp(lr_verdict(&r[6], vb, sizeof(vb)), "both", 4) && fabs(r[6].ctop_hz[0] - 440) < 3 && fabs(r[6].ctop_hz[1] - 660) < 3, "s6: both, L 440 / R 660");
+    T(!strncmp(lr_verdict(&r[7], vb, sizeof(vb)), "L = R", 5), "s7: L = R (mono)");
+    T(r[4].ctone[0][0] > -13 && r[4].ctone[1][0] < -60, "s4: 440 Hz in L at -12, absent in R");
   }
   GetTempPathA(sizeof(tmp), tmp);
   strncat(tmp, "audiocap_selftest.wav", sizeof(tmp) - strlen(tmp) - 1);
@@ -307,6 +364,7 @@ static void parse_opts(int argc, char **argv, int from, UINT *dev) {
   int i;
   for (i = from; i < argc; ++i) {
     if (!strncmp(argv[i], "dev=", 4) && dev) *dev = (UINT)strtoul(argv[i] + 4, NULL, 0);
+    else if (!strncmp(argv[i], "lr=", 3)) g_lr = atoi(argv[i] + 3) ? 1 : 0;
     else if (!strncmp(argv[i], "tones=", 6)) {
       char *p = argv[i] + 6;
       g_ntones = 0;
@@ -342,8 +400,8 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr,
           "audiocap list\n"
-          "audiocap record SECONDS OUT.wav [dev=N] [tones=440,660,1760]   (48000 Hz 16-bit stereo)\n"
-          "audiocap analyze IN.wav [tones=...]                           (a WAV in the same format)\n"
+          "audiocap record SECONDS OUT.wav [dev=N] [tones=440,660,1760] [lr=1]   (48000 Hz 16-bit stereo)\n"
+          "audiocap analyze IN.wav [tones=...] [lr=1]                   (a WAV in the same format; lr=1: each channel on its own)\n"
           "audiocap selftest                                             (no device opened)\n");
   return 2;
 }

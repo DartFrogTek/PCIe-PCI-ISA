@@ -399,9 +399,9 @@ static void isa8888_close_bridge(void) {
                     (unsigned)st.sb_irq_card, (unsigned)st.sb_mixer_polls, (unsigned)st.sb_irq_timed,
                     (unsigned)st.sb_ring_ddma_late);
         if (st.sb_ring_arms)
-            LOG_MSG("ISA8888: SB card writes while the card was in a transfer: %u by the bridge on its own (must be 0), %u the game's own, %u the bridge's stop at exit; %u mixer polls skipped (the game's mixer index was on the card)",
+            LOG_MSG("ISA8888: SB card writes while the card was in a transfer: %u by the bridge on its own (must be 0), %u the game's own, %u the bridge's stop at exit; %u mixer polls skipped (the game's mixer index was on the card); %u mixer index restores to 82h (sb mixer restore%s)",
                     (unsigned)st.sb_bridge_writes_dma, (unsigned)st.sb_guest_writes_dma, (unsigned)st.sb_exit_writes_dma,
-                    (unsigned)st.sb_mixer_skipped);
+                    (unsigned)st.sb_mixer_skipped, (unsigned)st.sb_mix_restores, isa.cfg.sb_mixer_restore ? "=true" : " off");
         if (st.sb_ring_arms || st.sb_protect_reads)
             LOG_MSG("ISA8888: SB read after write: %u card writes while the card was in a transfer, %u card writes right after another card write with no read between (must be 0); "
                     "%u reads of base+0 after a card write (%u during a transfer)%s%s",
@@ -427,7 +427,8 @@ static void isa8888_close_bridge(void) {
             /* every DSP command the game sent, by value; "?" = one the bridge neither acts on nor knows to be harmless */
             static const uint8_t known[] = {0x04,0x0E,0x0F,0x10,0x14,0x16,0x17,0x1C,0x1F,0x20,0x24,0x2C,0x40,0x41,0x42,0x48,
                                             0x74,0x75,0x76,0x77,0x7D,0x7F,0x80,0x90,0x91,0x98,0x99,0xD0,0xD1,0xD3,0xD4,0xD5,0xD6,
-                                            0xD8,0xD9,0xDA,0xE0,0xE1,0xE2,0xE3,0xE4,0xE8,0xF2,0xF3,0xF8};
+                                            0xD8,0xD9,0xDA,0xE0,0xE1,0xE2,0xE3,0xE4,0xE8,0xF2,0xF3,0xF8,
+                                            0xF9,0xFA}; /* F9h/FAh: 8051 RAM read/write (2026-12-14) */
             std::string list;
             unsigned unk = 0, total = 0;
             for (unsigned c = 0; c < 256; ++c) {
@@ -452,6 +453,12 @@ static void isa8888_close_bridge(void) {
             LOG_MSG("ISA8888: SB card IRQs against the bridge's clock: estimate minus block end %+d to %+d bytes; %u seen after a stall or a held poll (position kept from the clock), "
                     "%u block ends found merged into one card IRQ (each one, the game got its own IRQ)",
                     (int)st.sb_irq_err_min, (int)st.sb_irq_err_max, (unsigned)st.sb_irq_late, (unsigned)st.sb_irq_merged);
+        if (isa.cfg.sb_clock_steer && st.sb_ring_arms)
+            LOG_MSG("ISA8888: SB clock steer: firmware rate %+d ppm against the nominal (last transfer), steering %+d ppm from %u fresh card IRQ pairs; %u block ends not counted as merged (the clock within a block + 5 ms)",
+                    (int)st.sb_clock_model_ppm, (int)st.sb_clock_steer_ppm, (unsigned)st.sb_clock_steer_updates, (unsigned)st.sb_irq_merge_held);
+        if (st.sb_irq_card > st.sb_irq_late)
+            LOG_MSG("ISA8888: SB card IRQs seen fresh (%u, polled every tick since the last one): estimate minus block end %+d to %+d bytes (the clock's own error; the range above also holds IRQs seen late after a held poll)",
+                    (unsigned)(st.sb_irq_card - st.sb_irq_late), (int)st.sb_irq_fresh_min, (int)st.sb_irq_fresh_max);
         if (isa.cfg.sb_self_ack)
             LOG_MSG("ISA8888: SB self ack: %u card IRQs acknowledged by the bridge, %u game 2xEh reads answered without the card",
                     (unsigned)st.sb_self_acks, (unsigned)st.sb_guest_acks_local);
@@ -462,6 +469,17 @@ static void isa8888_close_bridge(void) {
             uint32_t bblocks = 0, breads = isa8888_win32_guard_count(&isa.be, &bblocks);
             LOG_MSG("ISA8888: SB rule 6: %u guard reads by the bridge (%u failed or slow), %u by the backend (%u failed or slow)",
                     (unsigned)st.sb_guard_reads, (unsigned)st.sb_guard_blocks, (unsigned)breads, (unsigned)bblocks);
+        }
+        if (isa.cfg.card == ISA8888_CARD_GUS && isa.cfg.gus_rule6_read)
+            LOG_MSG("ISA8888: GUS rule 6 (gus read after write): %u reads of base+6 before DDMA arms (%u failed or slow); one more after the GF1 reset at exit, after this line",
+                    (unsigned)st.gus_guard_reads, (unsigned)st.sb_guard_blocks);
+        if (!isa.sim) {
+            /* Part E: the driver's own checks (no bus cycle; older drivers: no line) */
+            char dsafe[400];
+            if (isa8888_win32_driver_safety(&isa.be, dsafe, sizeof(dsafe)) == 0) {
+                LOG_MSG("ISA8888: driver checks: %s", dsafe);
+                if (isa.trace) { std::string t = std::string("driver checks: ") + dsafe; trace_line(t.c_str()); }
+            }
         }
         if (st.irq_polls)
             LOG_MSG("ISA8888: %u extra GUS IRQ status polls (gus irq poll us)", (unsigned)st.irq_polls);
@@ -582,6 +600,9 @@ static void isa8888_start(Section *sec) {
     isa.cfg.gus_pass_latches = section->Get_bool("gus pass latches") ? 1 : 0;
     isa.cfg.sb_ring = section->Get_bool("sb ring") ? 1 : 0;
     isa.cfg.sb_irq_time = section->Get_bool("sb irq from card") ? 0 : 1;
+    isa.cfg.sb_mixer_restore = section->Get_bool("sb mixer restore") ? 1 : 0;
+    isa.cfg.sb_clock_steer = section->Get_bool("sb clock steer") ? 1 : 0;
+    isa.cfg.sb_mixer_0e_restore = section->Get_bool("sb mixer 0e restore") ? 1 : 0;
     isa.cfg.sb_lag_us = (uint32_t)section->Get_int("sb lag us");
     isa.cfg.sb_self_ack = section->Get_bool("sb self ack") ? 1 : 0;
     isa.cfg.sb_opl_card_status = section->Get_bool("sb opl status from card") ? 1 : 0;
@@ -596,6 +617,7 @@ static void isa8888_start(Section *sec) {
     isa.cfg.sb_opl_read_after_write = section->Get_bool("sb opl read after write") ? 1 : 0;
     isa.cfg.sb_read_after_write_dma = section->Get_bool("sb read after write during transfer") ? 1 : 0;
     isa.cfg.gus_raw_kick = section->Get_bool("gus raw kick") ? 1 : 0;
+    isa.cfg.gus_rule6_read = section->Get_bool("gus read after write") ? 1 : 0;
     isa.cfg.gus_pio_word = section->Get_bool("gus pio word") ? 1 : 0;
     isa.cfg.gus_pio_dword = section->Get_bool("gus pio dword") ? 1 : 0;
     isa.cfg.gus_irq_trace = section->Get_bool("gus irq trace") ? 1 : 0;
@@ -790,7 +812,8 @@ static void isa8888_start(Section *sec) {
         LOG_MSG("ISA8888: GUS IRQ status also polled every %d us", isa.irq_poll_us);
     }
     LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
-            kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ? ", uploads by DDMA" :
+            kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ?
+            (isa.cfg.gus_rule6_read ? ", uploads by DDMA, read of base+6 after a card write before each arm (gus read after write)" : ", uploads by DDMA") :
             ", uploads by PIO") : kind == ISA8888_CARD_SB && isa.cfg.dma >= 0 ? (isa.cfg.sb_ring ?
             (isa.be.ddma_arm_ring ? ", session ring (armed once, after the first 40h)" : ", sb ring asked but this driver cannot: segments") :
             ", auto-init in segments") : "");
@@ -937,6 +960,22 @@ void ISA8888_AddConfigSection(void) {
     Pbool->Set_help("sb ring: time the game's IRQs by the card's own block-end IRQ (mixer 82h bit 0, read\n"
                     "only near each expected block end; the game's mixer index is put back). Off: from the\n"
                     "host clock alone (the card runs about 0.1% slow).");
+    Pbool = secprop->Add_bool("sb mixer restore", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("sb ring (default on since 2026-12-14; proven on the card: Duke3D, ROTT, tool stage): after each game access to the mixer data\n"
+                    "port while the card is in a transfer, write the card's mixer index back to 82h (then the\n"
+                    "usual read of base+0), so the block-end IRQs keep coming from the card. A bridge card\n"
+                    "write during a transfer. Off: polls stop until the card is idle; IRQs from the clock.");
+
+    Pbool = secprop->Add_bool("sb clock steer", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("sb ring (2026-12-14, NOT YET RUN ON THE CARD): the bridge's position clock runs at the PicoGUS\n"
+                    "firmware's rate for the time constant (its 44.1 kHz resampler, x2 per frame in SB Pro stereo),\n"
+                    "steered from fresh card IRQs (at most +-0.5 %), and a block end counts as merged only when\n"
+                    "the clock is more than a block plus 5 ms past it. Off: the nominal 1e6/(256-tc) (A/B).");
+
+    Pbool = secprop->Add_bool("sb mixer 0e restore", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("sb ring (2026-12-14, NOT YET RUN ON THE CARD): at exit, after the finish with the card idle, put\n"
+                    "mixer 0Eh back to mono when the game set SB Pro stereo (a DSP reset does not clear it; a later\n"
+                    "mono program would play on a card left in stereo). Each write followed by a read.");
 
     Pint = secprop->Add_int("gus dma poll ms", Property::Changeable::OnlyAtStart, 1);
     Pint->Set_help("GUS upload: after the expected transfer time, read reg 41h for TC every this many ms.");
@@ -1002,6 +1041,10 @@ void ISA8888_AddConfigSection(void) {
     Pbool->Set_help("GUS: send the game's IRQ/DMA latch writes (base+0Bh) to the card. Off (default): the\n"
                     "card keeps its own IRQ/DMA setup, as in the proven it8888ctl tests.");
 
+    Pbool = secprop->Add_bool("gus read after write", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("GUS: after a card write, read base+6 (IRQ status, no side effect) before the next DDMA arm, and\n"
+                    "once more after the GF1 reset at exit, so the driver's rule 6 check sees a read. No wait after\n"
+                    "the read. Off (default): as in the clean 2026-12-13 23:42 run (one rule 6 'no read' per upload).");
     Pbool = secprop->Add_bool("gus raw kick", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("GUS: send the game's DMA start value unchanged. Off (default): the DMA rate bits and\n"
                     "DMA IRQ enable are cleared on the card (fastest rate, like the proven 01h kick).");

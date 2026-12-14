@@ -55,6 +55,7 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     return status;
 
   It8888TraceInit(ctx);
+  It8888SafetyInit(ctx);  /* Part E: modes to their defaults */
   Vdma8237Reset(ctx);
 
   RtlInitUnicodeString(&sym, IT8888_DOS_DEVICE_NAME);
@@ -203,8 +204,8 @@ VOID It8888EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
       && !(ctx->Ddma.Flags & IT8888_DDMA_FLAG_AUTOINIT)
 #endif
       ) {
-    It8888DdmaFinishRaw(ctx);
-    ctx->Ddma.AutoFinishCount++;
+    if (It8888DdmaFinishRaw(ctx))
+      ctx->Ddma.AutoFinishCount++;
   }
 
   KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
@@ -236,6 +237,12 @@ ULONG It8888SafeFeatures(VOID)
 #endif
 #if IT8888_SAFE_NO_FREE_ARMED
          | IT8888_FEATURE_NO_FREE_ARMED
+#endif
+#if IT8888_SAFE_RULE6
+         | IT8888_FEATURE_RULE6_WATCH
+#endif
+#if IT8888_SAFE_SLOW_LATCH
+         | IT8888_FEATURE_SLOW_LATCH
 #endif
       ;
 }
@@ -304,6 +311,12 @@ VOID It8888GetState(PDEVICE_CONTEXT ctx, WDFFILEOBJECT caller, PIT8888_STATE st)
     st->AbandonedProcessId = ctx->AbandonedPid;
   }
   st->AbandonCount = ctx->AbandonCount;
+  if (It8888IsSlowLatched(ctx))
+    st->Flags |= IT8888_STATE_SLOW_LATCHED;    /* Part E */
+#if IT8888_SAFE_RULE6
+  if (ctx->R6Pending)
+    st->Flags |= IT8888_STATE_RULE6_PENDING;
+#endif
 #if IT8888_SAFE_CHANNEL_ALLOW
   st->ChannelAllowMask = IT8888_DDMA_CHANNEL_ALLOW;
 #else

@@ -1,13 +1,57 @@
-      0.000 [emu      0.900] bridge starting (first column: real ms since start)
-     14.696 [emu      0.900] opening the it8888vdma driver
-     21.093 [emu      0.900] SB: reading the IT8888 I/O windows (cfg58, 5C, 60)
-     27.276 [emu      0.900] SB: cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220
-     33.409 [emu      0.900] SB: rule 6 guard read port 822C
-     40.637 [emu      0.900] creating the bridge (allocates the DMA buffer if DMA is on)
-   2306.138 [emu   1615.457] SB mixer: 26h (FM volume) = FF at start, card idle
-   2314.473 [emu   1615.457] SB mixer: 04h (voice volume) = AA at start, card idle
-   2334.691 [emu   1617.816] SB ring: armed once for the session after the guest's time constant (40h D2): 32768-byte ring on channel 1, guard read + gate first; no DDMA call after this until exit
-   2370.422 [emu   1678.337] SB ring: transfer 1: DSP 1Ch, auto-init, 256 bytes a block at 10989 Hz; guest 8237 ch 1: 10630h, 4096 bytes (now at +0), auto-init
-   2379.813 [emu   1678.337] SB: the game wrote 22C = 1C while the card was in a transfer (a read of base+0 follows; shown for the first 8)
-  63441.206 [emu  62630.305] SB ring exit: card idle: read 022C (the last card access before the finish is a read), finish
-  63448.458 [emu  62630.305] bridge stopped
+      0.000 [emu      0.950] bridge starting (first column: real ms since start)
+     12.093 [emu      0.950] opening the it8888vdma driver
+     19.311 [emu      0.950] SB: reading the IT8888 I/O windows (cfg58, 5C, 60)
+     26.281 [emu      0.950] SB: cfg58=E4000220 cfg5C=E3008340 cfg60=E4008220
+     32.352 [emu      0.950] SB: rule 6 guard read port 822C
+     38.462 [emu      0.950] creating the bridge (allocates the DMA buffer if DMA is on)
+   7223.635 [emu   6439.658] SB DSP 1: reset (226h 1 then 0; ring not armed)
+   7231.764 [emu   6439.682] SB DSP 2: E1h (ring not armed)
+   7238.282 [emu   6439.694] SB DSP 3: 41h 2A F8 (ring not armed)
+   7254.701 [emu   6439.694] SB ring: armed once for the session after the guest's time constant (40h F8): 32768-byte ring on channel 1, guard read + gate first; no DDMA call after this until exit; arm path: proven (DDMA_ARM masked, config read, mode 59h at base+0Bh, DDMA_START)
+   7259.645 [emu   6439.701] SB DSP 4: 42h 2A F8 (ring armed, card idle)
+   7268.244 [emu   6443.901] SB DSP 5: D0h (ring armed, card idle)
+   7272.694 [emu   6443.905] SB DSP 6: D3h (ring armed, card idle)
+   7275.903 [emu   6443.907] SB mixer write by the game: 32h = E8 (other)
+   7279.056 [emu   6443.909] SB mixer write by the game: 33h = E8 (other)
+   7282.300 [emu   6443.928] SB DSP 7: reset (226h 1 then 0; ring armed, card idle)
+   7286.040 [emu   6444.126] SB DSP 8: reset (226h 1 then 0; ring armed, card idle)
+   7289.433 [emu   6444.153] SB DSP 9: E1h (ring armed, card idle)
+   7292.865 [emu   6444.166] SB DSP 10: 41h 2A F8 (ring armed, card idle)
+   7296.370 [emu   6444.172] SB DSP 11: 42h 2A F8 (ring armed, card idle)
+   7300.121 [emu   6444.449] SB DSP 12: D0h (ring armed, card idle)
+   7303.589 [emu   6444.453] SB DSP 13: D3h (ring armed, card idle)
+   7307.025 [emu   6444.455] SB mixer write by the game: 32h = E8 (other)
+   7310.493 [emu   6444.457] SB mixer write by the game: 33h = E8 (other)
+   7313.800 [emu   6444.476] SB DSP 14: reset (226h 1 then 0; ring armed, card idle)
+   7323.296 [emu   6444.674] SB DSP 15: reset (226h 1 then 0; ring armed, card idle)
+   7326.754 [emu   6444.701] SB DSP 16: E1h (ring armed, card idle)
+   7330.007 [emu   6444.713] SB DSP 17: 41h 2A F8 (ring armed, card idle)
+   7333.503 [emu   6444.721] SB DSP 18: 42h 2A F8 (ring armed, card idle)
+   7338.169 [emu   6450.385] SB DSP 19: D0h (ring armed, card idle)
+   7341.731 [emu   6450.390] SB DSP 20: D3h (ring armed, card idle)
+   7345.255 [emu   6450.406] SB DSP 21: 41h 2A F8 (ring armed, card idle)
+   7348.870 [emu   6450.413] SB DSP 22: 42h 2A F8 (ring armed, card idle)
+   7357.225 [emu   6450.418] SB DSP 23: D1h (ring armed, card idle)
+   7360.586 [emu   6450.428] SB DSP 24: B6h 30 FF 01 (ring armed, card idle)
+   7363.696 [emu   6450.428] SB ring: transfer 1: DSP B6h, auto-init, 1024 bytes a block at 44000 Hz; guest 8237 ch 1: 10630h, 4096 bytes (now at +0), auto-init
+   7372.682 [emu   6450.428] SB: the game wrote 22C = 01 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   7397.968 [emu   6497.008] SB: the game wrote 224 = 82 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   7419.925 [emu   6519.008] SB: the game wrote 224 = 82 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   7443.077 [emu   6542.015] SB: the game wrote 224 = 82 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   7467.225 [emu   6566.008] SB: the game wrote 224 = 82 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   7488.475 [emu   6587.008] SB: the game wrote 224 = 82 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   7513.422 [emu   6612.008] SB: the game wrote 224 = 82 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   7535.194 [emu   6634.008] SB: the game wrote 224 = 82 while the card was in a transfer (a read of base+0 follows; shown for the first 8)
+   9344.945 [emu   8444.833] SB mixer write by the game: 32h = D8 (other)
+   9351.278 [emu   8444.835] SB mixer write by the game: 33h = D8 (other)
+  38950.378 [emu  38049.402] SB DSP 25: D5h (ring armed, card in a transfer)
+  38955.690 [emu  38049.406] SB DSP 26: D3h (ring armed, transfer paused)
+  38959.285 [emu  38049.412] SB DSP 27: D5h (ring armed, transfer paused)
+  38969.571 [emu  38049.441] SB DSP 28: D3h (ring armed, transfer paused)
+  38974.673 [emu  38049.443] SB mixer write by the game: 32h = E8 (other)
+  38979.223 [emu  38049.445] SB mixer write by the game: 33h = E8 (other)
+  38988.983 [emu  38049.464] SB DSP 29: reset (226h 1 then 0; ring armed, transfer paused)
+  38993.886 [emu  38049.464] SB ring: transfer 1 ended (DSP reset): clock started, at 1388790 of 1024 bytes; 4169 mixer 82h polls; 1356 card IRQs, 0 timed; guest channel unmasked at the start, its 8237 count moved
+  40535.656 [emu  39579.304] driver checks: rule 6 count: checked 134, no read 0, short gap 0, refused 0, finish with a write pending 0; timing record (slow at 20 ms): 358611 accesses, slowest 21 us (port write 8221), slow 0, slow gate 0
+  40541.498 [emu  39579.304] SB ring exit: card idle: read 022C (the last card access before the finish is a read), finish
+  40545.365 [emu  39579.304] bridge stopped

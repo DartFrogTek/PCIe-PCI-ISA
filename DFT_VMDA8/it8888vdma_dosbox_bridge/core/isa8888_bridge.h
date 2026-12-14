@@ -81,6 +81,13 @@ typedef struct isa8888_config {
   /* GUS: send the guest's DMA kick unchanged.  Off: rate bits and DMA IRQ
      enable are cleared on the card, as in the proven 01h kick. */
   int gus_raw_kick;
+  /* GUS rule 6 (2026-12-14, default off): after a card write, one read of
+     base+6 (IRQ status: no side effect, the bridge's own status poll) before
+     the next DDMA arm, and one after the GF1 reset at exit, so the driver's
+     rule 6 check sees a read.  No wait after it: the 23:42 GUS run had a
+     config cycle straight after a card write 2345 times with no wedge.  For
+     the driver's refuse mode in GUS, set its gap to 0 (`safety gap=0`). */
+  int gus_rule6_read;
   /* GUS DMA uploads: 0 = PIO (the CPU writes DRAM byte by byte, no DDMA;
      default), 1 = DDMA (locked the PC at Doom's upload rate on 2026-12-11). */
   int gus_upload_ddma;
@@ -133,6 +140,30 @@ typedef struct isa8888_config {
      block IRQ, read from mixer 82h bit 0 near each expected block end
      (the guest's mixer index is put back), with time as the fall-back. */
   int sb_irq_time;
+  /* Session ring (2026-12-14, default 0, NOT YET RUN ON THE CARD): after each
+     game access to the mixer data port (2x5) while the card is in a
+     transfer, put the card's mixer index back to 82h (one bridge write of
+     2x4, then the usual read of base+0), so the block-end polls go on.  The
+     game's next 2x5 access without its own 2x4 write is re-pointed first,
+     as today.  0: polls are skipped until the card is idle (IRQs from time). */
+  int sb_mixer_restore;  /* DOSBox-X default true since 2026-12-14 (proven); 0 here in a zeroed cfg */
+  /* sb ring (2026-12-14, NOT YET RUN ON THE CARD): the position clock runs at
+     the PicoGUS v4.1.1 firmware rate for the time constant (its 44.1 kHz
+     resampler, rateratio = ((1e6/interval) << 12) / 44100, interval
+     (256-tc) us, x2 per frame when mixer 0Eh bit 1 was set at the start
+     command), steered from fresh card IRQs (EWMA, anchors at least 1 s apart,
+     +-0.5 %); a block end is counted as merged only when the estimate is more
+     than one block plus the late window past it.  0: the nominal 1e6/(256-tc)
+     and the old merge rule (A/B).  DOSBox-X default true. */
+  int sb_clock_steer;
+  /* sb ring (2026-12-14, NOT YET RUN ON THE CARD): at exit, after the finish
+     with the card idle, put mixer 0Eh back to mono (the game's last 0Eh with
+     bit 1 cleared) when the game set SB Pro stereo: a DSP reset does not
+     clear it, and a later mono program that never writes 0Eh would play on a
+     card left in stereo.  Index 0Eh, value, index 82h, each write followed by
+     a read of base+0 (the tool's stereo restore, proven 3 times 2026-12-14).
+     DOSBox-X default true. */
+  int sb_mixer_0e_restore;
   /* Session ring: host ring length in bytes (0 = 32768; at most the host
      DMA buffer).  Independent of the guest's block size. */
   uint32_t sb_ring_len;
@@ -344,8 +375,16 @@ typedef struct isa8888_stats {
                                              write with no read between (must be 0 with read after write on) */           /* 388h status reads answered by the bridge (06h, both timers off) */
   uint32_t sb_irq_late;     /* card IRQs first seen more than the poll window after the clock's block end */
   int32_t sb_irq_err_min, sb_irq_err_max; /* clock estimate minus the block end, bytes, at each card IRQ */
+  int32_t sb_irq_fresh_min, sb_irq_fresh_max; /* the same, only card IRQs seen fresh (polled every tick since the last anchor): the clock's real error */
   uint32_t sb_irq_merged;   /* card block ends found merged into one mixer IRQ (emulator stall) */
   uint32_t sb_mixer_skipped;     /* mixer polls not made: the card's index was not 82h during DMA */
+  uint32_t sb_mix_restores;      /* sb_mixer_restore: index 82h written back during a transfer */
+  int32_t sb_clock_model_ppm;    /* sb_clock_steer: the firmware rate against the nominal, last transfer */
+  int32_t sb_clock_steer_ppm;    /* sb_clock_steer: the steering found from card IRQs (against the model) */
+  uint32_t sb_clock_steer_updates; /* steering updates (fresh IRQ pairs at least 1 s apart) */
+  uint32_t sb_mix_0e_restored;   /* sb_mixer_0e_restore: 0Eh put back to mono at exit (0/1) */
+  uint32_t sb16_w16_starts;      /* SB16 16-bit (Bxh) transfers started on the session ring */
+  uint32_t sb_irq_merge_held;    /* sb_clock_steer: a block end NOT counted as merged (estimate within a block + late window) */
   uint32_t sb_ring_ddma_late; /* DDMA calls after the session arm other than the exit finish (must stay 0) */
   uint32_t sb_ses_starts;  /* session ring: guest transfers started */
   uint32_t sb_ses_resets;  /* guest DSP resets while the session ring was armed */
@@ -360,6 +399,7 @@ typedef struct isa8888_stats {
   uint32_t sb_guard_reads;  /* rule 6: reads of base+0Ch between a card write and a DDMA call */
   uint32_t sb_guard_blocks; /* rule 6: guard read failed or slow: DDMA calls stopped */
   uint64_t sb_guard_wait_us; /* rule 6: off-bus waits after the guard reads */
+  uint32_t gus_guard_reads;  /* GUS rule 6 (gus_rule6_read): reads of base+6 before a DDMA arm or at exit */
 } isa8888_stats;
 
 typedef struct isa8888_bridge isa8888_bridge;

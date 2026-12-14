@@ -91,13 +91,32 @@ static BOOLEAN DdmaUnmaskAllowed(PDEVICE_CONTEXT ctx, UCHAR ch)
 /* Callable at <= DISPATCH_LEVEL (the interrupt DPC's auto-finish uses it):
    BUS_INTERFACE_STANDARD GetBusData may be called at IRQL <= DISPATCH_LEVEL,
    and It8888Trace is already used from the DPC. */
-static VOID DdmaSettle(PDEVICE_CONTEXT ctx)
+/* Part E (IT8888_SAFE_SLOW_LATCH): the settle read is also the gate before a
+   DDMA-window burst.  FALSE = stop before the window: the stop was already
+   latched (no access made), or this read itself was slow in mode LATCH (it
+   latched it).  In mode RECORD a slow settle is counted and the burst goes on
+   as before. */
+static BOOLEAN DdmaSettle(PDEVICE_CONTEXT ctx)
 {
 #if IT8888_DDMA_CFG_SETTLE
   ULONG v = 0;
-  (VOID)It8888PciReadRaw(ctx, 0x00, 4, &v);
+  NTSTATUS st = It8888PciReadRaw(ctx, 0x00, 4, &v);
+#if IT8888_SAFE_SLOW_LATCH
+  if (st == STATUS_IO_TIMEOUT)
+    return FALSE;
+  if (st != STATUS_DEVICE_NOT_READY && ctx->LastAccessUs >= ctx->Safety.SlowUs) {
+    ctx->Safety.GateStops++;
+    It8888Trace(ctx, IT8888_TRACE_ERROR, 0x6A7E0000u | ctx->Ddma.Channel,
+                ctx->LastAccessUs, v);
+    if (ctx->Safety.SlowMode == IT8888_SLOW_LATCH)
+      return FALSE;
+  }
 #else
-  UNREFERENCED_PARAMETER(ctx);
+  UNREFERENCED_PARAMETER(st);
+#endif
+  return TRUE;
+#else
+  return !It8888IsSlowLatched(ctx);
 #endif
 }
 static NTSTATUS WriteDdma8(PDEVICE_CONTEXT ctx, USHORT base, UCHAR off,
@@ -240,7 +259,10 @@ NTSTATUS It8888DdmaArm(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REQUEST req, PIT8888_DD
 
     WdfWaitLockAcquire(ctx->HwLock, NULL);
 
-    DdmaSettle(ctx);
+    if (!DdmaSettle(ctx)) {          /* Part E gate: nothing armed */
+        st = STATUS_IO_TIMEOUT;
+        goto out_unlock;
+    }
     if (req->Flags & IT8888_DDMA_FLAG_MASTER_CLEAR)
         TRY_DDMA(WriteDdma8(ctx, base, IT8888_DDMA_REG_MASTERCLR, 0x00));
 
@@ -301,7 +323,10 @@ NTSTATUS It8888DdmaStart(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
         goto out_unlock;
     }
 
-    DdmaSettle(ctx);
+    if (!DdmaSettle(ctx)) {          /* Part E gate: not started */
+        st = STATUS_IO_TIMEOUT;
+        goto out_unlock;
+    }
     st = WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASK, 0x00);
     if (!NT_SUCCESS(st)) {
         ctx->Ddma.ErrorCount++;
@@ -333,16 +358,23 @@ out_unlock:
  *     channel is armed and not yet finished.  Use device-side completion
  *     (GF1 reg 41h bit 6, SB DSP IRQ) instead of reading the slave window.
  */
-VOID It8888DdmaFinishRaw(PDEVICE_CONTEXT ctx)
+BOOLEAN It8888DdmaFinishRaw(PDEVICE_CONTEXT ctx)
 {
+    /* Part E: latched, or the settle (gate) was slow in mode LATCH: no window
+       write, the channel is left as it is (the 19:51 freeze was this chain
+       run on a slow IT8888).  Recovery is a power-off. */
+    if (It8888IsSlowLatched(ctx) || (ctx->Ddma.Base != 0 && !DdmaSettle(ctx))) {
+        It8888Trace(ctx, IT8888_TRACE_ERROR, 0xF1510000u | ctx->Ddma.Channel, ctx->Ddma.Base, 0);
+        return FALSE;
+    }
     if (ctx->Ddma.Base != 0) {
-        DdmaSettle(ctx);
         (VOID)WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASK, IT8888_DDMA_MASK_SET); /* mask this channel (see IT8888_DDMA_MASK_FIX) */
         (VOID)WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASTERCLR, 0x00); /* clear state/flip-flop */
     }
     ctx->Ddma.Armed = 0;
     ctx->Ddma.CompletionCount++;
     It8888Trace(ctx, IT8888_TRACE_DDMA, 0xF1000000u | ctx->Ddma.Channel, ctx->Ddma.Base, 0);
+    return TRUE;
 }
 
 NTSTATUS It8888DdmaFinish(PDEVICE_CONTEXT ctx, PIT8888_DDMA_FINISH_RESULT res)
@@ -358,7 +390,11 @@ NTSTATUS It8888DdmaFinish(PDEVICE_CONTEXT ctx, PIT8888_DDMA_FINISH_RESULT res)
     res->Channel = ctx->Ddma.Channel;
     res->Base = ctx->Ddma.Base;
 
-    It8888DdmaFinishRaw(ctx);
+    if (!It8888DdmaFinishRaw(ctx)) {
+        res->AutoFinishCount = ctx->Ddma.AutoFinishCount;
+        WdfWaitLockRelease(ctx->HwLock);
+        return STATUS_IO_TIMEOUT;   /* Part E: stopped before the window */
+    }
 
     /*
      * 2026-12-01, chunk 12 of a 28-chunk stream: TC seen, finish written, the
@@ -372,6 +408,8 @@ NTSTATUS It8888DdmaFinish(PDEVICE_CONTEXT ctx, PIT8888_DDMA_FINISH_RESULT res)
         LARGE_INTEGER d;
         d.QuadPart = -10 * 10000ll;   /* 10 ms */
         for (tries = 0; tries < 20; tries++) {
+            if (It8888IsSlowLatched(ctx))
+                break;              /* Part E: no more config reads */
             cs = 0xFFFFFFFFul;
             (VOID)It8888PciRead(ctx, 0x04, 4, &cs);
             if (cs != 0xFFFFFFFFul)

@@ -19,7 +19,8 @@
             # -m20000: below 22222 Hz, the SB 2.0 limit for normal (not high-speed) DMA;
             # whether ST3 switches to high-speed 90h/91h at some rate is not known (a guess):
             # the first run's DSP command line shows it
-            Start     = @('ST3 -s1 -a{Base} -i{Irq} -c{Dma} -m20000')
+            Start     = @('ST3 -s1 -a{Base} -i{Irq} -c{Dma} -m{Rate}')
+            Vars      = @{ Rate = '20000' }  # mixing rate (-m); run_test.ps1 -Rate 11000 overrides it (2026-12-14)
             Music     = 'none'
             Steps     = @('ESC, then Enter (File), Enter (Load), Tab, Enter on ARMANI.S3M.',
                           'F5 plays the song; let it play about a minute; F8 stops.',

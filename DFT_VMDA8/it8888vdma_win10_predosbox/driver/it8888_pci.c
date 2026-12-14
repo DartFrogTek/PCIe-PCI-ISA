@@ -29,8 +29,13 @@ NTSTATUS It8888PciReadRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
     return st;
   if (!ctx->BusInterfaceValid)
     return STATUS_DEVICE_NOT_READY;
+  if (It8888IsSlowLatched(ctx))
+    return STATUS_IO_TIMEOUT;   /* Part E: the slow stop is latched */
+  KIRQL old;
+  LONGLONG t0 = It8888AccBegin(&old);
   ULONG done = ctx->BusInterface.GetBusData(
       ctx->BusInterface.Context, PCI_WHICHSPACE_CONFIG, &v, offset, size);
+  (VOID)It8888AccEnd(ctx, t0, old, IT8888_ACC_CFG_READ, offset);
   if (done != size)
     return STATUS_UNSUCCESSFUL;
   if (width == 1)
@@ -51,9 +56,14 @@ NTSTATUS It8888PciWriteRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
     return st;
   if (!ctx->BusInterfaceValid)
     return STATUS_DEVICE_NOT_READY;
+  if (It8888IsSlowLatched(ctx))
+    return STATUS_IO_TIMEOUT;   /* Part E: the slow stop is latched */
   ULONG v = value;
+  KIRQL old;
+  LONGLONG t0 = It8888AccBegin(&old);
   ULONG done = ctx->BusInterface.SetBusData(
       ctx->BusInterface.Context, PCI_WHICHSPACE_CONFIG, &v, offset, size);
+  (VOID)It8888AccEnd(ctx, t0, old, IT8888_ACC_CFG_WRITE, offset);
   if (done != size)
     return STATUS_UNSUCCESSFUL;
   It8888Trace(ctx, IT8888_TRACE_CFG_WRITE, offset | ((ULONG)width << 16), value,

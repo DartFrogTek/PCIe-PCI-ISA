@@ -50,7 +50,8 @@ try {
     $feat = U32 $f 0
     "driver features {0:X8}" -f $feat
     $names = [ordered]@{ 0x10 = "single owner"; 0x20 = "close record"; 0x40 = "channel allow mask"; 0x80 = "8237 16-bit decode fix";
-                         0x100 = "DPC one-shot"; 0x200 = "WAIT_IRQ in its own queue"; 0x400 = "no DMA free while armed" }
+                         0x100 = "DPC one-shot"; 0x200 = "WAIT_IRQ in its own queue"; 0x400 = "no DMA free while armed";
+                         0x800 = "rule 6 watch (Part E)"; 0x1000 = "slow stop / gate (Part E)" }
     # GetEnumerator: an [ordered] table indexed with an int reads by position, not key.
     foreach ($e in $names.GetEnumerator()) { "  {0,-26} {1}" -f $e.Value, $(if ($feat -band $e.Key) { "ON" } else { "not in this driver" }) }
 
@@ -69,6 +70,10 @@ try {
         [bool]($flags -band 1), (U32 $s 12), $(if ($flags -band 2) { ", the caller" } else { "" }),
         [bool]($flags -band 4), $s[20], (U32 $s 24), [bool]($flags -band 8), $s[21], (U32 $s 28), (U32 $s 32), (U32 $s 36)
     "channel allow mask {0:X2}; refused: not owner {1}, channel {2}, DMA free while armed {3}" -f (U32 $s 16), (U32 $s 40), (U32 $s 44), (U32 $s 48)
+    if ($feat -band 0x1800) {
+        "slow stop latched={0}; rule 6 write pending={1}  (it8888ctl safety shows the counters)" -f [bool]($flags -band 0x10), [bool]($flags -band 0x20)
+        if ($flags -band 0x10) { "SLOW STOP: the driver measured a slow access and refuses all card access: power off at the wall before the next card use." }
+    }
 
     if ($Mode -eq "hold") {
         "holding the handle for $Seconds s: in another window, a hardware call (e.g. it8888ctl info) must now fail with error 32."

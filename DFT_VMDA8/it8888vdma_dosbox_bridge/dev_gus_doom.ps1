@@ -49,6 +49,7 @@ param(
     [switch]$NoBatch,       # gus batch=off: one driver call per port write (old path)
     [switch]$NoSkip,        # gus pio skip=false: write every upload byte
     [switch]$Verify,        # gus pio verify=true: read 3 bytes of each small upload back
+    [switch]$ReadAfterWrite, # gus read after write=true: read base+6 after a card write before each DDMA arm and at exit (driver rule 6)
     [switch]$SkipSetup,
     [switch]$Silence,
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
@@ -203,14 +204,46 @@ if (-not $Emulated) {
         }
     }
 }
+# Run an it8888ctl program and return its output, stdout and stderr together.
+# Windows PowerShell 5.1 turns each stderr line of a native program into an
+# error record when 2>&1 is used; with $ErrorActionPreference = "Stop" that
+# record ends the script at once, in the middle of a sequence (2026-12-14
+# 23:34: the tool's rule 6 warning after pgus-write8 03h ended this script
+# before CMD_SAVE).  Here stderr lines are plain text; $LASTEXITCODE is the
+# program's own exit code.
+function Invoke-Native([string]$exe, [string[]]$a) {
+    $ErrorActionPreference = "Continue"
+    $o = & $exe @a 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
+    return (($o | Out-String).TrimEnd())
+}
 function Ctl([string[]]$a, [switch]$Quiet) {
     if (-not $Quiet) { Say "> it8888ctl $($a -join ' ')" }
     if ($DryRun) { return "" }
-    $r = (& $ctl @a 2>&1 | Out-String).TrimEnd()
+    $r = Invoke-Native $ctl $a
     if ($r -and -not $Quiet) { Say $r }
+    if ($LASTEXITCODE -eq 4) { if ($Quiet) { Say "> it8888ctl $($a -join ' ')"; Say $r }; Say "BUSY (exit 4): the it8888vdma driver is in use by another program; nothing was sent. Close it and run this again. Not a wedge."; Finish }
+    if ($LASTEXITCODE -eq 6) { if ($Quiet) { Say "> it8888ctl $($a -join ' ')"; Say $r }; Say "STOPPED (exit 6): the driver measured a slow card access and stopped all card access; nothing was sent. Power off at the wall for 30 s, boot, then run this again."; Finish }
     if ($LASTEXITCODE -ne 0) { if ($Quiet) { Say "> it8888ctl $($a -join ' ')"; Say $r }; Say "FAILED (exit $LASTEXITCODE). Stopping. Reboot before trying again."; Finish }
     return $r
 }
+# Driver state (2026-12-14, drivers with GET_STATE/GET_SAFETY; no bus cycle):
+# who owns the driver, an abandoned arm, the slow stop, and the driver's own
+# rule 6 / timing counters (cumulative since the driver started).  Exit 4:
+# another program has it; 5: a program left a DMA channel armed; 6: the slow
+# stop is latched.  Older drivers/tools: printed, not a stop.
+function Show-DriverState([string]$when, [switch]$StopOnBad) {
+    if ($DryRun -or $Emulated -or -not (Test-Path $ctlDev)) { return }
+    $sr = Invoke-Native $ctlDev @("state")
+    $sc = $LASTEXITCODE
+    Say ""
+    Say "--- driver state $when (it8888ctl_dev state, no bus cycle):"
+    if ($sr) { $sr -split "`r?`n" | Where-Object { $_ -notmatch 'SIMULATED' } | ForEach-Object { Say "  $_" } }
+    if (-not $StopOnBad) { return }
+    if ($sc -eq 4) { Say "BUSY: another program has the it8888vdma driver (pid above). Close it and run this again. Not started; not a wedge."; Finish }
+    if ($sc -eq 5) { Say "A program exited with a DMA channel still armed (above): power off at the wall for 30 s, boot, then run this again. Not started."; Finish }
+    if ($sc -eq 6) { Say "The driver measured a slow card access earlier and stopped all card access (above): power off at the wall for 30 s, boot, then run this again. Not started."; Finish }
+}
+Show-DriverState "before the run" -StopOnBad
 Say ""
 if ($Emulated) {
     Say "EMULATED GUS (A/B reference): the bridge is off, the card is not touched, no setup."
@@ -248,7 +281,7 @@ if (-not $Emulated -and -not $KeepAspm) {
         Say "> $(Split-Path -Leaf $aspmExe) aspm off"
         if (-not $DryRun) {
             Push-Location $t
-            $r = (& $aspmExe aspm off 2>&1 | Out-String).TrimEnd()
+            $r = Invoke-Native $aspmExe @("aspm", "off")
             Pop-Location
             $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot' } |
                 ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
@@ -328,6 +361,7 @@ if ($NoPioDword -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio dwo
 if ($NoBatch -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus batch=off"); Say "Batched uploads OFF (-NoBatch)" }
 if ($NoSkip -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio skip=false"); Say "Skip of unchanged bytes OFF (-NoSkip)" }
 if ($Verify -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio verify=true"); Say "Upload readback verify ON (-Verify)" }
+if ($ReadAfterWrite -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus read after write=true"); Say "Rule 6 read of base+6 after a card write, before each DDMA arm and at exit, ON (-ReadAfterWrite; needs the DOSBox-X build with 'gus read after write')" }
 if ($VoiceWatch -gt 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus voice watch ms=$VoiceWatch"); Say "Streaming voice positions read every $VoiceWatch ms (-VoiceWatch)" }
 if ($IrqPoll -gt 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq poll us=$IrqPoll"); Say "GUS IRQ status also read every $IrqPoll us (-IrqPoll)" }
 if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace=true"); Say "GUS IRQ trace on" }
@@ -405,6 +439,7 @@ if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()
 Say "DOSBox-X exited (code $($p.ExitCode))."
+Show-DriverState "after the run"
 
 Write-Report
 Finish

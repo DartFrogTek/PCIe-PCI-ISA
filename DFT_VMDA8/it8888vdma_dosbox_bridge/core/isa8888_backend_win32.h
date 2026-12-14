@@ -26,6 +26,9 @@ uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks);
    (base+0Bh, bit 4 added), DDMA_START.  1 = the driver's auto-init flag
    (feature 08h) when the driver has it; never run on the card yet. */
 void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on);
+/* The driver's own rule 6 / timing counters as one line (Part E, GET_SAFETY,
+   no bus cycle).  0 = filled, -1 = an older driver. */
+int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n);
 
 #ifdef __cplusplus
 }

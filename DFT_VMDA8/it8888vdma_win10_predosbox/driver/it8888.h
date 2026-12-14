@@ -45,6 +45,12 @@
  * IT8888_SAFE_WAITIRQ_PARALLEL: WAIT_IRQ waits in a parallel queue.
  * IT8888_SAFE_NO_FREE_ARMED: DMA_FREE / DMA_ALLOC refused while armed or
  *   abandoned (STATUS_DEVICE_BUSY).
+ * IT8888_SAFE_RULE6 (Part E): track card write -> card read -> gap before
+ *   every guarded IOCTL; mode COUNT (default) counts, REFUSE fails the IOCTL
+ *   with STATUS_RETRY before any bus cycle.  Never issues a bus cycle itself.
+ * IT8888_SAFE_SLOW_LATCH (Part E): time every IT8888 port/config access at
+ *   DISPATCH_LEVEL; mode RECORD (default) counts, LATCH stops every handle at
+ *   the first slow access and makes the arm/finish settle read a gate.
  */
 #ifndef IT8888_SAFE_SINGLE_OWNER
 #define IT8888_SAFE_SINGLE_OWNER 1
@@ -69,6 +75,12 @@
 #endif
 #ifndef IT8888_SAFE_NO_FREE_ARMED
 #define IT8888_SAFE_NO_FREE_ARMED 1
+#endif
+#ifndef IT8888_SAFE_RULE6
+#define IT8888_SAFE_RULE6 1
+#endif
+#ifndef IT8888_SAFE_SLOW_LATCH
+#define IT8888_SAFE_SLOW_LATCH 1
 #endif
 #define IT8888_CFG_CH01 0x40
 #define IT8888_CFG_CH23 0x44
@@ -202,6 +214,18 @@ typedef struct _DEVICE_CONTEXT
   ULONG RefusedChannel;
   ULONG RefusedFreeArmed;
   WDFQUEUE WaitQueue;           /* IT8888_SAFE_WAITIRQ_PARALLEL */
+  /* Part E (IT8888_SAFE_RULE6 / IT8888_SAFE_SLOW_LATCH).  Modes and counters
+     in GET_SAFETY's layout.  Written from the sequential queue (PASSIVE) and,
+     for the timing counters only, from the interrupt DPC: the counters are
+     statistics, a lost increment between the two is acceptable; the latch is
+     a single volatile flag. */
+  IT8888_SAFETY Safety;
+  LONGLONG QpcFreq;
+  volatile BOOLEAN SlowLatched;
+  BOOLEAN R6Pending;            /* card write, no card read since */
+  USHORT R6LastWritePort;
+  LONGLONG R6GapUntil;          /* QPC: no guarded IOCTL before this */
+  ULONG LastAccessUs;           /* the last timed access (settle gate) */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
@@ -213,6 +237,17 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL It8888EvtIoWaitIrq;
 ULONG It8888SafeFeatures(VOID);
 VOID It8888GetState(PDEVICE_CONTEXT ctx, WDFFILEOBJECT caller, PIT8888_STATE st);
 BOOLEAN It8888ClaimOwner(PDEVICE_CONTEXT ctx, WDFFILEOBJECT f);
+/* Part E (it8888_io.c) */
+VOID It8888SafetyInit(PDEVICE_CONTEXT ctx);
+LONGLONG It8888AccBegin(PKIRQL old);
+ULONG It8888AccEnd(PDEVICE_CONTEXT ctx, LONGLONG t0, KIRQL old, UCHAR kind, USHORT where);
+BOOLEAN It8888Rule6Check(PDEVICE_CONTEXT ctx, ULONG code);
+VOID It8888Rule6FinishDone(PDEVICE_CONTEXT ctx, BOOLEAN answered);
+VOID It8888GetSafety(PDEVICE_CONTEXT ctx, PIT8888_SAFETY out);
+NTSTATUS It8888SetSafety(PDEVICE_CONTEXT ctx, PIT8888_SAFETY io);
+BOOLEAN It8888IsSlowLatched(PDEVICE_CONTEXT ctx);
+VOID It8888Rule6Note(PDEVICE_CONTEXT ctx, USHORT port, BOOLEAN write);
+BOOLEAN It8888IoctlIsHostOnly(ULONG code);
 EVT_WDF_DRIVER_DEVICE_ADD It8888EvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE It8888EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE It8888EvtReleaseHardware;
@@ -258,7 +293,7 @@ NTSTATUS It8888DdmaStart(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status);
 NTSTATUS It8888DdmaPoll(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status);
 VOID It8888DdmaClear(PDEVICE_CONTEXT ctx);
 ULONG It8888DdmaFeatures(VOID);
-VOID It8888DdmaFinishRaw(PDEVICE_CONTEXT ctx);                /* no lock: DPC-safe, posted writes only */
+BOOLEAN It8888DdmaFinishRaw(PDEVICE_CONTEXT ctx);             /* no lock: DPC-safe, posted writes only; FALSE = stopped by the slow gate */
 NTSTATUS It8888DdmaFinish(PDEVICE_CONTEXT ctx, PIT8888_DDMA_FINISH_RESULT res);
 VOID It8888DdmaStatus(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status); NTSTATUS It8888DdmaRead8Raw(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REG8 op);
 NTSTATUS It8888DdmaWrite8Raw(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REG8 op);

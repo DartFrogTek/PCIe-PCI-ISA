@@ -30,7 +30,11 @@ param(
     [int]$MusicVol = -1,    # card: Doom music_volume 0-15, Duke3D/ROTT MusicVolume 0-255 (-1: the defaults)
     [int]$SfxVol = -1,      # card: Doom sfx_volume 0-15, Duke3D/ROTT FXVolume 0-255
     [switch]$NoSfx,         # card: music only (effects device off, no SB DMA): Doom, Duke3D, ROTT
+    [switch]$Stereo,        # card: Duke3D/ROTT set up as SB Pro 2 stereo, 11000 Hz a side (sb_games.ps1; for -Card sbpro-picogus)
+    [int]$Rate = 0,         # card: the program's Rate variable (ST3's -m mixing rate; 0 = the profile's default)
     [switch]$ArmViaDriver,  # card: session ring armed by the driver's auto-init flag (unproven; default the proven path)
+    [switch]$MixerRestore,  # no-op: sb mixer restore is the default since 2026-12-14
+    [switch]$NoMixerRestore, # card: isa8888 sb mixer restore=false (the old clock fallback)
     [switch]$DryRun,
     [switch]$List
 )
@@ -67,7 +71,10 @@ switch ($cardP.Kind) {
         if ($MusicVol -ge 0) { $a.MusicVol = $MusicVol }
         if ($SfxVol -ge 0) { $a.SfxVol = $SfxVol }
         if ($NoSfx) { $a.NoSfx = $true }
+        if ($Stereo) { $a.Stereo = $true }
+        if ($Rate) { $a.Rate = $Rate }
         if ($ArmViaDriver) { $a.ArmViaDriver = $true }
+        if ($NoMixerRestore) { $a.NoMixerRestore = $true }
         & (Join-Path $here $cardP.CardRunner) @a
     }
     "gus" {

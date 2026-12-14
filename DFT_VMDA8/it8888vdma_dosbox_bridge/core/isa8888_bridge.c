@@ -84,7 +84,22 @@ typedef struct sb_ses {
                         mixer poll not made (guest not yet acknowledged, index not 82h): a card
                         IRQ seen now may be old */
   int clocking;      /* the card is playing (taking bytes at rate) */
-  uint32_t rate;     /* card bytes per second */
+  uint32_t rate;     /* card bytes per second (rate_m / 1000) */
+  uint64_t rate_m;   /* card bytes per 1000 s: the position clock (sb_clock_steer: model x steering) */
+  uint64_t model_m;  /* sb_clock_steer: the firmware rate for this transfer, bytes per 1000 s */
+  int32_t steer_ppm; /* sb_clock_steer: measured against the model; kept across transfers (the card's own clock) */
+  int st;            /* sb_clock_steer: SB Pro stereo at the start command (mixer 0Eh bit 1) */
+  int cmd8;          /* the start command is a pre-SB16 8-bit one (the time constant drives it) */
+  int f_valid;       /* steering reference: a fresh card IRQ since the last freeze */
+  uint64_t f_pos, f_t; /* ... its card position (bytes) and host time */
+  uint64_t t_sure;   /* host time of the last sure anchor (start command, fresh card IRQ) */
+  /* per-transfer report (2026-12-14, the 91h mystery): what the bridge already knows */
+  uint32_t x_polls;  /* mixer 82h polls in this transfer */
+  int x_clk;         /* the clock was started for it (the command's last byte landed) */
+  int x_masked0;     /* the guest's channel was masked at the start */
+  int x_unmasked;    /* ... and was unmasked later (ses_mask) */
+  uint16_t x_gcnt0;  /* the guest's (emulated) 8237 current count at the start */
+  int x_reported;
   uint32_t div;      /* ADPCM: DSP rate / DMA byte rate */
   /* current guest transfer */
   int xfer;          /* a 14h/1Ch/... transfer runs or is paused */
@@ -108,6 +123,12 @@ typedef struct sb_ses {
   uint64_t sil_to;   /* ... and silence after it up to here */
   uint64_t tap_from, tap_to; /* cfg.sb_tap: transfer bytes recorded in br->tap */
   int sc_counted;    /* this transfer counted in stats.sb_ses_sc_loop */
+  /* SB16 16-bit transfer (DSP Bxh, 2026-12-14, NOT YET RUN ON THE CARD):
+     PicoGUS v4.1.1 sbdsp.cpp raises irq_16_pending = mixer 82h bit 1,
+     acknowledged by a read of 2xFh; the data goes over the same 8-bit DMA
+     channel, two bytes a mono frame.  0 for every other transfer, so SB 2.0
+     and SB Pro play exactly as before. */
+  int w16;
 } sb_ses;
 
 struct isa8888_bridge {
@@ -169,6 +190,7 @@ struct isa8888_bridge {
   uint8_t dsp_highspeed;
   uint8_t dsp_reset_high;
   uint8_t sb_just_started; /* a run began during the current DSP write */
+  uint8_t sb_w16_next;     /* the start command being parsed is a 16-bit Bxh */
   uint8_t opl_idx;         /* AdLib: the last register selected at 388h */
   uint8_t opl_timers;      /* AdLib: bit 0 timer 1, bit 1 timer 2 running (from the game's reg 4 writes) */
   uint8_t opl_idle_st;     /* AdLib: the card's status with no timer flag (learned from its first status read) */
@@ -182,6 +204,7 @@ struct isa8888_bridge {
   uint16_t sb_tc_prev;     /* the guest's previous 40h time constant + 1; 0: none yet */
   uint8_t opl_shk[2][32];  /* ... known (bit per register) */
   uint8_t sb_reply_wait;   /* sb_self_ack: a DSP command that replies was sent; cleared at a 2xAh read */
+  uint8_t mix_restoring;   /* sb_mix_restore's write: counted on its own, not as a bridge write */
   uint8_t in_card_stop;    /* sb_card_stop running (no recursion from io_time) */
   uint8_t r6_wpend;        /* SB: the last card access was a write (rule 6) */
   uint8_t rw_pend;         /* SB: the last card access was a write made while the card was in a transfer */
@@ -195,7 +218,9 @@ struct isa8888_bridge {
   sb_run run;
   sb_ses ses;
   uint8_t ses_arm_due;   /* arm the session ring once the current DSP byte has landed */
+  uint8_t ses_arm_by;    /* the DSP command that set ses_arm_due (40h, or SB16 41h/42h): log text only */
   int sb_mix_idx;        /* guest's last mixer index (base+4), -1 = none yet */
+  uint8_t sb_mix0e;      /* the game's last mixer 0Eh write (bit 1: SB Pro stereo); 0 after a mixer reset */
   uint32_t sb_mix_logged; /* game mixer data writes logged (with sb_dsp_log) */
   int sb_card_mix_idx;   /* the index last written to the card's 2x4 by anyone, -1 = unknown */
   uint8_t guest_io;      /* inside isa8888_io_read/write: the access is the guest's */
@@ -350,6 +375,12 @@ static void io_time(isa8888_bridge *br, uint64_t t0) {
   }
 }
 
+/* Rule 6 bookkeeping: always for SB; for GUS only with gus_rule6_read. */
+static int r6_track(const isa8888_bridge *br) {
+  return br->cfg.card == ISA8888_CARD_SB ||
+         (br->cfg.card == ISA8888_CARD_GUS && br->cfg.gus_rule6_read);
+}
+
 /* Send the queued writes in one backend call, in order. */
 static void bq_flush(isa8888_bridge *br) {
   uint64_t t0;
@@ -359,7 +390,7 @@ static void bq_flush(isa8888_bridge *br) {
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_batch(br->be.ctx, br->bq, br->bq_n);
   tr_add(br, 'B', br->bq_n, (uint32_t)rc, t0, br->be.now_us(br->be.ctx) - t0);
-  if (br->cfg.card == ISA8888_CARD_SB)
+  if (r6_track(br))
     br->r6_wpend = 1;
   {
     uint64_t dt = br->be.now_us(br->be.ctx) - t0;
@@ -432,7 +463,7 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   }
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_write(br->be.ctx, hp, val);
-  if (br->cfg.card == ISA8888_CARD_SB)
+  if (r6_track(br))
     br->r6_wpend = 1; /* set even when the call failed: the cycle may have run */
   tr_add(br, br->guest_io ? 'W' : 'w', guest_port, val, t0, br->be.now_us(br->be.ctx) - t0);
   if (br->cfg.card == ISA8888_CARD_SB) {
@@ -445,7 +476,9 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
       br->rw_pend = 1;
       if (br->ses.exiting)
         br->stats.sb_exit_writes_dma++;
-      else if (br->guest_io) {
+      else if (br->mix_restoring) {
+        /* counted in sb_mix_restores (sb mixer restore=true) */
+      } else if (br->guest_io) {
         br->stats.sb_guest_writes_dma++;
         if (!(guest_port >= 0x388u && guest_port <= 0x38Bu) && br->sb_gw_logged < 8) {
           br->sb_gw_logged++;
@@ -512,23 +545,29 @@ static int r6_guard(isa8888_bridge *br, const char *why) {
   uint16_t hp;
   uint8_t v = 0xFF;
   uint64_t t0, dt, lim;
-  int rc;
+  int rc, gus;
+  uint16_t gport;
 #ifdef ISA8888_NO_RULE6 /* tests only: show the wedge model catches the old bridge */
   return 0;
 #endif
-  if (br->cfg.card != ISA8888_CARD_SB)
+  if (!r6_track(br))
     return 0;
+  /* GUS (gus_rule6_read): base+6, IRQ status, the port the status poll reads
+     every tick; never 3x5 (reg 41h/8Fh reads acknowledge IRQs).  No wait. */
+  gus = br->cfg.card == ISA8888_CARD_GUS;
+  gport = (uint16_t)(br->cfg.base + (gus ? 0x06 : 0x0C));
   if (br->r6_block)
     return -1;
   if (br->batching)
     bq_flush(br);
   if (!br->r6_wpend)
     return 0;
-  if (!map_port(br, (uint16_t)(br->cfg.base + 0x0C), &hp)) {
+  if (!map_port(br, gport, &hp)) {
     br->r6_block = 1;
     br->stats.sb_guard_blocks++;
-    logf_(br, ISA8888_LOG_ERROR, "rule 6: base+0Ch is not mapped, so no guard read is "
-          "possible before %s: no more DDMA calls (reboot before using the card again)", why);
+    logf_(br, ISA8888_LOG_ERROR, "rule 6: base+%02Xh is not mapped, so no guard read is "
+          "possible before %s: no more DDMA calls (reboot before using the card again)",
+          (unsigned)(gport - br->cfg.base), why);
     br->dead = 1;
     return -1;
   }
@@ -536,8 +575,11 @@ static int r6_guard(isa8888_bridge *br, const char *why) {
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_read(br->be.ctx, hp, &v);
   dt = br->be.now_us(br->be.ctx) - t0;
-  tr_add(br, 'g', (uint32_t)(br->cfg.base + 0x0C), v, t0, dt);
-  br->stats.sb_guard_reads++;
+  tr_add(br, 'g', (uint32_t)gport, v, t0, dt);
+  if (gus)
+    br->stats.gus_guard_reads++;
+  else
+    br->stats.sb_guard_reads++;
   br->stats.io_us_total += dt;
   if (dt > br->stats.io_us_max)
     br->stats.io_us_max = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
@@ -553,6 +595,8 @@ static int r6_guard(isa8888_bridge *br, const char *why) {
     return -1;
   }
   br->r6_wpend = 0;
+  if (gus)
+    return 0; /* no off-bus wait in GUS mode (see gus_rule6_read) */
   {
     uint32_t gap = br->cfg.sb_guard_gap_us == ISA8888_SB_GUARD_GAP_NONE ? 0u
                  : br->cfg.sb_guard_gap_us ? br->cfg.sb_guard_gap_us : 10000u;
@@ -958,6 +1002,8 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
       } else if (!br->dead && map_port(br, lo, &hp)) {
         uint64_t tw = br->be.now_us(br->be.ctx);
         int rc = br->be.port_write32(br->be.ctx, hp, dv);
+        if (r6_track(br))
+          br->r6_wpend = 1;
         io_time(br, tw);
         if (rc == 0)
           br->stats.port_writes++;
@@ -969,6 +1015,8 @@ static void gus_pio_upload(isa8888_bridge *br, uint8_t kick, uint32_t n,
       } else if (!br->dead && map_port(br, lo, &hp)) {
         uint64_t tw = br->be.now_us(br->be.ctx);
         int rc = br->be.port_write16(br->be.ctx, hp, (uint16_t)(a & 0xFFFFu));
+        if (r6_track(br))
+          br->r6_wpend = 1;
         io_time(br, tw);
         if (rc == 0)
           br->stats.port_writes++;
@@ -1553,11 +1601,23 @@ static void gus_tick(isa8888_bridge *br) {
 #define SB_WRITE 0xC
 #define SB_RSTAT 0xE
 #define SB_RDATA 0xA
+#define SB_RSTAT16 0xF
+
+/* The current transfer's block-end bit in mixer 82h and its acknowledge
+   port: 8-bit bit 0 / 2xEh, SB16 16-bit (ses.w16) bit 1 / 2xFh. */
+static uint8_t ses_ibit(const isa8888_bridge *br) {
+  return br->ses.w16 ? 2u : 1u;
+}
+static uint16_t ses_ackport(const isa8888_bridge *br) {
+  return (uint16_t)(br->cfg.base + (br->ses.w16 ? SB_RSTAT16 : SB_RSTAT));
+}
 
 /* DSP commands that answer with bytes the game reads after polling 2xEh. */
 static int dsp_replies(uint8_t c) {
+  /* 2026-12-14: F9h (8051 RAM read), E2h (DSP identify) and D8h (speaker
+     status) added: each answers one byte in the PicoGUS v4.1.1 firmware */
   return c == 0xE0 || c == 0xE1 || c == 0xE3 || c == 0xE8 || c == 0xF8 || c == 0x04 || c == 0x20 ||
-         c == 0x2C || c == 0x24;
+         c == 0x2C || c == 0x24 || c == 0xF9 || c == 0xE2 || c == 0xD8;
 }
 
 
@@ -1571,6 +1631,9 @@ static uint8_t dsp_arg_count(uint8_t cmd) {
   case 0x14: case 0x16: case 0x17: case 0x24: case 0x41: case 0x42:
   case 0x48: case 0x74: case 0x75: case 0x76: case 0x77: case 0x80:
   case 0x05: case 0x0E:
+  case 0xFA: /* 2026-12-14: 8051 RAM write, address then value (PicoGUS
+                v4.1.1 sbdsp.cpp DSP_8051_WRITE; DMX sent it on SB Pro):
+                without this its two bytes were parsed as commands */
     return 2;
   default:
     return 0;
@@ -2053,12 +2116,86 @@ static uint64_t ses_bytes_for(uint64_t us, uint32_t rate) {
   return (us * rate) / 1000000u;
 }
 
+#define SES_STEER_MIN_US 1000000u    /* fresh anchors at least this far apart */
+#define SES_STEER_SPAN_US 20000000u  /* the reference moves on after this span */
+#define SES_STEER_MAX_PPM 5000       /* +-0.5 % */
+
+static void ses_apply_steer(isa8888_bridge *br) {
+  sb_ses *z = &br->ses;
+  int64_t m = (int64_t)z->model_m;
+  m += m * (int64_t)z->steer_ppm / 1000000;
+  z->rate_m = m > 0 ? (uint64_t)m : 1u;
+  z->rate = (uint32_t)(z->rate_m / 1000u);
+  if (!z->rate)
+    z->rate = 1;
+}
+
+/* The position clock's rate for a nominal (time constant or DSP) rate.
+   sb_clock_steer: PicoGUS v4.1.1 (sbdsp.cpp, read, not measured): a transfer
+   driven by the time constant takes one frame per interval = (256 - tc) us,
+   twice that for an SB Pro stereo frame (mixer 0Eh bit 1 at the start), but
+   the card's intake follows its 44.1 kHz output resampler, which advances by
+   rateratio = ((1000000 / interval) << 12) / 44100 (integer) per output
+   sample: rateratio x 44100 / 4096 frames a second.  Anything else (ADPCM,
+   SB16 commands, no 40h yet) keeps the nominal rate. */
+static void ses_set_rate(isa8888_bridge *br, uint32_t nominal) {
+  sb_ses *z = &br->ses;
+  uint64_t m = (uint64_t)nominal * 1000u;
+  if (br->cfg.sb_clock_steer && z->cmd8 && z->div <= 1u && br->sb_tc_prev && nominal == br->sb_tc_rate) {
+    uint32_t tc = (uint32_t)br->sb_tc_prev - 1u, iv = (256u - tc) << (z->st ? 1 : 0);
+    uint32_t fr = iv ? 1000000u / iv : 0u, rr = (uint32_t)(((uint64_t)fr << 12) / 44100u);
+    uint64_t fw = (uint64_t)rr * 44100u * 1000u * (z->st ? 2u : 1u) / 4096u;
+    if (fw)
+      m = fw;
+  } else if (br->cfg.sb_clock_steer && !z->cmd8 && br->sb16_rate && nominal % br->sb16_rate == 0u) {
+    /* SB16 41h (2026-12-14, from source, NOT YET MEASURED): sample_rate
+       drives rateratio = (sample_rate << 12) / 44100 directly (sbdsp.cpp
+       sbdsp_set_dma_interval); nominal / rate = bytes a frame */
+    uint32_t bpf = nominal / br->sb16_rate, rr = (uint32_t)(((uint64_t)br->sb16_rate << 12) / 44100u);
+    uint64_t fw = (uint64_t)rr * 44100u * 1000u * bpf / 4096u;
+    if (fw)
+      m = fw;
+  }
+  z->model_m = m;
+  if (nominal)
+    br->stats.sb_clock_model_ppm = (int32_t)((int64_t)(m * 1000u / nominal) - 1000000);
+  ses_apply_steer(br);
+}
+
+/* sb_clock_steer: a fresh card IRQ (the card at block end abs, polled every
+   tick since the last anchor): measure the card's rate against the reference
+   anchor and steer the clock (EWMA 1/4, clamped).  Called after the anchor
+   moved to (abs, now), so the new rate makes no jump. */
+static void ses_steer(isa8888_bridge *br, uint64_t abs, uint64_t now) {
+  sb_ses *z = &br->ses;
+  int64_t ppm;
+  if (!z->f_valid || abs <= z->f_pos || now <= z->f_t) {
+    z->f_valid = 1;
+    z->f_pos = abs;
+    z->f_t = now;
+    return;
+  }
+  if (now - z->f_t < SES_STEER_MIN_US || !z->model_m)
+    return;
+  ppm = (int64_t)((abs - z->f_pos) * 1000000000ull / (now - z->f_t) * 1000000ull / z->model_m) - 1000000;
+  if (ppm > SES_STEER_MAX_PPM) ppm = SES_STEER_MAX_PPM;
+  if (ppm < -SES_STEER_MAX_PPM) ppm = -SES_STEER_MAX_PPM;
+  z->steer_ppm += (int32_t)((ppm - z->steer_ppm) / 4);
+  ses_apply_steer(br);
+  br->stats.sb_clock_steer_ppm = z->steer_ppm;
+  br->stats.sb_clock_steer_updates++;
+  if (now - z->f_t >= SES_STEER_SPAN_US) {
+    z->f_pos = abs;
+    z->f_t = now;
+  }
+}
+
 /* Card bytes taken from the ring by host time `now`. */
 static uint64_t ses_card_bytes(const isa8888_bridge *br, uint64_t now) {
   const sb_ses *z = &br->ses;
   uint64_t c = z->c_base;
   if (z->clocking && now > z->t_anchor)
-    c += ses_bytes_for(now - z->t_anchor, z->rate);
+    c += ((now - z->t_anchor) * z->rate_m) / 1000000000u;
   if (z->xfer) {
     /* the card stops by itself at the end of a single cycle, and at the
        next block end after DAh */
@@ -2076,6 +2213,7 @@ static void ses_freeze(isa8888_bridge *br, uint64_t now) {
   z->t_anchor = now;
   z->unsure = 0;
   z->clocking = 0;
+  z->f_valid = 0; /* steering: the card stops or changes rate here */
 }
 
 /* Write n bytes at card position abs (mod len), only what differs from the
@@ -2255,6 +2393,26 @@ static void ses_mix_prime(isa8888_bridge *br) {
   br->guest_io = gio;
 }
 
+/* sb_mixer_restore (2026-12-14, DOSBox-X default on, proven on the card): right after a game access to
+   2x5 while the card is in a transfer, the card's index back to 82h.  One
+   write of 2x4 (no side effect in the PicoGUS: sbdsp.cpp keeps the index
+   until the next 2x4 write; reading 82h does not acknowledge), followed by
+   raw_write's read of base+0 like every card write while the ring is armed.
+   NEW ON THE CARD: a bridge-originated card write while the card asks for
+   data. */
+static void sb_mix_restore(isa8888_bridge *br) {
+  uint8_t gio = br->guest_io;
+  if (!br->cfg.sb_mixer_restore || br->sb_card_mix_idx == 0x82 || br->dead || !ses_live(br) ||
+      !map_port(br, (uint16_t)(br->cfg.base + 4), NULL))
+    return;
+  br->stats.sb_mix_restores++;
+  br->guest_io = 0;
+  br->mix_restoring = 1;
+  raw_write(br, (uint16_t)(br->cfg.base + 4), 0x82);
+  br->mix_restoring = 0;
+  br->guest_io = gio;
+}
+
 static int ses_mixer82(isa8888_bridge *br, uint8_t *m) {
   uint16_t ip = (uint16_t)(br->cfg.base + 4), dp = (uint16_t)(br->cfg.base + 5);
   if (!map_port(br, ip, NULL) || !map_port(br, dp, NULL))
@@ -2268,6 +2426,8 @@ static int ses_mixer82(isa8888_bridge *br, uint8_t *m) {
   }
   *m = raw_read(br, dp);
   br->stats.sb_mixer_polls++;
+  if (br->ses.xfer)
+    br->ses.x_polls++;
   return br->dead ? -1 : 0;
 }
 
@@ -2315,6 +2475,13 @@ static int ses_arm(isa8888_bridge *br, int late, uint8_t cmd) {
           "call after this until exit%s%s", cmd, (unsigned)n, br->cfg.dma,
           br->be.ddma_ring_path ? "; " : "",
           br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
+  } else if (br->ses_arm_by == 0x41 || br->ses_arm_by == 0x42) {
+    /* 2026-12-14 (Doom on the SB16 card: the line said "time constant (40h 11)") */
+    logf_(br, ISA8888_LOG_INFO, "SB ring: armed once for the session after the guest's SB16 "
+          "rate (%02Xh %u Hz): %u-byte ring on channel %d, guard read + gate first; no DDMA "
+          "call after this until exit%s%s", br->ses_arm_by, (unsigned)br->sb16_rate, (unsigned)n, br->cfg.dma,
+          br->be.ddma_ring_path ? "; " : "",
+          br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
   } else {
     logf_(br, ISA8888_LOG_INFO, "SB ring: armed once for the session after the guest's time "
           "constant (40h %02X): %u-byte ring on channel %d, guard read + gate first; no DDMA "
@@ -2346,13 +2513,29 @@ static void ses_card_end(isa8888_bridge *br, uint64_t now, int card) {
        by the last clear mixer read, but the guest's ack can clear the bit
        of a block end it never saw (2026-12-13). */
     uint64_t e = ses_card_bytes(br, now) - z->s0b;
+    int fresh = !z->unsure;
     uint64_t pos = e < b ? b : z->unsure ? e : ((e + z->n / 2u) / z->n) * z->n;
     if (pos < b)
       pos = b;
     uint64_t latest = (pos / z->n) * z->n;
     if (latest > b) {
-      br->stats.sb_irq_merged += (uint32_t)((latest - b) / z->n);
-      b = latest;
+      /* sb_clock_steer: the clock's own gain (a run of unsure IRQs, the card
+         slower than the clock) is not a lost block end: count one as merged
+         only when the estimate is more than a block plus the late window past
+         the expected one (an emulator stall of over a block) */
+      /* ... and only when the clock may have gained that much since its last
+         sure anchor (the start, a fresh IRQ) at up to SES_STEER_MAX_PPM: after
+         a real emulator stall with fresh IRQs before it, the clock is right
+         and the block end was lost (counted as before) */
+      uint64_t lw = ses_bytes_for(SES_IRQ_LATE_US, z->rate) + 1u;
+      uint64_t gain = ((now - z->t_sure) * (uint64_t)z->rate / 1000000u) * SES_STEER_MAX_PPM / 1000000u;
+      if (br->cfg.sb_clock_steer && e - b <= (uint64_t)z->n + lw && gain + lw >= e - b) {
+        br->stats.sb_irq_merge_held++;
+        pos = b;
+      } else {
+        br->stats.sb_irq_merged += (uint32_t)((latest - b) / z->n);
+        b = latest;
+      }
     }
     z->card_n = (uint32_t)(b / z->n);
     {
@@ -2364,11 +2547,23 @@ static void ses_card_end(isa8888_bridge *br, uint64_t now, int card) {
         br->stats.sb_irq_err_max = d32;
       if (z->unsure)
         br->stats.sb_irq_late++;
+      else {
+        /* fresh IRQs only: the clock against the card; after a held poll d
+           is mostly how long the poll waited for the guest's ack */
+        if (br->stats.sb_irq_card == br->stats.sb_irq_late || d32 < br->stats.sb_irq_fresh_min)
+          br->stats.sb_irq_fresh_min = d32;
+        if (br->stats.sb_irq_card == br->stats.sb_irq_late || d32 > br->stats.sb_irq_fresh_max)
+          br->stats.sb_irq_fresh_max = d32;
+      }
     }
     z->c_base = z->s0b + pos;
     z->t_anchor = now;
+    if (fresh)
+      z->t_sure = now;
     z->unsure = 0;
     br->stats.sb_irq_card++;
+    if (br->cfg.sb_clock_steer && fresh && z->autoinit && !z->exit_auto)
+      ses_steer(br, z->s0b + pos, now);
   } else {
     z->card_n++;
     br->stats.sb_irq_timed++;
@@ -2378,7 +2573,35 @@ static void ses_card_end(isa8888_bridge *br, uint64_t now, int card) {
     z->c_base = z->s0b + b;
     z->t_anchor = now;
     z->clocking = 0;
+    /* 2026-12-14: a high-speed single cycle (91h) is over: a real DSP takes
+       commands again (and the PicoGUS never locked them out), so the
+       bridge parses the next ones (Second Reality sends 91h again at each
+       IRQ; before, the latch held until a DSP reset and the next 91h
+       started nothing on the bridge's side) */
+    if (!z->autoinit)
+      br->dsp_highspeed = 0;
   }
+}
+
+/* One line per transfer (first 20) when it ends: how it ended and what the
+   bridge knew of it.  The guest's 8237 count is DOSBox-X's emulated one
+   (host memory, no card or driver access). */
+static void ses_xfer_report(isa8888_bridge *br, const char *how, uint64_t now) {
+  sb_ses *z = &br->ses;
+  isa8888_dma_state st;
+  int moved = -1;
+  if (z->x_reported || br->stats.sb_ses_starts > 20u)
+    return;
+  z->x_reported = 1;
+  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) == 0)
+    moved = st.cur_count != z->x_gcnt0;
+  logf_(br, ISA8888_LOG_INFO, "SB ring: transfer %u ended (%s): clock %s, at %llu of %u bytes; %u mixer 82h polls; "
+        "%u card IRQs, %u timed; guest channel %s at the start%s, its 8237 count %s",
+        (unsigned)br->stats.sb_ses_starts, how, z->x_clk ? "started" : "NEVER started",
+        (unsigned long long)(ses_card_bytes(br, now) - z->s0b), (unsigned)z->n, (unsigned)z->x_polls,
+        (unsigned)z->card_n, (unsigned)br->stats.sb_irq_timed, z->x_masked0 ? "masked" : "unmasked",
+        z->x_masked0 ? (z->x_unmasked ? ", unmasked later" : ", never unmasked") : "",
+        moved < 0 ? "unknown" : moved ? "moved" : "did NOT move");
 }
 
 /* The guest's block end irq_n + 1. */
@@ -2387,8 +2610,10 @@ static void ses_raise(isa8888_bridge *br) {
   uint64_t b = (uint64_t)(z->irq_n + 1u) * z->n;
   z->irq_n++;
   ses_account(br, z->s0b + b - z->s0);
-  if (!z->clocking && z->irq_n >= z->card_n)
+  if (!z->clocking && z->irq_n >= z->card_n) {
+    ses_xfer_report(br, "its end raised to the guest", br->be.now_us(br->be.ctx));
     z->xfer = 0; /* the card stopped at its block end: the transfer is over */
+  }
   z->guest_acked = 0;
   irq_raise(br);
 }
@@ -2426,12 +2651,12 @@ static void ses_service(isa8888_bridge *br) {
         } else if (m == 0xFF) {
           z->card_irq = 0;
           logf_(br, ISA8888_LOG_WARN, "SB ring: mixer 82h reads FFh: guest IRQs from time only");
-        } else if (m & 1) {
+        } else if (m & ses_ibit(br)) {
           if (z->stale) /* the card's IRQ for the block a timed raise covered */
-            (void)raw_read(br, (uint16_t)(br->cfg.base + SB_RSTAT));
+            (void)raw_read(br, ses_ackport(br));
           else {
             if (br->cfg.sb_self_ack) { /* free the card for its next block now */
-              (void)raw_read(br, (uint16_t)(br->cfg.base + SB_RSTAT));
+              (void)raw_read(br, ses_ackport(br));
               br->stats.sb_self_acks++;
             }
             ses_card_end(br, now, 1);
@@ -2440,7 +2665,15 @@ static void ses_service(isa8888_bridge *br) {
         }
         z->stale = 0;
       }
-      if (!seen && k >= bc + late) {
+      /* 2026-12-14 (Second Reality 91h on the card, black screen): the clock
+         stops at the end of a single cycle (ses_card_bytes), so k never
+         reached bc + late and a single-cycle end whose card IRQ was not seen
+         never got its timed IRQ: the game waited forever.  The timed end
+         uses the clock without that stop. */
+      uint64_t kt = k;
+      if (!z->autoinit && z->clocking && now > z->t_anchor)
+        kt = z->c_base + ((now - z->t_anchor) * z->rate_m) / 1000000000u - z->s0b;
+      if (!seen && kt >= bc + late) {
         ses_card_end(br, now, 0);
         z->stale = z->card_irq;
       }
@@ -2462,11 +2695,19 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
   if (!z->on && ses_arm(br, 1, br->dsp_cmd) != 0)
     return;
   now = br->be.now_us(br->be.ctx);
+  if (z->xfer)
+    ses_xfer_report(br, "replaced by a new start command", now);
   ses_freeze(br, now); /* a new command replaces a running transfer */
   if (rate == 0)
     rate = 11025;
-  z->div = (br->sb_tc_rate && rate < br->sb_tc_rate) ? br->sb_tc_rate / rate : 1u;
-  z->rate = rate;
+  z->cmd8 = br->dsp_cmd < 0xB0;
+  /* SB16 commands take the 41h rate as given: no time-constant divider */
+  z->div = (z->cmd8 && br->sb_tc_rate && rate < br->sb_tc_rate) ? br->sb_tc_rate / rate : 1u;
+  z->w16 = br->sb_w16_next ? 1 : 0;
+  /* PicoGUS: stereo for a pre-SB16 8-bit transfer from mixer 0Eh bit 1 at
+     the start, except the 1-byte transfer (forced mono, sbdsp.cpp) */
+  z->st = z->cmd8 && z->div <= 1u && n > 1u && (br->sb_mix0e & 2u);
+  ses_set_rate(br, rate);
   z->autoinit = autoinit;
   z->n = n;
   z->s0 = z->s0b = z->c_base;
@@ -2481,7 +2722,10 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
   z->exit_auto = 0;
   z->paused = 0;
   z->map_j0 = 0;
-  z->stale = 0;
+  /* z->stale is kept (2026-12-14): when the last transfer ended by time, the
+     card's own IRQ for it may still come; the first one seen in this
+     transfer is acknowledged, not taken for this transfer's end (a single
+     cycle's timed end comes about 8 ms after the clock's end anyway) */
   z->guest_acked = 1;
   if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) == 0 && !st.masked &&
       dma_state_ok(br, &st)) {
@@ -2490,6 +2734,8 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
   } else {
     z->masked = 1; /* fed silence until the guest unmasks */
   }
+  if (z->w16)
+    br->stats.sb16_w16_starts++;
   if (br->stats.sb_ses_starts++ < 20u)
     logf_(br, ISA8888_LOG_INFO, "SB ring: transfer %u: DSP %02Xh, %s, %u bytes%s at %u Hz; guest 8237 "
           "ch %d: %05Xh, %u bytes (now at +%u), %s%s", (unsigned)br->stats.sb_ses_starts,
@@ -2500,6 +2746,12 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
           z->masked ? ", MASKED" : "");
   if (z->masked)
     br->stats.sb_ses_masked_start++;
+  z->x_polls = 0;
+  z->x_clk = 0;
+  z->x_masked0 = z->masked;
+  z->x_unmasked = 0;
+  z->x_reported = 0;
+  z->x_gcnt0 = br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) == 0 ? st.cur_count : 0;
   z->sc_counted = 0;
   z->tap_from = z->tap_to = 0;
   z->xfer = 1;
@@ -2544,9 +2796,7 @@ static void ses_new_rate(isa8888_bridge *br, uint32_t tc_rate) {
     ses_freeze(br, now);
     z->clocking = 1;
   }
-  z->rate = tc_rate / (z->div ? z->div : 1u);
-  if (!z->rate)
-    z->rate = 1;
+  ses_set_rate(br, tc_rate / (z->div ? z->div : 1u));
 }
 
 static void ses_reset(isa8888_bridge *br) {
@@ -2571,6 +2821,7 @@ static void ses_reset(isa8888_bridge *br) {
     ses_freeze(br, at);
     if (was)
       z->c_base++; /* the request a reset leaves raised, served by the live channel */
+    ses_xfer_report(br, "DSP reset", now);
     z->xfer = 0;
   }
   /* The card's position is known to a few ms here: silence around it so
@@ -2602,6 +2853,7 @@ static void ses_mask(isa8888_bridge *br, int masked) {
     uint64_t c = ses_card_bytes(br, br->be.now_us(br->be.ctx));
     z->map_j0 = c - z->s0; /* the guest's position now */
     z->masked = 0;
+    z->x_unmasked = 1;
     /* 2026-12-13 (unit test, Second Reality's masked 14h): the guest's data
        goes in at once, from where the card is, not at the next tick: a tick
        later the card had played 1 ms (20 bytes at 20 kHz) of silence in
@@ -2635,25 +2887,25 @@ static void ses_exit(isa8888_bridge *br) {
       if (!z->exit_auto) {
         for (i = 0; i < 64 && (raw_read(br, (uint16_t)(base + SB_WRITE)) & 0x80); ++i) {
         }
-        raw_write(br, (uint16_t)(base + SB_WRITE), 0xDA);
+        raw_write(br, (uint16_t)(base + SB_WRITE), z->w16 ? 0xD9 : 0xDA); /* D9h: SB16 16-bit exit */
         z->exit_auto = 1;
       }
       t0 = br->be.now_us(br->be.ctx);
       lim = usec_for(z->n, z->rate) + 50000u;
-      if (ses_mixer82(br, &m) == 0 && m != 0xFF && (m & 1) && !z->guest_acked)
-        (void)raw_read(br, (uint16_t)(base + SB_RSTAT)); /* the guest's unacknowledged one */
+      if (ses_mixer82(br, &m) == 0 && m != 0xFF && (m & ses_ibit(br)) && !z->guest_acked)
+        (void)raw_read(br, ses_ackport(br)); /* the guest's unacknowledged one */
       while (!br->dead && m != 0xFF && br->be.now_us(br->be.ctx) - t0 < lim) {
         sb_wait_until(br, br->be.now_us(br->be.ctx) + 1000u);
         if (ses_mixer82(br, &m) != 0)
           break;
-        if (m != 0xFF && (m & 1)) {
+        if (m != 0xFF && (m & ses_ibit(br))) {
           seen = 1;
           break;
         }
       }
       if (seen)
-        logf_(br, ISA8888_LOG_INFO, "SB ring exit: DAh, block-end IRQ %u us later (mixer 82h = "
-              "%02X): the card has stopped asking; finish", (unsigned)(br->be.now_us(br->be.ctx) - t0), m);
+        logf_(br, ISA8888_LOG_INFO, "SB ring exit: %s, block-end IRQ %u us later (mixer 82h = "
+              "%02X): the card has stopped asking; finish", z->w16 ? "D9h" : "DAh", (unsigned)(br->be.now_us(br->be.ctx) - t0), m);
     }
     if (!seen && !br->dead) {
       uint16_t rp = (uint16_t)(base + SB_RESET);
@@ -2672,14 +2924,30 @@ static void ses_exit(isa8888_bridge *br) {
           "the finish is a read), finish", (unsigned)(base + SB_WRITE));
     (void)raw_read(br, (uint16_t)(base + SB_WRITE));
   }
+  if (z->xfer)
+    ses_xfer_report(br, "DOSBox-X exit", br->be.now_us(br->be.ctx));
   if (!br->dead && !br->r6_block)
     ddma_finish(br);
   else
     br->armed = 0;
   z->on = 0;
   z->xfer = 0;
+  if (br->cfg.sb_mixer_0e_restore && (br->sb_mix0e & 2u) && !br->dead && !br->r6_block && !br->armed) {
+    /* the card is idle and the channel finished: 0Eh back to mono, each
+       write followed by a read; the acknowledge below stays the last access */
+    uint8_t v = (uint8_t)(br->sb_mix0e & ~2u);
+    raw_write(br, (uint16_t)(base + 4), 0x0E);
+    (void)raw_read(br, base);
+    raw_write(br, (uint16_t)(base + 5), v);
+    (void)raw_read(br, base);
+    raw_write(br, (uint16_t)(base + 4), 0x82);
+    (void)raw_read(br, base);
+    br->sb_mix0e = v;
+    br->stats.sb_mix_0e_restored++;
+    logf_(br, ISA8888_LOG_INFO, "SB ring exit: mixer 0Eh back to %02X (mono; the game had set stereo), card idle after the finish", (unsigned)v);
+  }
   if (!br->dead)
-    (void)raw_read(br, (uint16_t)(base + SB_RSTAT)); /* acknowledge the last block IRQ */
+    (void)raw_read(br, ses_ackport(br)); /* acknowledge the last block IRQ (2xFh after a 16-bit transfer) */
 }
 
 static void sb_start(isa8888_bridge *br, int autoinit, uint32_t bytes,
@@ -2772,8 +3040,23 @@ static void sb_exec(isa8888_bridge *br) {
   }
 
   if (c >= 0xB0 && c <= 0xBF) {
-    warn_once(br, WARN_SB_16BIT,
-              "16-bit SB16 DMA (DSP Bxh) is not supported yet");
+    /* 2026-12-14 (NOT YET RUN ON THE CARD): SB16 16-bit output on the
+       session ring.  Length = samples - 1 (both channels counted), two bytes
+       each; mode bit 5 stereo.  The PicoGUS takes it over its one 8-bit DMA
+       channel (BLASTER H = D). */
+    uint32_t n = (((uint32_t)a[1] | ((uint32_t)a[2] << 8)) + 1u) * 2u;
+    if (c & 0x08) {
+      warn_once(br, WARN_SB_RECORD, "SB recording is not supported yet");
+      return;
+    }
+    if (!ses_mode(br)) {
+      warn_once(br, WARN_SB_16BIT, "16-bit SB16 DMA (DSP Bxh) needs the session ring (isa8888 sb ring=true)");
+      return;
+    }
+    rate = (br->sb16_rate ? br->sb16_rate : rate) * 2u * ((a[0] & 0x20) ? 2u : 1u);
+    br->sb_w16_next = 1;
+    sb_start(br, (c & 0x04) != 0, n, rate, 0);
+    br->sb_w16_next = 0;
     return;
   }
   if (c >= 0xC0 && c <= 0xCF) {
@@ -2793,15 +3076,18 @@ static void sb_exec(isa8888_bridge *br) {
       br->stats.sb_rate_changes++;
     br->sb_tc_prev = (uint16_t)(a[0] + 1u);
     br->sb_tc_rate = sb_tc_to_rate(a[0]);
+    br->sb16_rate = 0; /* PicoGUS: 40h sets sample_rate = 0 (the time constant drives) */
     if (ses_mode(br)) {
       if (!br->ses.on)
-        br->ses_arm_due = 1; /* once this byte has landed (sb_write) */
+        br->ses_arm_due = 1, br->ses_arm_by = 0x40; /* once this byte has landed (sb_write) */
       else
         ses_new_rate(br, br->sb_tc_rate); /* (iv): no re-arm */
     }
     break;
   case 0x41: case 0x42:
     br->sb16_rate = ((uint32_t)a[0] << 8) | a[1];
+    if (!br->ses.on && ses_mode(br) && br->sb16_rate)
+      br->ses_arm_due = 1, br->ses_arm_by = c; /* an SB16 program may never send 40h: arm after its rate, as after a first 40h */
     break;
   case 0x48:
     br->sb_block = len16;
@@ -2844,18 +3130,19 @@ static void sb_exec(isa8888_bridge *br) {
   case 0x24: case 0x2C: case 0x98: case 0x99:
     warn_once(br, WARN_SB_RECORD, "SB recording is not supported yet");
     break;
-  case 0xD0:
+  case 0xD0: case 0xD5: /* D5h: SB16 16-bit pause (the PicoGUS treats it as D0h) */
     if (br->ses.on)
       ses_pause(br);
     else
       sb_pause(br);
     break;
-  case 0xD4:
+  case 0xD4: case 0xD6: /* D6h: SB16 16-bit continue */
     if (br->ses.on)
       ses_continue(br);
     else
       sb_continue(br);
     break;
+  case 0xD9: /* SB16 16-bit exit auto-init (the PicoGUS treats it as DAh) */
   case 0xDA:
     if (br->run.active && br->run.autoinit)
       br->run.exit_auto = 1;
@@ -2990,6 +3277,10 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   br->sb_just_started = 0;
   if (off == 4)
     br->sb_mix_idx = val;
+  if (off == 5 && br->sb_mix_idx == 0x0E)
+    br->sb_mix0e = val;
+  else if (off == 5 && br->sb_mix_idx == 0x00)
+    br->sb_mix0e = 0; /* mixer reset */
   /* the game's mixer data access goes to the game's index */
   if (off == 5 && br->sb_mix_idx >= 0 && br->sb_card_mix_idx != br->sb_mix_idx)
     raw_write(br, (uint16_t)(br->cfg.base + 4), (uint8_t)br->sb_mix_idx);
@@ -3034,6 +3325,8 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
     }
   }
   raw_write(br, port, val);
+  if (off == 5)
+    sb_mix_restore(br); /* sb mixer restore: index 82h back after the game's mixer write */
   if (off == SB_RESET && (val & 1))
     br->t_reset_hi = br->be.now_us(br->be.ctx);
   /* The card starts clocking when the last command byte lands. */
@@ -3041,8 +3334,10 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
     br->run.t0 = br->be.now_us(br->be.ctx);
   if (br->sb_just_started && br->ses.xfer) {
     br->ses.t_anchor = br->be.now_us(br->be.ctx);
+    br->ses.t_sure = br->ses.t_anchor;
     br->ses.unsure = 0;
     br->ses.clocking = 1;
+    br->ses.x_clk = 1;
   }
   br->sb_just_started = 0;
   /* Session ring: arm right after the guest's 40h xx has reached the card
@@ -3063,6 +3358,7 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
 
 static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
+  uint16_t ackoff;
   uint8_t v;
   if (!br->sb_mixinit_done)
     sb_mixer_init(br);
@@ -3092,20 +3388,23 @@ static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
   }
   if (off == 5 && br->sb_mix_idx >= 0 && br->sb_card_mix_idx != br->sb_mix_idx)
     raw_write(br, (uint16_t)(br->cfg.base + 4), (uint8_t)br->sb_mix_idx);
-  if (off == SB_RSTAT && br->cfg.sb_self_ack && br->ses.on && br->ses.xfer && !br->dead &&
+  ackoff = br->ses.w16 ? SB_RSTAT16 : SB_RSTAT; /* 2xFh acknowledges a 16-bit transfer's IRQ */
+  if (off == ackoff && br->cfg.sb_self_ack && br->ses.on && br->ses.xfer && !br->dead &&
       !br->sb_reply_wait) {
     /* the bridge has acknowledged the card already; a read here could
        acknowledge the card's next block IRQ before the bridge saw it */
     br->stats.sb_guest_acks_local++;
     irq_lower(br);
     br->ses.guest_acked = 1;
-    return 0x7F;
+    return ackoff == SB_RSTAT16 ? 0xFF : 0x7F;
   }
   v = raw_read(br, port);
+  if (off == 5)
+    sb_mix_restore(br); /* sb mixer restore: index 82h back after the game's mixer read */
   if (off == SB_RDATA)
     br->sb_reply_wait = 0;
-  if (off == SB_RSTAT) {
-    irq_lower(br); /* reading 2xEh acknowledges the 8-bit IRQ */
+  if (off == ackoff) {
+    irq_lower(br); /* reading 2xEh acknowledges the 8-bit IRQ (2xFh the 16-bit one) */
     br->ses.guest_acked = 1;
     /* the guest's ISR refills now or just after: copy what it has so far */
     if (br->ses.on && br->ses.xfer && !br->dead) {
@@ -3417,8 +3716,13 @@ void isa8888_destroy(isa8888_bridge *br) {
     return;
   gus_skip_flush(br);
   isa8888_quiesce(br);
-  if (br->cfg.card == ISA8888_CARD_GUS)
+  if (br->cfg.card == ISA8888_CARD_GUS) {
     gus_silence(br);
+    /* gus_rule6_read: the GF1 reset is a card write; end on a read so the
+       next process's first config cycle does not follow it. */
+    if (!br->dead && br->cfg.gus_rule6_read)
+      r6_guard(br, "letting go of the card (after the GF1 reset)");
+  }
   if (br->cfg.card == ISA8888_CARD_SB)
     sb_opl_silence(br);
   free(br->shadow);

@@ -32,7 +32,11 @@ function Get-TestProgram([string]$Name) {
     Import-PowerShellDataFile $p
 }
 
-function Expand-CardText([string]$s, $Card) {
+# {Name} for a program variable (2026-12-14): the program profile's device
+# block gives defaults (Vars = @{ Rate = '20000' }), a runner may override
+# them (Start-TestProgram -Vars, e.g. run_test.ps1 -Rate).
+function Expand-CardText([string]$s, $Card, [hashtable]$Vars = @{}) {
+    foreach ($k in $Vars.Keys) { $s = $s.Replace("{$k}", [string]$Vars[$k]) }
     $s.Replace('{Base}', [string]$Card.Base).Replace('{Irq}', [string]$Card.Irq).Replace('{Dma}', [string]$Card.Dma).
        Replace('{Blaster}', [string]$Card.Blaster).Replace('{Ultrasnd}', [string]$Card.Ultrasnd)
 }
@@ -40,11 +44,20 @@ function Expand-CardText([string]$s, $Card) {
 # What a program needs on a card.  Writes its config (unless -DryRun) and
 # returns the DOS commands for the autoexec / -c list.  Native = the runner's
 # own code handles this program (Doom; the GUS -App programs).
-function Start-TestProgram($Program, $Card, [string]$Tests, [switch]$DryRun, [hashtable]$Levels = @{}) {
+function Start-TestProgram($Program, $Card, [string]$Tests, [switch]$DryRun, [hashtable]$Levels = @{}, [hashtable]$Vars = @{}) {
     $dev = $Program.Devices[$Card.Kind]
     if (-not $dev) { throw "$($Program.Title) has no setup for a '$($Card.Kind)' card (it has: $($Program.Devices.Keys -join ', '))" }
+    $pv = @{}
+    if ($dev.Vars) { foreach ($k in $dev.Vars.Keys) { $pv[$k] = $dev.Vars[$k] } }
+    foreach ($k in $Vars.Keys) {
+        if (-not $pv.ContainsKey($k)) { throw "$($Program.Title) has no variable '$k' (it has: $(if ($pv.Count) { $pv.Keys -join ', ' } else { 'none' }))" }
+        $pv[$k] = $Vars[$k]
+    }
     $r = [ordered]@{ Program = $Program; Card = $Card; Native = [string]$dev.Native; Commands = @(); What = ''; Steps = @();
                      Restore = $null; Dosbox = $Program.Dosbox; Cycles = [string]$Program.Cycles; ExpectDsp = @($dev.ExpectDsp); Music = [string]$dev.Music }
+    # ExpectDspByCard (optional, 2026-12-14): the card profile's Name -> its own expected
+    # DSP commands (Duke3D/ROTT as SB16 send 41h/42h and B6h, not 40h/48h/1Ch)
+    if ($dev.ExpectDspByCard -and $dev.ExpectDspByCard.ContainsKey([string]$Card.Name)) { $r.ExpectDsp = @($dev.ExpectDspByCard[[string]$Card.Name]) }
     if ($dev.Native) { return [pscustomobject]$r }
     if ($dev.Music -and $dev.Music -ne 'none' -and $Card.Devices -notcontains $dev.Music) {
         throw "$($Program.Title) wants $($dev.Music) music, which card $($Card.Name) does not have" }
@@ -61,9 +74,13 @@ function Start-TestProgram($Program, $Card, [string]$Tests, [switch]$DryRun, [ha
     if ($Card.Blaster)  { $cmds += "set BLASTER=$($Card.Blaster)" }
     if ($Card.Ultrasnd) { $cmds += "set ULTRASND=$($Card.Ultrasnd)" }
     $cmds += @("mount d $root", "d:")
-    foreach ($c in @($dev.Start)) { $cmds += (Expand-CardText $c $Card) }
+    foreach ($c in @($dev.Start)) { $cmds += (Expand-CardText $c $Card $pv) }
     $r.Commands = $cmds; $r.What = $what
-    $r.Steps = @(@($dev.Steps) | ForEach-Object { Expand-CardText $_ $Card })
+    # StepsByCard (optional): the card profile's Name -> its own steps (Second Reality's
+    # SETUP screen offers different entries on an SB 2.0 and an SB Pro card)
+    $steps = $dev.Steps
+    if ($dev.StepsByCard -and $dev.StepsByCard.ContainsKey([string]$Card.Name)) { $steps = $dev.StepsByCard[[string]$Card.Name] }
+    $r.Steps = @(@($steps) | ForEach-Object { Expand-CardText $_ $Card $pv })
     [pscustomobject]$r
 }
 
@@ -87,7 +104,7 @@ function Test-TestRun([string[]]$Lines, $Card, $Run, [switch]$Sim) {
         $new = @($cmds | Where-Object { $Card.TestedDsp -notcontains $_ })
         if ($new.Count) { $o.Add("HOLD: DSP command(s) not yet tested on card $($Card.Name): $(($new | ForEach-Object { "${_}h" }) -join ', ') - a tool stage first") }
         else { $o.Add("PASS: every DSP command was already tested on card $($Card.Name) ($(($cmds | ForEach-Object { "${_}h" }) -join ' '))") }
-        if ($cmds -contains '90' -or $cmds -contains '91') { $o.Add("NOTE: high-speed DMA (90h/91h): the bridge stops parsing DSP writes until a DSP reset, as a real SB 2.0 does") }
+        if ($cmds -contains '90' -or $cmds -contains '91') { $o.Add("NOTE: high-speed DMA (90h/91h): 90h (auto-init) stops DSP parsing until a DSP reset; 91h (single cycle) takes commands again at its end (2026-12-14, Second Reality)") }
     } elseif ($all -match 'SB DSP commands from the game: none') {
         $o.Add("NOTE: the program sent no DSP command")
     } else { $o.Add("FAIL: no 'SB DSP commands' line: no exit report (killed?) or not an SB run") }
@@ -96,13 +113,20 @@ function Test-TestRun([string[]]$Lines, $Card, $Run, [switch]$Sim) {
     if ($all -match '(\d+) DDMA calls refused mid-session') { Check ([int]$Matches[1] -eq 0) "DDMA calls refused mid-session: $($Matches[1]) (must be 0)" }
     if ($all -match 'SB ring exit: (.*)') {
         $ex = $Matches[1].Trim()
-        if (@($Card.TestedExits | Where-Object { $ex.StartsWith($_) }).Count -or -not $Card.TestedExits) { $o.Add("PASS: ring exit: $ex") }
+        # an empty list passes only on a card that is not a draft (2026-12-14: sb16-picogus
+        # is a draft with every list empty, so everything shows HOLD until proven)
+        if (@($Card.TestedExits | Where-Object { $ex.StartsWith($_) }).Count -or (-not $Card.TestedExits -and -not $Card.Draft)) { $o.Add("PASS: ring exit: $ex") }
         else { $o.Add("HOLD: ring exit not yet tested on card $($Card.Name): $ex - a tool stage first") }
     }
     elseif ($all -match 'SB session ring: 0 armed') { $o.Add("NOTE: the ring was never armed (no 40h / no sound started)") }
     if ($all -match 'E_Exit: (.*)') { $o.Add("FAIL: DOSBox-X stopped on an error: $($Matches[1].Trim())") }
     if ($all -match 'stopping the bridge from atexit') { $o.Add("NOTE: the bridge was stopped from its atexit handler (DOSBox-X exited past its exit functions)") }
-    if ($Card.TestedRates) {
+    # SB16 transfer kinds (2026-12-14): 'sb16-8bit' (Cxh) and 'sb16-16bit' (Bxh) in TestedModes
+    foreach ($k in @(@{ Re = 'SB ring: transfer \d+: DSP C[0-9A-F]h'; Mode = 'sb16-8bit'; What = 'SB16 8-bit (Cxh)' },
+                     @{ Re = 'SB ring: transfer \d+: DSP B[0-9A-F]h'; Mode = 'sb16-16bit'; What = 'SB16 16-bit (Bxh)' })) {
+        if ($all -match $k.Re -and @($Card.TestedModes) -notcontains $k.Mode) { $o.Add("HOLD: $($k.What) transfers not yet tested on card $($Card.Name) - a tool stage first (sb-step-test 7 sb16=)") }
+    }
+    if ($Card.TestedRates -or $Card.Draft) {
         $rates = @([regex]::Matches($all, 'SB ring: transfer \d+: .*? at (\d+) Hz') | ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object -Unique)
         $newR = @($rates | Where-Object { $Card.TestedRates -notcontains $_ })
         if ($newR.Count) { $o.Add("HOLD: rate(s) not yet played on card $($Card.Name): $(($newR | ForEach-Object { "$_ Hz" }) -join ', ') - a tool stage first (first 20 transfers looked at)") }

@@ -21,6 +21,8 @@
 #   .\dev_sb.ps1 -ArmViaDriver   # session ring armed with the driver's auto-init flag (feature 08h,
 #                                #   isa8888 sb arm via driver=true): UNPROVEN on the card; default
 #                                #   is the proven arm path on every driver (2026-12-14)
+#   .\dev_sb.ps1 -NoMixerRestore # do not put the card's mixer index back to 82h after a game's
+#                                #   mixer access mid-transfer (default: put back; proven 2026-12-14)
 #   .\dev_sb.ps1 -TimeIrq        # session ring with guest IRQs from the host clock only
 #                                #   (sb irq from card=false; default: the card's block IRQ)
 #   .\dev_sb.ps1 -Lag            # session ring with a one-block delay: the card plays the
@@ -63,10 +65,14 @@ param(
     [int]$DspLog = 0,       # log the game's first N DSP commands and resets (isa8888 sb dsp log; each line about 3 ms, so keep it small)       # -CardOpl: log the game's first N OPL writes to isa8888.log (slows startup; 0 = none)
     [string]$DoomArgs = "",  # extra Doom arguments, e.g. "-playdemo demo2" or "-warp 1 3"
     [switch]$NoSfx,         # music only, no SB DMA at all: Doom snd_sfxdevice 0 (with -CardOpl), Duke3D FXDevice 13, ROTT FXMode 0
+    [switch]$Stereo,        # Duke3D/ROTT: SB Pro 2 stereo setup (sb_games.ps1 -Stereo), 11000 Hz a side; for card sbpro-picogus (2026-12-14)
+    [int]$Rate = 0,         # the program profile's Rate variable (ST3 -m); 0 = its default (2026-12-14)
     [switch]$Ring,          # accepted for old command lines: the session ring is the default now
     [switch]$Segments,      # isa8888 sb ring=false
     [switch]$ArmViaDriver,  # isa8888 sb arm via driver=true (unproven driver auto-init arm)
     [switch]$TimeIrq,       # isa8888 sb irq from card=false
+    [switch]$MixerRestore,  # no-op since 2026-12-14 00:50: sb mixer restore is the default (kept so old command lines work)
+    [switch]$NoMixerRestore, # isa8888 sb mixer restore=false: IRQs from the clock while a game's mixer index is on the card (the old way)
     [switch]$Lag,           # isa8888 sb lag us=11520 (one 128-byte block at 11111 Hz)
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated SB 2.0 on (no card access)
     [switch]$NoDoom,
@@ -91,8 +97,14 @@ if ($Program -ne "doom") {
         if ($PSBoundParameters.ContainsKey('MusicVol')) { $gameLevels.MusicVol = $MusicVol }
         if ($PSBoundParameters.ContainsKey('SfxVol'))   { $gameLevels.SfxVol = $SfxVol }
         if ($NoSfx) { $gameLevels.NoSfx = [switch]$true }
+        if ($Stereo) { $gameLevels.Stereo = [switch]$true }
+        # 2026-12-14: on an SB16 card profile (SbType 6) the games are set up as SB16
+        # (sb_games.ps1 -Sb16: type 6, 16-bit, 16-bit DMA 1); NOT YET RUN
+        if ([int]$cardP.SbType -eq 6) { $gameLevels.Sb16 = [switch]$true }
         foreach ($v in $gameLevels.Values) { if ($v -is [int] -and ($v -lt 0 -or $v -gt 255)) { Write-Host "-MusicVol/-SfxVol 0-255 for $Program" -ForegroundColor Red; exit 2 } }
         $MusicVol = 8; $SfxVol = 8; $NoSfx = [switch]$false   # the Doom checks below
+    } elseif ($Stereo) {
+        Write-Host "-Stereo: Duke3D and ROTT only." -ForegroundColor Red; exit 2
     } elseif ($NoSfx -or $PSBoundParameters.ContainsKey('MusicVol') -or $PSBoundParameters.ContainsKey('SfxVol')) {
         Write-Host "-NoSfx, -MusicVol and -SfxVol: Doom, Duke3D and ROTT only." -ForegroundColor Red; exit 2 }
     if ($DoomArgs) { Write-Host "-DoomArgs is Doom's." -ForegroundColor Red; exit 2 }
@@ -114,6 +126,16 @@ $gameName = $progP.Title
 $tk = $null
 
 $out = New-Object System.Collections.Generic.List[string]
+# Run an it8888ctl program; stdout and stderr together as plain text.
+# Windows PowerShell 5.1 makes each stderr line of a native program an error
+# record under 2>&1, and $ErrorActionPreference = "Stop" then ends the script
+# at once (2026-12-14 23:34: pgus_set_sb_mode_safe.ps1 stopped between two
+# card writes on the tool's rule 6 warning).  Here only the exit code decides.
+function Invoke-Native([string]$exe, [string[]]$a) {
+    $ErrorActionPreference = "Continue"
+    $o = & $exe @a 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
+    return (($o | Out-String).TrimEnd())
+}
 function Say([string]$s) { Write-Host $s; $out.Add($s) }
 function Finish {
     if ($DryRun) { Write-Host "`n(dry run: nothing was run, no report written)"; exit }
@@ -207,10 +229,11 @@ if ($Emulated) {
     # 2026-12-14: the one-owner driver: refuse to start when another program has it
     # (not a wedge) or a program left a DMA channel armed (power off).  No bus cycle.
     if (-not $DryRun -and (Test-Path $ctlDev)) {
-        $sr = (& $ctlDev state 2>&1 | Out-String).TrimEnd()
+        $sr = Invoke-Native $ctlDev @("state")
         $sc = $LASTEXITCODE
         if ($sc -eq 4) { $sr -split "`r?`n" | ForEach-Object { Say "  $_" }; Say "BUSY: the it8888vdma driver is in use by another program (pid above): close it (another DOSBox-X, it8888ctl, or driver_safety_check.ps1 hold) and run this again. Not started; not a wedge."; Finish }
         if ($sc -eq 5) { $sr -split "`r?`n" | ForEach-Object { Say "  $_" }; Say "A program exited with a DMA channel still armed (above): power off at the wall for 30 s, boot, set up, then run this again. Not started."; Finish }
+        if ($sc -eq 6) { $sr -split "`r?`n" | ForEach-Object { Say "  $_" }; Say "The driver measured a slow card access earlier and stopped all card access (above). Treat it as a wedge: power off at the wall for 30 s, boot, set up, then run this again. Not started."; Finish }
     }
     # Root port ASPM off (idempotent; dev_sb_setup.ps1 already did it this boot).
     if (-not $KeepAspm) {
@@ -221,7 +244,7 @@ if ($Emulated) {
             Say "> $(Split-Path -Leaf $aspmExe) aspm off"
             if (-not $DryRun) {
                 Push-Location $t
-                $r = (& $aspmExe aspm off 2>&1 | Out-String).TrimEnd()
+                $r = Invoke-Native $aspmExe @("aspm", "off")
                 Pop-Location
                 $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot|BUSY|NOTE' } |
                     ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
@@ -259,7 +282,7 @@ if (-not $DryRun -and $Program -eq "doom") {
         -replace '^(snd_sbirq\s+)\d+', '${1}5' `
         -replace '^(snd_sbdma\s+)\d+', '${1}1' | Set-Content -Encoding ascii $cfgPath
 }
-$tk = Start-TestProgram -Program $progP -Card $cardP -Tests $t -DryRun:$DryRun -Levels $(if ($gameLevels) { $gameLevels } else { @{} })
+$tk = Start-TestProgram -Program $progP -Card $cardP -Tests $t -DryRun:$DryRun -Levels $(if ($gameLevels) { $gameLevels } else { @{} }) -Vars $(if ($Rate) { @{ Rate = [string]$Rate } } else { @{} })
 if ($Program -ne "doom") {
     if ($tk.Native) { Say "$gameName on a '$($cardP.Kind)' card has no setup in its profile."; Finish }
     Say "$($tk.What)."
@@ -306,6 +329,10 @@ if ($Emulated) {
     if ($Segments) { $brg['sb ring'] = 'false' }
     if ($ArmViaDriver) { $brg['sb arm via driver'] = 'true' }
     if ($TimeIrq)  { $brg['sb irq from card'] = 'false' }
+    # 2026-12-14: index 82h back after a game's mixer access mid-transfer; proven on
+    # the card (tool stage mixwrite=200, 00:44; Duke3D 3393/0 card/timed IRQs, ROTT
+    # 4950/0 with 19 restores, 00:45-00:48); -NoMixerRestore for the old fallback
+    $brg['sb mixer restore'] = $(if ($NoMixerRestore) { 'false' } else { 'true' })
     if ($Lag)      { $brg['sb lag us'] = '11520' }
     # 2026-12-13: every card write followed by a read of 8220 (OPL as select, read,
     # data, read: 600 000 clean during DMA); forced here, so neither a conf file nor

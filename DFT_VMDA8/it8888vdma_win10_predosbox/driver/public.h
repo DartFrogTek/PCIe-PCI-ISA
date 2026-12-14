@@ -269,6 +269,8 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_DPC_ONESHOT     0x00000100u /* the interrupt DPC auto-finishes single-cycle arms only (not AUTOINIT) */
 #define IT8888_FEATURE_WAITIRQ_PARALLEL 0x00000200u /* WAIT_IRQ waits in its own queue, not in front of every other IOCTL */
 #define IT8888_FEATURE_NO_FREE_ARMED   0x00000400u /* DMA_FREE / DMA_ALLOC refused while a channel is armed (the card would DMA from freed memory) */
+#define IT8888_FEATURE_RULE6_WATCH     0x00000800u /* rule 6 checked in the driver (card write -> card read -> gap -> config/DDMA); counts, refuses only in IT8888_RULE6_REFUSE (GET_SAFETY/SET_SAFETY) */
+#define IT8888_FEATURE_SLOW_LATCH      0x00001000u /* every IT8888 port/config access timed; the arm/finish settle read is a gate; IT8888_SLOW_LATCH mode latches a stop for every handle */
 
 /* IOCTL_IT8888_GET_STATE (added 2026-12-14): cached driver state, NO hardware
    access (no config or port cycle), so any handle may call it at any time,
@@ -281,6 +283,8 @@ typedef struct IT8888_INFO
 #define IT8888_STATE_CALLER_IS_OWNER   0x00000002u /* ... and it is the caller */
 #define IT8888_STATE_ARMED             0x00000004u /* Ddma.Armed */
 #define IT8888_STATE_ABANDONED         0x00000008u /* an owner closed (exit, kill or crash) with a channel armed; cleared by DDMA_FINISH, DDMA_CLEAR or PANIC_RESET */
+#define IT8888_STATE_SLOW_LATCHED      0x00000010u /* IT8888_FEATURE_SLOW_LATCH: a slow access latched the stop: every hardware IOCTL fails (ERROR_SEM_TIMEOUT, 121) until SET_SAFETY clears it or the driver restarts */
+#define IT8888_STATE_RULE6_PENDING     0x00000020u /* IT8888_FEATURE_RULE6_WATCH: a card write not yet followed by a card read */
 typedef struct IT8888_STATE
 {
   uint32_t Version;            /* IT8888_STATE_VERSION */
@@ -300,6 +304,82 @@ typedef struct IT8888_STATE
   uint32_t RefusedFreeArmed;   /* DMA_FREE/ALLOC refused while armed */
   uint32_t Reserved[4];
 } IT8888_STATE, *PIT8888_STATE;
+
+/* IOCTL_IT8888_GET_SAFETY / IOCTL_IT8888_SET_SAFETY (added 2026-12-14,
+   FIX_PLACEMENT_AUDIT.md Part E; source only until built and tested).
+   Both touch no hardware.  GET: any handle.  SET: the owner only (it claims
+   ownership like a hardware IOCTL), and works while the stop is latched.
+   SET takes the struct with Flags = IT8888_SAFETY_SET_* (only those fields
+   are applied) and returns the result as GET does.  The settings are global
+   and last until changed or the driver restarts.  Older drivers fail both
+   (ERROR_INVALID_FUNCTION).
+   Errors the two features add to the hardware IOCTLs:
+     STATUS_RETRY      -> ERROR_RETRY (1237): rule 6 refused the IOCTL (mode
+                          REFUSE); nothing was sent to the bus.
+     STATUS_IO_TIMEOUT -> ERROR_SEM_TIMEOUT (121): the slow stop is latched
+                          (mode LATCH), or this arm/finish's settle read was
+                          slow; nothing more was sent. */
+#define IOCTL_IT8888_GET_SAFETY \
+  IT8888_IOCTL(0x892, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_SET_SAFETY \
+  IT8888_IOCTL(0x893, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_SAFETY_VERSION 1u
+#define IT8888_RULE6_OFF    0u
+#define IT8888_RULE6_COUNT  1u /* default: count violations, refuse nothing */
+#define IT8888_RULE6_REFUSE 2u
+#define IT8888_SLOW_RECORD  0u /* default: time and count, refuse nothing */
+#define IT8888_SLOW_LATCH   1u
+#define IT8888_RULE6_GAP_US_DEFAULT  10000u
+#define IT8888_RULE6_GAP_US_MAX     100000u
+#define IT8888_SLOW_US_DEFAULT       20000u
+#define IT8888_SLOW_US_MIN            1000u
+#define IT8888_SLOW_US_MAX          100000u
+/* Flags in (SET) */
+#define IT8888_SAFETY_SET_RULE6_MODE  0x00000001u
+#define IT8888_SAFETY_SET_RULE6_GAP   0x00000002u
+#define IT8888_SAFETY_SET_SLOW_MODE   0x00000004u
+#define IT8888_SAFETY_SET_SLOW_US     0x00000008u
+#define IT8888_SAFETY_CLEAR_LATCH     0x00000010u
+#define IT8888_SAFETY_CLEAR_COUNTS    0x00000020u
+/* Flags out */
+#define IT8888_SAFETY_F_LATCHED       0x00000001u
+#define IT8888_SAFETY_F_RULE6_PENDING 0x00000002u
+/* Access kinds (MaxKind, SlowLastKind) */
+#define IT8888_ACC_PORT_READ   1u
+#define IT8888_ACC_PORT_WRITE  2u
+#define IT8888_ACC_CFG_READ    3u
+#define IT8888_ACC_CFG_WRITE   4u
+typedef struct IT8888_SAFETY
+{
+  uint32_t Version;            /* IT8888_SAFETY_VERSION */
+  uint32_t Flags;              /* in: IT8888_SAFETY_SET_*; out: IT8888_SAFETY_F_* */
+  uint32_t Rule6Mode;          /* IT8888_RULE6_* */
+  uint32_t Rule6GapUs;         /* card read -> guarded IOCTL, at least */
+  uint32_t SlowMode;           /* IT8888_SLOW_* */
+  uint32_t SlowUs;             /* one access at or over this is slow */
+  /* out only (zero them on SET) */
+  uint32_t Rule6Checks;        /* guarded IOCTLs checked */
+  uint32_t Rule6NoRead;        /* ... with a card write not followed by a card read */
+  uint32_t Rule6ShortGap;      /* ... with the read less than Rule6GapUs before */
+  uint32_t Rule6Refused;       /* ... refused (mode REFUSE) */
+  uint32_t Rule6FinishPending; /* DDMA_FINISH with a write pending (rule 2: allowed) */
+  uint16_t Rule6LastPort;      /* the card write of the last violation */
+  uint16_t Rule6LastFunction;  /* (IOCTL code >> 2) & 0xFFF of the last violation */
+  uint32_t Accesses;           /* timed accesses */
+  uint32_t MaxUs;              /* the slowest */
+  uint16_t MaxWhere;           /* its port or config offset */
+  uint8_t  MaxKind;            /* IT8888_ACC_* */
+  uint8_t  Reserved0;
+  uint32_t SlowCount;          /* accesses at or over SlowUs */
+  uint32_t SlowLastUs;
+  uint16_t SlowLastWhere;
+  uint8_t  SlowLastKind;
+  uint8_t  Reserved1;
+  uint32_t GateStops;          /* arm/finish settle reads that were slow (stopped in LATCH, counted in RECORD) */
+  uint32_t SlowRefused;        /* hardware IOCTLs refused while latched */
+  uint32_t LatchCount;         /* times latched since the driver started */
+  uint32_t Reserved[4];
+} IT8888_SAFETY, *PIT8888_SAFETY;
 typedef struct IT8888_CFG_ACCESS
 {
   uint16_t Offset;

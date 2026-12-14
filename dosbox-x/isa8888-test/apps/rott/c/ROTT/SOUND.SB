@@ -58,7 +58,7 @@ NumChannels        1
 ; Resolution
 ; 8 bit
 ; 16 bit
-NumBits            8
+NumBits            16
 
 ;
 ; Midi Addresses
@@ -82,10 +82,10 @@ StereoReverse        0
 ;
 ;
 ; Sound Blaster Settings
-SBType           3
+SBType           6
 SBPort           $220
 SBIrq            5
 SBDma8           1
-SBDma16          5
+SBDma16          1
 SBMidi           $330
 SBEmu            $620

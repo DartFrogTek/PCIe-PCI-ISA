@@ -28,6 +28,7 @@ static BOOLEAN It8888IoctlIsHardwareFree(ULONG code)
   switch (code) {
   case IOCTL_IT8888_GET_FEATURES:
   case IOCTL_IT8888_GET_STATE:
+  case IOCTL_IT8888_GET_SAFETY:   /* Part E; SET_SAFETY claims ownership */
   case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_TRACE_GET:
   case IOCTL_IT8888_DMA_INFO:
@@ -89,8 +90,39 @@ VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
       status = STATUS_SHARING_VIOLATION;
       break;
     }
+    /* Part E (IT8888_SAFE_SLOW_LATCH): once a slow access latched the stop,
+       every IOCTL that would reach the bus fails before it does, for every
+       handle, until SET_SAFETY clears it or the driver restarts. */
+    if (It8888IsSlowLatched(ctx) && !It8888IoctlIsHostOnly(IoControlCode)) {
+      ctx->Safety.SlowRefused++;
+      status = STATUS_IO_TIMEOUT;
+      break;
+    }
+    /* Part E (IT8888_SAFE_RULE6): counts; refuses only in mode REFUSE. */
+    if (!It8888Rule6Check(ctx, IoControlCode)) {
+      status = STATUS_RETRY;
+      break;
+    }
     switch (IoControlCode)
     {
+    case IOCTL_IT8888_GET_SAFETY:
+    {
+      GET_OUT(IT8888_SAFETY, out);
+      It8888GetSafety(ctx, out);
+      COMPLETE(sizeof(*out));
+      break;
+    }
+    case IOCTL_IT8888_SET_SAFETY:
+    {
+      GET_IN(IT8888_SAFETY, in);
+      GET_OUT(IT8888_SAFETY, out);
+      if (out != in)
+        *out = *in;        /* METHOD_BUFFERED: the same system buffer */
+      status = It8888SetSafety(ctx, out);
+      if (NT_SUCCESS(status))
+        COMPLETE(sizeof(*out));
+      break;
+    }
     case IOCTL_IT8888_GET_STATE:
     {
       GET_OUT(IT8888_STATE, out);
@@ -138,6 +170,10 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
                    : It8888PciRead(ctx, in->Offset, in->Width, &out->Value);
       if (NT_SUCCESS(status))
         COMPLETE(sizeof(*out));
+      /* Part E: a gate read that answered (armed) ends the pending write, as
+         the backend's gate does. */
+      if (NT_SUCCESS(status) && ctx->Ddma.Armed)
+        It8888Rule6FinishDone(ctx, out->Value != 0xFFFFFFFFul);
       break;
     }
     case IOCTL_IT8888_CFG_WRITE:
@@ -366,6 +402,9 @@ case IOCTL_IT8888_DDMA_PROBE: {
     {
       GET_OUT(IT8888_DDMA_FINISH_RESULT, out);
       status = It8888DdmaFinish(ctx, out);
+      if (status == STATUS_IO_TIMEOUT)
+        break;             /* Part E gate: nothing written, channel and abandon record kept */
+      It8888Rule6FinishDone(ctx, out->CfgCmdStatus != 0xFFFFFFFFul);
       ctx->Abandoned = FALSE;
       /* STATUS_DEVICE_NOT_READY still carries a useful result */
       COMPLETE(sizeof(*out));

@@ -55,6 +55,16 @@ $ctlDev = Join-Path $here "..\it8888vdma_win10_predosbox\tools\it8888ctl\x64\Deb
 $mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $logf   = Join-Path $here ("sb-setup-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 
+# Run an it8888ctl program; stdout and stderr together as plain text.
+# Windows PowerShell 5.1 makes each stderr line of a native program an error
+# record under 2>&1, and $ErrorActionPreference = "Stop" then ends the script
+# at once (2026-12-14 23:34: pgus_set_sb_mode_safe.ps1 stopped between two
+# card writes on the tool's rule 6 warning).  Here only the exit code decides.
+function Invoke-Native([string]$exe, [string[]]$a) {
+    $ErrorActionPreference = "Continue"
+    $o = & $exe @a 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
+    return (($o | Out-String).TrimEnd())
+}
 function Say([string]$s) {
     $line = "{0}  {1}" -f (Get-Date -Format "HH:mm:ss.fff"), $s
     Write-Host $line
@@ -64,9 +74,10 @@ function Finish([int]$code) { if ($DryRun) { Write-Host "(dry run: nothing was r
 function Ctl([string]$exe, [string[]]$a) {
     Say "> $(Split-Path -Leaf $exe) $($a -join ' ')"
     if ($DryRun) { return "" }
-    $r = (& $exe @a 2>&1 | Out-String).TrimEnd()
+    $r = Invoke-Native $exe $a
     if ($r) { $r -split "`r?`n" | ForEach-Object { Say "    $_" } }
     if ($LASTEXITCODE -eq 4) { Say "BUSY (exit 4): the it8888vdma driver is in use by another program; nothing was sent. Close it and run this again. Not a wedge."; Finish 1 }
+    if ($LASTEXITCODE -eq 6) { Say "STOPPED (exit 6): the driver measured a slow card access and stopped all card access; nothing was sent. Power off at the wall for 30 s, boot, then run this again."; Finish 1 }
     if ($LASTEXITCODE -ne 0) { Say "FAILED (exit $LASTEXITCODE). Stopping. Reboot before trying again."; Finish 1 }
     return $r
 }
@@ -74,10 +85,11 @@ function Ctl([string]$exe, [string[]]$a) {
 # Driver owner / abandoned-arm check (2026-12-14): `it8888ctl_dev.exe state` asks
 # the one-owner driver (features 10h-400h) for its cached state, no bus cycle.
 # Exit 4: another program has the driver (not a wedge); 5: a program exited with
-# a DMA channel armed (power off); anything else (0, or an older driver/tool): go on.
+# a DMA channel armed (power off); 6: the driver's slow stop is latched (power
+# off, Part E); anything else (0, or an older driver/tool): go on.
 function Test-DriverFree([string]$exe) {
     if ($DryRun -or -not (Test-Path $exe)) { return $true }
-    $sr = (& $exe state 2>&1 | Out-String).TrimEnd()
+    $sr = Invoke-Native $exe @("state")
     $sc = $LASTEXITCODE
     if ($sc -eq 4) {
         if ($sr) { $sr -split "`r?`n" | ForEach-Object { Say "    $_" } }
@@ -87,6 +99,11 @@ function Test-DriverFree([string]$exe) {
     if ($sc -eq 5) {
         if ($sr) { $sr -split "`r?`n" | ForEach-Object { Say "    $_" } }
         Say "A program exited with a DMA channel still armed (line above). Nothing was sent. Power off at the wall for 30 s, boot, then run this again."
+        return $false
+    }
+    if ($sc -eq 6) {
+        if ($sr) { $sr -split "`r?`n" | ForEach-Object { Say "    $_" } }
+        Say "The driver measured a slow card access earlier and stopped all card access (line above). Nothing was sent. Treat it as a wedge: power off at the wall for 30 s, boot, then run this again."
         return $false
     }
     return $true
@@ -145,7 +162,7 @@ Say "> $(Split-Path -Leaf $ctlDev) state"
 if (-not (Test-DriverFree $ctlDev)) { Finish 1 }
 Say "> $(Split-Path -Leaf $ctlDev) alive"
 if (-not $DryRun) {
-    $ar = (& $ctlDev alive 2>&1 | Out-String).TrimEnd()
+    $ar = Invoke-Native $ctlDev @("alive")
     $ac = $LASTEXITCODE
     if ($ar) { $ar -split "`r?`n" | ForEach-Object { Say "    $_" } }
     if ($ac -eq 4) {
@@ -187,7 +204,7 @@ Say "marker: $boot sb"
 if (-not $KeepAspm) {
     Say "> it8888ctl_dev.exe aspm off"
     if (-not $DryRun) {
-        $r = (& $ctlDev aspm off 2>&1 | Out-String).TrimEnd()
+        $r = Invoke-Native $ctlDev @("aspm", "off")
         $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot' } |
             ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
     }

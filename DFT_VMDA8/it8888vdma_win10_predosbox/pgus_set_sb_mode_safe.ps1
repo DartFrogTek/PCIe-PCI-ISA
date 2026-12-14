@@ -33,6 +33,14 @@
 
 param(
     [switch]$BackToGus,
+    # -SbType N (2026-12-14): set the SB DSP type (CMD_SBTYPE 31h) on a card that
+    # already runs the SB firmware in boot mode 5, then save.  v4.1.1 source
+    # (sbdsp.cpp sbdsp_set_type): 1 = SB 1.x (DSP 1.05), 2 = SB Pro (3.00),
+    # 3 = SB 2.0 (2.01, this card until now), 4 = SB Pro 2 (3.01), 5 = SB Pro 2
+    # MCA (3.01), 6 = SB16 (4.05).  It only changes the DSP version reply (and
+    # the speaker: always on for 6); every DSP command and the SB16 mixer work
+    # in every type.  Live at once in the firmware; saved by E1h for later boots.
+    [ValidateRange(0, 6)][int]$SbType = 0,
     [switch]$CheckOnly,
     [switch]$WriteOnly,
     [switch]$WhatIf,
@@ -55,6 +63,8 @@ $dry    = $WhatIf -or $CheckLogForTest
 $gusFw = "picogus-gus v4.1.1"; $sbFw = "picogus-sb-dbopl3 v4.1.1"
 if ($BackToGus) { $toMode = 1; $toName = "GUS"; $fromMode = 5; $fromFw = $sbFw;  $toFw = $gusFw }
 else            { $toMode = 5; $toName = "SB";  $fromMode = 1; $fromFw = $gusFw; $toFw = $sbFw }
+$sbTypeNames = @{ 1 = "SB 1.x, DSP 1.05"; 2 = "SB Pro, DSP 3.00"; 3 = "SB 2.0, DSP 2.01"; 4 = "SB Pro 2, DSP 3.01"; 5 = "SB Pro 2 MCA, DSP 3.01"; 6 = "SB16, DSP 4.05" }
+if ($SbType -and $BackToGus) { Write-Host "Use -SbType or -BackToGus, not both."; exit 2 }
 
 # Every line goes to the log file before the step it names runs (Add-Content
 # opens, writes and closes the file each time, so it is on disk).
@@ -62,6 +72,18 @@ function Log([string]$s) {
     $line = "{0}  {1}" -f (Get-Date -Format "HH:mm:ss.fff"), $s
     Write-Host $line
     if (-not $dry) { Add-Content -Path $logf -Value $line -Encoding UTF8 }
+}
+# Run an it8888ctl program and return its output, stdout and stderr together.
+# Windows PowerShell 5.1 turns each stderr line of a native program into an
+# error record when 2>&1 is used; with $ErrorActionPreference = "Stop" that
+# record ends the script at once, in the middle of a sequence (2026-12-14
+# 23:34: the tool's rule 6 warning after pgus-write8 03h ended this script
+# before CMD_SAVE).  Here stderr lines are plain text; $LASTEXITCODE is the
+# program's own exit code.
+function Invoke-Native([string]$exe, [string[]]$a) {
+    $ErrorActionPreference = "Continue"
+    $o = & $exe @a 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
+    return (($o | Out-String).TrimEnd())
 }
 function Stop-Here([string]$why) {
     Log "STOP: $why"
@@ -72,7 +94,7 @@ function Ctl([string]$exe, [string[]]$a) {
     Log "> $(Split-Path -Leaf $exe) $($a -join ' ')"
     if ($dry) { return "" }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $r = (& $exe @a 2>&1 | Out-String).TrimEnd()
+    $r = Invoke-Native $exe $a
     $sw.Stop()
     if ($r) { $r -split "`r?`n" | ForEach-Object { Log "    $_" } }
     Log ("    exit {0}, {1} ms (whole program run)" -f $LASTEXITCODE, $sw.ElapsedMilliseconds)
@@ -82,7 +104,7 @@ function Ctl([string]$exe, [string[]]$a) {
 
 if ($CheckOnly -and $WriteOnly) { Write-Host "Use -CheckOnly or -WriteOnly, not both."; exit 2 }
 $what = $(if ($CheckOnly) { "check only, nothing written" } elseif ($WriteOnly) { "write step" } else { "check and write" })
-Log "pgus_set_sb_mode_safe: boot mode $toName ($toMode), $what$(if ($WhatIf) { ' (-WhatIf: nothing is run)' })$(if ($CheckLogForTest) { ' (test: parsing ' + $CheckLogForTest + ')' })"
+Log "pgus_set_sb_mode_safe: $(if ($SbType) { "SB type $SbType ($($sbTypeNames[$SbType])) on the SB firmware" } else { "boot mode $toName ($toMode)" }), $what$(if ($WhatIf) { ' (-WhatIf: nothing is run)' })$(if ($CheckLogForTest) { ' (test: parsing ' + $CheckLogForTest + ')' })"
 if (-not $dry) { Log "log: $logf" }
 
 # --- checks before anything touches the hardware ---------------------------
@@ -135,7 +157,7 @@ else {
     Log "> it8888ctl_dev.exe pgus-check log=$chkLog"
     $chk = ""
     if (-not $WhatIf) {
-        $chk = (& $CtlDev pgus-check "log=$chkLog" 2>&1 | Out-String)
+        $chk = Invoke-Native $CtlDev @("pgus-check", "log=$chkLog")
         $rc = $LASTEXITCODE
         $chk -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Log "    $($_.Trim())" }
         if ($rc -ne 0) { Stop-Here "pgus-check exit $rc (1 = slow or refused access, 4 = no card answering). See $chkLog." }
@@ -152,10 +174,15 @@ if (-not $WhatIf) {
     }
     Log ("card: protocol {0}, firmware '{1}', boot mode {2}, SB port {3}h type {4} IRQ {5} DMA {6}" -f $v.protocol, $v.fwstring, $v.bootmode, $v.sbport, $v.sbtype, $v.sbirq, $v.sbdma)
     if ($v.protocol -ne "4") { Stop-Here "protocol $($v.protocol), expected 4 (PicoGUS v4.1.1)" }
+    if ($SbType) {
+        if ($v.fwstring -ne $sbFw -or $v.bootmode -ne "5") { Stop-Here "-SbType needs the card in SB mode ('$sbFw', boot mode 5); it runs '$($v.fwstring)' in mode $($v.bootmode). Switch to SB first (this script without -SbType), power off, then run this in a fresh boot." }
+        if ($v.sbtype -eq "$SbType") { Stop-Here "SB type is already $SbType ($($sbTypeNames[$SbType])): nothing to write" }
+    } else {
     if ($v.fwstring -eq $toFw -and $v.bootmode -eq "$toMode") { Stop-Here "the card already runs '$toFw' in mode ${toMode}: nothing to do" }
     if ($v.fwstring -eq $fromFw -and $v.bootmode -eq "$toMode") { Stop-Here "boot mode $toMode is already saved (it takes effect at power-on): nothing to write. Shut down and power off at the wall or PSU switch for 30 s." }
     if ($v.fwstring -ne $fromFw) { Stop-Here "firmware string '$($v.fwstring)', expected '$fromFw'" }
     if ($v.bootmode -ne "$fromMode") { Stop-Here "boot mode $($v.bootmode), expected $fromMode" }
+    }
     if (-not $BackToGus -and ($v.sbport -ne "220" -or $v.sbirq -ne "5" -or $v.sbdma -ne "1")) {
         Stop-Here "SB settings are port $($v.sbport)h IRQ $($v.sbirq) DMA $($v.sbdma), not 220h / 5 / 1. Not changed: decide first."
     }
@@ -167,10 +194,15 @@ if ($CheckOnly) {
 }
 
 # --- 3. the two writes: as on 12-11 ------------------------------------------
+if ($SbType) {
+    Log "step 4: WRITE CMD_SBTYPE (31h) = $SbType ($($sbTypeNames[$SbType])): knock CCh and select 31h at 81D0h, then $SbType at 81D2h (live at once: only the DSP version reply changes)"
+    Ctl $Ctl @("pgus-write8", "0x31", ("0x{0:X2}" -f $SbType)) | Out-Null
+} else {
 Log "step 4: WRITE CMD_BOOTMODE (03h) = $toMode ($toName): knock CCh and select 03h at 81D0h, then $toMode at 81D2h"
 Ctl $Ctl @("pgus-write8", "0x03", ("0x{0:X2}" -f $toMode)) | Out-Null
+}
 Log "step 5: WRITE CMD_SAVE (E1h) = FFh: the card stores its settings in flash"
 Ctl $Ctl @("pgus-write8", "0xE1", "0xFF") | Out-Null
 Log "step 6: 2 s with nothing on the bus (flash erase and write on the card); no CMD_REBOOT, no more card access"
 if (-not $dry) { Start-Sleep -Seconds 2 }
-Log "end: boot mode $toName saved, no freeze. Now shut down Windows, switch the power off at the wall or PSU switch for 30 s, then boot."
+Log "end: $(if ($SbType) { "SB type $SbType saved" } else { "boot mode $toName saved" }), no freeze. Now shut down Windows, switch the power off at the wall or PSU switch for 30 s, then boot."

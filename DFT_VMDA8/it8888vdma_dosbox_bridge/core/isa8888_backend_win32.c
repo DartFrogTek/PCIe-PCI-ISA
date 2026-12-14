@@ -485,6 +485,11 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
                  "(another DOSBox-X, it8888ctl, or driver_safety_check.ps1 hold) and start again. Nothing was "
                  "sent to the bus; this is not a wedge", (unsigned)st.OwnerProcessId);
         why = tmp;
+      } else if (st.Flags & IT8888_STATE_SLOW_LATCHED) {
+        snprintf(tmp, sizeof(tmp), "the it8888vdma driver measured a slow card access earlier and has stopped all "
+                 "card access (driver feature 1000h, slow stop latched). Nothing was sent. Treat it as a wedge: power "
+                 "off at the wall before using the card again (`it8888ctl safety` shows what was slow)");
+        why = tmp;
       } else if (st.Flags & IT8888_STATE_ABANDONED) {
         snprintf(tmp, sizeof(tmp), "process %u exited with DMA channel %u still armed (flags %08X): the card may "
                  "still be on it. Nothing was sent. Power off at the wall before using the card again",
@@ -507,6 +512,10 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
     if (err)
       snprintf(err, errlen, GetLastError() == ERROR_SHARING_VIOLATION ?
                "the it8888vdma driver is in use by another program (error 32): close it and start again; not a wedge" :
+               GetLastError() == ERROR_SEM_TIMEOUT ?
+               "the it8888vdma driver stopped all card access after a slow access (error 121): power off at the wall before using the card again" :
+               GetLastError() == ERROR_RETRY ?
+               "the it8888vdma driver refused the first call under rule 6 (error 1237: a card write with no card read before it); nothing was sent. A program left the card mid-write: power off before the next run" :
                "it8888vdma answered but the IT8888 is not started");
     CloseHandle(c->dev);
     free(c->wr);
@@ -624,6 +633,33 @@ void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on) {
     c->ring_via_driver = on ? 1 : 0;
 }
 
+/* Part E (FIX_PLACEMENT_AUDIT.md): the driver's own rule 6 and timing
+   counters, for the exit lines.  GET_SAFETY has no bus cycle; it goes past
+   dev_ioctl so no guard read can come before it.  0 = filled, -1 = an older
+   driver (no feature 800h/1000h). */
+int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n) {
+  const win32_ctx *c = (const win32_ctx *)be->ctx;
+  static const char *const kinds[] = {"-", "port read", "port write", "config read", "config write"};
+  static const char *const r6m[] = {"off", "count", "refuse"};
+  IT8888_SAFETY s;
+  DWORD r = 0;
+  if (!c || !buf || !n)
+    return -1;
+  memset(&s, 0, sizeof(s));
+  if (!DeviceIoControl(c->dev, IOCTL_IT8888_GET_SAFETY, NULL, 0, &s, sizeof(s), &r, NULL) ||
+      r < sizeof(s) || s.Version != IT8888_SAFETY_VERSION)
+    return -1;
+  snprintf(buf, n, "rule 6 %s: checked %u, no read %u, short gap %u, refused %u, finish with a write pending %u; "
+           "timing %s (slow at %u ms): %u accesses, slowest %u us (%s %04X), slow %u, slow gate %u%s",
+           s.Rule6Mode < 3 ? r6m[s.Rule6Mode] : "?", (unsigned)s.Rule6Checks, (unsigned)s.Rule6NoRead,
+           (unsigned)s.Rule6ShortGap, (unsigned)s.Rule6Refused, (unsigned)s.Rule6FinishPending,
+           s.SlowMode == IT8888_SLOW_LATCH ? "latch" : "record", (unsigned)(s.SlowUs / 1000u),
+           (unsigned)s.Accesses, (unsigned)s.MaxUs, s.MaxKind < 5 ? kinds[s.MaxKind] : "?",
+           (unsigned)s.MaxWhere, (unsigned)s.SlowCount, (unsigned)s.GateStops,
+           (s.Flags & IT8888_SAFETY_F_LATCHED) ? "; STOPPED (power off before the next card use)" : "");
+  return 0;
+}
+
 uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
   const win32_ctx *c = (const win32_ctx *)be->ctx;
   if (blocks)
@@ -667,6 +703,7 @@ int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *va
 }
 void isa8888_win32_set_guard(isa8888_backend *be, uint16_t host_port) { (void)be; (void)host_port; }
 void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on) { (void)be; (void)on; }
+int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n) { (void)be; (void)buf; (void)n; return -1; }
 uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
   (void)be;
   if (blocks)
